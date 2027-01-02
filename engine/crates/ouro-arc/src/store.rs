@@ -1231,7 +1231,7 @@ mod tests {
                  INSERT INTO runtime_blobs VALUES ('session_history:legacy', '[]', 1);
                  CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
                  CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
-                 CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, transport, payload, received_at_ms);
+                 CREATE TABLE inbound_journal (seq INTEGER PRIMARY KEY, idempotency_key, transport, payload, received_at_ms);
                  CREATE TABLE side_effect_journal (attempted_at_ms, resolved_at_ms);
                  PRAGMA user_version = 6;
                  BEGIN IMMEDIATE;",

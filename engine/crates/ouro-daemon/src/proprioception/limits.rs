@@ -20,24 +20,26 @@ use ouro_arc::{Place, format_iso8601_utc, parse_iso8601_utc_ms, without_forgotte
 use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, StaticFriends};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// How many of somebody's latest messages are shown. Three, with the count, were enough in a trial
-/// on 2 January 2027 (two models, 10 answers a case each): both wrote to the person again when a
-/// limit was over, 20 of 20, and kept to one that stood, 80 of 80. Other numbers weren't tried.
+/// When a limit is over. Without the example, GPT kept silent in 9 of 10 answers on a real wish,
+/// though its person wrote daily, because what the wish waited for hadn't happened (2 January 2027).
+/// With it, two models saw a limit was over in 60 of 60 and kept to one that stood in 140 of 140.
+const UNTIL: &str = "until what the one who set the limit has said or done since shows it is over, \
+    as when they asked you not to write and then talk with you day after day, even if what it was \
+    waiting for hasn't happened";
+/// How many of somebody's latest messages are shown. Three, with the count, were enough in that
+/// trial. Other numbers weren't tried.
 const LATEST: usize = 3;
-/// How much of each, in characters. A guess from the same day: a text message mostly fits.
+/// How much of each, in characters. A guess from 2 January 2027: a text message mostly fits.
 const WORDS: usize = 160;
 /// friends can note a message just before it is filed here, by 0.7 s in the one case seen (2
 /// January 2027). Ten seconds keep the message that set a limit from counting as one since.
 const SAME_MESSAGE_MS: u64 = 10_000;
-/// How far back messages are looked for. Each turn opens every message of that time, which took 0.1
-/// to 0.25 s for 25 days of a busy agent's (2 January 2027), and a limit can stand for years.
-const LOOK_BACK_MS: u64 = 30 * 86_400_000;
 
 /// One limit, in the words on record.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -162,30 +164,34 @@ pub(super) fn own(
 }
 
 /// What each of `setters` (by record, with their name and when their first limit was set) has
-/// written since, or in the last 30 days, in any chat that may be shown here. Somebody silent has no line. This chat's
+/// written since, in any chat that may be shown here. Somebody silent has no line. This chat's
 /// messages count, but its history has their words. Only this machine's messages are known.
 fn since(
     view: &View<'_>,
+    friends: Vec<FriendRecord>,
     setters: &BTreeMap<String, (String, u64)>,
-    now_ms: u64,
     clean: impl Fn(&str) -> String,
 ) -> String {
     let Some(from) = setters.values().map(|(_, at)| *at).min() else {
         return String::new();
     };
-    let oldest = now_ms.saturating_sub(LOOK_BACK_MS);
-    let friends = BundleFriends::new(view.bundle_root);
+    let dids = BundleFriends::new(view.bundle_root);
+    let friends = StaticFriends(friends);
     let labels = Labels::new(view.arc, view.bundle_root);
     let (mut who, mut may_show) = (BTreeMap::new(), BTreeMap::new());
     let mut theirs: BTreeMap<String, Vec<_>> = BTreeMap::new();
-    for written in view.arc.written_since(from.max(oldest)).unwrap_or_default() {
+    for written in view.arc.written_since(from).unwrap_or_default() {
         let sender = (
             written.transport.clone(),
             written.sender.clone(),
             written.tenant.clone(),
         );
         let friend = who.entry(sender).or_insert_with_key(|(on, id, tenant)| {
-            Some(friends.lookup_past(on, id, tenant.as_deref())?.id)
+            let now = friends.lookup_in_tenant(on, id, tenant.as_deref());
+            Some(
+                now.or_else(|| friends.lookup(on, &dids.current_did(id)?))?
+                    .id,
+            )
         });
         let Some((id, (_, at))) = friend.as_ref().and_then(|id| setters.get_key_value(id)) else {
             continue;
@@ -219,16 +225,12 @@ fn since(
                 ))
             })
             .collect();
-        let span = if *at < oldest {
-            "in the last 30 days".to_string()
-        } else {
-            format!("since {}", format_iso8601_utc(*at))
-        };
         lines.push_str(&format!(
-            "\n- {} has sent you {} on {} {span}.{}{latest}",
+            "\n- {} has sent you {} on {} since {}.{}{latest}",
             clean(name),
             count(written.len(), "message"),
             count(days.len(), "day"),
+            format_iso8601_utc(*at),
             if latest.is_empty() {
                 ""
             } else {
@@ -321,17 +323,15 @@ pub(crate) fn told(
             ));
         }
     }
-    let since = since(view, &setters, now_ms, clean);
+    let since = since(view, friends, &setters, clean);
     let limits = match (lines.is_empty(), since.is_empty()) {
         (true, true) => None,
         (true, false) => Some(format!(
-            "since the limits in the picture above were set, which hold until what the one who set \
-             each has said or done since shows it is over:{since}"
+            "since the limits in the picture above were set, each of which holds {UNTIL}:{since}"
         )),
         (false, _) => Some(format!(
-            "limits people and agents set, as they stand now. Keep to them in what you send, pass on \
-             or plan for the person or agent named, whoever asked, until what the one who set the \
-             limit has said or done since shows it is over:{lines}{since}"
+            "limits people and agents set. Keep to them in what you send, pass on or plan for the \
+             person or agent named, whoever asked, {UNTIL}:{lines}{since}"
         )),
     };
     let always = view.shown.always_said().map(str::to_string);
@@ -383,8 +383,7 @@ mod tests {
         };
         let picture = "About Mum, limit, in Mum's words: \"no calls\" (Mum said, Dec 20).";
         let now_ms = 1_797_777_000_000 + 3_600_000;
-        let told_at = |shown, now_ms| told(&view, shown, now_ms, &SecretRedactor::default());
-        let told = |shown| told_at(shown, now_ms);
+        let told = |shown| told(&view, shown, now_ms, &SecretRedactor::default());
         assert_eq!(told(picture), None);
 
         let payload = json!({"sense_id": "imessage", "params": {"conversation_id": "chat-mum",
@@ -402,16 +401,5 @@ mod tests {
         assert!(seen.contains(since) && !seen.contains("no calls"), "{seen}");
         let seen = told("").unwrap();
         assert!(seen.contains(since) && seen.contains("no calls"), "{seen}");
-
-        // A limit older than the messages looked through says how far back they go.
-        let day = 86_400_000;
-        let seen = told_at("", now_ms + 30 * day - 1).unwrap();
-        let recent = "- Mum has sent you 1 message on 1 day in the last 30 days. The latest:";
-        assert!(seen.contains(recent), "{seen}");
-        let seen = told_at("", now_ms + 31 * day).unwrap();
-        assert!(
-            seen.contains("no calls") && !seen.contains("has sent"),
-            "{seen}"
-        );
     }
 }
