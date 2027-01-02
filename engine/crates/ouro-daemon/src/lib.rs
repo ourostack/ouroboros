@@ -290,7 +290,17 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 /// Offered every tool a chat has, Claude Sonnet 5.5 skips saving when the remark also calls for work,
 /// unless it's told that saving comes before the work, and that an earlier message counts as well as
 /// the last. Count again with `examples/heard_once.rs` before changing a word.
-const REMARK: &str = "Before you answer, look anything up or redo any work, go through each message below, even if the last one asks something else. Does one put you right on anything that can come up again (units, where someone goes or a thing is, whose something is, who decides, how a device works, what someone can't be trusted with, their style), or on something you did or advised that doesn't work? Does one say or show they're glad of something you did (loved it, found it useful, were relieved)? If so, your first tool call is record_feedback with the id of that message; do the rest after. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count. Don't mention this check to them.";
+const REMARK: &str = "Before you answer, look anything up or redo any work, go through each message below, even if the last one asks something else. Does one put you right on anything that can come up again (units, where someone goes or a thing is, whose something is, who decides, how a device works, what someone can't be trusted with, their style), or on something you did or advised that doesn't work? Does one say or show they're glad of something you did (loved it, found it useful, were relieved)?";
+
+/// Said after [`REMARK`], unless the chat is told [`ANSWER_FIRST`].
+const SAVE_FIRST: &str = "If so, your first tool call is record_feedback with the id of that message; do the rest after.";
+
+/// Said after [`REMARK`] in a chat told [`ANSWER_FIRST`], where saving first kept them waiting for
+/// the answer (#6707).
+const SAVE_AFTER_ANSWERING: &str = "If so, call record_feedback with the id of that message before you redo or hand off any work, or end the turn.";
+
+/// The end of the line [`REMARK`] begins.
+const NOT_A_REMARK: &str = "Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count. Don't mention this check to them.";
 
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
@@ -350,7 +360,7 @@ const HANDS_OFF: &str = "You're the one who talks here, and whatever they write 
 
 /// Told after [`HANDS_OFF`] in a chat that doesn't stream: no call runs until the reply is whole, so
 /// an answer waits for every note and hand-off written before it or behind it (#6584).
-const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to a question of theirs, send it by itself with send_message before you write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them. When all you'd say is that you're on it, send that in the same reply as the hand_off, after it.";
+const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to a question of theirs, send it by itself with send_message before you save anything or write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them. When all you'd say is that you're on it, send that in the same reply as the hand_off, after it.";
 
 /// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
 /// only of what the person wants done, so agents said they couldn't change it there and left it.
@@ -360,6 +370,11 @@ const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
     HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+}
+
+/// Whether the turn for `req` is told [`ANSWER_FIRST`]: its chat hands off and doesn't stream.
+fn answers_first(req: &TurnRequest) -> bool {
+    hands_off(req) && waiting(req, 0).is_some_and(|w| !w.streams)
 }
 
 /// The Family member `req` is from when nobody else reads that chat. What the desk's cards have of
@@ -7555,7 +7570,7 @@ impl Daemon {
         }
         if hands_off(req) {
             lines.push(HANDS_OFF.into());
-            if waiting(req, 0).is_some_and(|w| !w.streams) {
+            if answers_first(req) {
                 lines.push(ANSWER_FIRST.into());
             }
             if req.trust == Trust::Family {
@@ -7677,7 +7692,12 @@ impl Daemon {
         let mut evidence = self.volatile_context(req, now_ms);
         let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
         if message.is_some() && !req.trust.is_guest() {
-            push_line(&mut evidence, REMARK);
+            let save = if answers_first(req) {
+                SAVE_AFTER_ANSWERING
+            } else {
+                SAVE_FIRST
+            };
+            push_line(&mut evidence, &format!("{REMARK} {save} {NOT_A_REMARK}"));
         }
         let opened_arc;
         let arc_ref = match self.state.get() {
@@ -8180,7 +8200,9 @@ impl Daemon {
         cfg.remind.clone_from(&turn.remind);
         let instructions = instructions_for(&self.instructions, cfg.trust);
         let now = with_skills(&instructions, &self.extensions().skills);
-        let evidence: Vec<&str> = evidence.lines().filter(|line| *line != REMARK).collect();
+        let evidence: Vec<&str> = (evidence.lines())
+            .filter(|line| !line.starts_with(REMARK))
+            .collect();
         let evidence = evidence.join("\n");
         let mut input = self.prompt_input(&cfg);
         input.static_instructions = &now;

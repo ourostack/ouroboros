@@ -2780,7 +2780,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
             reply_to: Some(ReplyTo {
                 sense: sense.into(),
                 conversation_id: "chat".into(),
-                message_id: None,
+                message_id: Some("m1".into()),
                 in_reply_to: None,
             }),
             clean_context: false,
@@ -2801,4 +2801,10 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     // (#6584).
     let answer_first = told("send it by itself with send_message before");
     assert_eq!(answer_first, [false, false, true, false, true]);
+    // Told there to save a correction first, it kept them waiting for that too (#6707). Elsewhere the
+    // final text ends the turn, so saving still goes first.
+    assert_eq!(told("before you save anything or write"), answer_first);
+    assert_eq!(told("before you redo or hand off any work"), answer_first);
+    let save_first = told("your first tool call is record_feedback");
+    assert_eq!(save_first, [true, true, false, true, false]);
 }
