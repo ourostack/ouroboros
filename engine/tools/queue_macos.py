@@ -86,11 +86,11 @@ def blamed(builds):
 def choose(builds):
     """The place of the build to test, or None. builds, main first and then the queue from its front: `same` (as the one ahead,
     for the Mac), `passed_at` (when, or ""), `mac_passed_at` (when a Mac last passed it), `failed` (how often), `failed_at` and
-    `failed_last` (when), `failed_lately`, `going` (a Mac has it) and `out` (it can't land, because another required check failed).
+    `failed_last` (when its first ended, and when its last began), `failed_until` (when its last ended), `failed_lately`, `going` (a Mac has it) and `out` (it can't land, because another required check failed).
 
     After a failure it looks for the change that did it, halfway between what can land and the failure. It tries a failure
-    twice, then the build ahead of it, and then the failure once more, before it blames anybody. One that's `out` is blamed too:
-    everything behind it has the same fault.
+    twice, then the build ahead of it, and then the failure once more, before it blames anybody. `pick` runs the second and third
+    of those together. One that's `out` is blamed too: everything behind it has the same fault.
 
     Builds with the same engine need one pass between them. The first is tested, or where that one is `out`, one behind it that
     can land."""
@@ -115,7 +115,9 @@ def choose(builds):
             tries = [bad]
         else:
             # When the one ahead fails as well, it's the Macs or something they need. That's tried again after a while.
-            tries = [] if blamed(builds) or builds[bad - 1]["failed_lately"] else [bad - 1]
+            # A failure from before this one's last ended doesn't count for that: it can be from the same short outage.
+            ahead = builds[bad - 1]
+            tries = [] if blamed(builds) or ahead["failed_lately"] and ahead["failed_last"] >= builds[bad]["failed_until"] else [bad - 1]
         return next((i for i in tries if not builds[i]["going"]), None)
     # The last build in reach that brings a change of its own. Where a Mac has one already, the next ones after it.
     from_here = good
@@ -138,8 +140,10 @@ def view(builds, piece):
 def pick(builds):
     """The (place, piece) to test, or None. A build lands only when all its pieces have passed, so what's begun is finished first.
 
-    A piece that failed is tried once more at once: that takes minutes, and most failures are chance. When it fails again, the
-    pieces that failed look for the change that did it, as `choose` does, and the others wait for a build those have passed."""
+    A piece that failed is tried once more at once: that takes minutes, and most failures are chance. Where the build just ahead would
+    be next, another Mac tries that meanwhile, which saves a round when the change is at fault (#6537). It starts after the second try has,
+    so blaming still takes a third, unless the Mac with the second died. When it fails again, the pieces
+    that failed look for the change that did it, as `choose` does, and the others wait for a build those have passed."""
     views, good = [view(builds, k) for k in range(PIECES)], landed(builds)
     reach = range(good + 1, min(good + LANDS, len(builds) - 1) + 1)
     engine, engines = [], 0
@@ -156,6 +160,13 @@ def pick(builds):
         for k in range(PIECES):
             if failed(i, k) == 1 and not going(i, k) and not builds[i]["out"]:
                 return i, k
+    for i in reach:
+        for k in range(PIECES):
+            piece = builds[i]["pieces"][k]
+            if failed(i, k) == 1 and piece["going"] and not piece.get("planned") and not builds[i]["same"] and not builds[i]["out"]:
+                again = {**views[k][i], "failed": 2, "failed_last": views[k][i]["failed_at"]}
+                if choose([*views[k][:i], again, *views[k][i + 1:]]) == i - 1:
+                    return i - 1, k
     broken = next((i for i in reach if any(failed(i, k) > (0 if builds[i]["out"] else 1) for k in range(PIECES))), None)
     culprits = [k for k in range(PIECES) if broken is not None and failed(broken, k)]
     begun = []
@@ -175,7 +186,7 @@ def picks(builds, most):
     """What the next so many Macs would each test, in order."""
     builds, found = [{**b, "pieces": [dict(p) for p in b["pieces"]]} for b in builds], []
     while len(found) < most and (one := pick(builds)):
-        builds[one[0]]["pieces"][one[1]]["going"] = True
+        builds[one[0]]["pieces"][one[1]].update(going=True, planned=True)  # no Mac has it yet
         found.append(one)
     return found
 
@@ -307,7 +318,7 @@ def read():
             last = max((c["completedAt"] for c in failures), default="")
             b["pieces"].append({"mac_passed_at": max((c["completedAt"] for c in own if c["conclusion"] in PASS), default=""), "failed": len(failures), "failed_at": min((c["completedAt"] for c in failures), default=""),
                                 # From its start: one that began before the build ahead passed says nothing about what that pass shows.
-                                "failed_last": max((c["startedAt"] for c in failures), default=""), "failed_lately": last > lately,
+                                "failed_last": max((c["startedAt"] for c in failures), default=""), "failed_until": last, "failed_lately": last > lately,
                                 "going": any(c["status"] != "COMPLETED" and run_of(c) in here and c["databaseId"] == newest[run_of(c)] and c["startedAt"] > hangs for c in own)})
         b["out"] = any(c["conclusion"] not in (None, "SUCCESS") for c in b["others"][-1:]) or cant_land(b)
     return whole(builds)

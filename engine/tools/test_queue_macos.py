@@ -16,7 +16,7 @@ import queue_macos as q
 def line(text):
     """main, and then a queue from its front, one letter a build. `.` not tested, `=` the same engine as the one ahead, `P` passed,
     `p` passed before anything failed, `f` failed once, `F` failed twice, `B` and again after a `P`, `g` a Mac has it, `x` another system failed it."""
-    return [{"same": c == "=", "passed_at": {"P": "5", "p": "1"}.get(c, ""), "mac_passed_at": {"P": "5", "p": "1"}.get(c, ""), "failed": {"f": 1, "F": 2, "B": 3}.get(c, 0), "failed_at": "3" if c in "fFB" else "", "failed_last": {"f": "3", "F": "4", "B": "6"}.get(c, ""), "failed_lately": c in "fFB", "going": c == "g", "out": c == "x"} for c in "p" + text]
+    return [{"same": c == "=", "passed_at": {"P": "5", "p": "1"}.get(c, ""), "mac_passed_at": {"P": "5", "p": "1"}.get(c, ""), "failed": {"f": 1, "F": 2, "B": 3}.get(c, 0), "failed_at": "3" if c in "fFB" else "", "failed_last": {"f": "3", "F": "4", "B": "6"}.get(c, ""), "failed_until": {"f": "3", "F": "4", "B": "6"}.get(c, ""), "failed_lately": c in "fFB", "going": c == "g", "out": c == "x"} for c in "p" + text]
 
 
 # Queues short enough to read. What it does with the real limit is in `Pieces`.
@@ -104,7 +104,7 @@ class Choose(unittest.TestCase):
         """Lets Macs test a made-up queue until nothing is left: (how many can land, who's blamed, its broken one, builds)."""
         dice, now = random.Random(seed), 10
         n = dice.randint(1, 15)
-        builds = [{"same": i > 0 and dice.random() < .3, "passed_at": "" if i else "01", "mac_passed_at": "" if i else "01", "failed": 0, "failed_at": "", "failed_last": "", "failed_lately": False, "going": False, "out": False} for i in range(n + 1)]
+        builds = [{"same": i > 0 and dice.random() < .3, "passed_at": "" if i else "01", "mac_passed_at": "" if i else "01", "failed": 0, "failed_at": "", "failed_last": "", "failed_until": "", "failed_lately": False, "going": False, "out": False} for i in range(n + 1)]
         broken = dice.choice([None, *[i for i in range(1, n + 1) if not builds[i]["same"]]])
         for b in builds[1:]:
             b["out"] = dice.random() < out
@@ -121,7 +121,7 @@ class Choose(unittest.TestCase):
             self.assertLess(now, 99, seed)
             b = builds[place]
             if macs_break or broken is not None and place >= broken or dice.random() < .1:
-                b["failed"], b["failed_at"], b["failed_last"], b["failed_lately"] = b["failed"] + 1, b["failed_at"] or str(now), str(now), True
+                b["failed"], b["failed_at"], b["failed_last"], b["failed_until"], b["failed_lately"] = b["failed"] + 1, b["failed_at"] or str(now), str(now), str(now), True
             else:
                 b["passed_at"], b["mac_passed_at"], b["failed_lately"] = str(now), str(now), False
                 for step in 1, -1:  # `settle` passes the ones with the same engine
@@ -183,7 +183,7 @@ class Pieces(unittest.TestCase):
         for i, text in enumerate(["P" * q.PIECES, *texts]):
             engine += i > 0 and text != "="
             letters = text.lstrip("x") if text != "=" else "." * q.PIECES
-            pieces = [{k: b[k] for k in ("mac_passed_at", "failed", "failed_at", "failed_last", "failed_lately", "going")} for b in line(letters.ljust(q.PIECES, letters[-1]))[1:]]
+            pieces = [{k: b[k] for k in ("mac_passed_at", "failed", "failed_at", "failed_last", "failed_until", "failed_lately", "going")} for b in line(letters.ljust(q.PIECES, letters[-1]))[1:]]
             builds.append({"number": i, "commit": f"c{i}", "tested": engine, "same": text == "=", "said_at": "", "pieces": pieces, "out": text[0] == "x"})
         return q.whole(builds)
 
@@ -211,6 +211,47 @@ class Pieces(unittest.TestCase):
         self.assertEqual(q.pick(self.queue("." * 8, "." * 8, "PPfPPPPP")), (3, 2))
         self.assertEqual(q.pick(self.queue("." * 8, "." * 8, "PPFPPPPP"))[1], 2)  # and then that piece finds the change
         self.assertLess(q.pick(self.queue("." * 8, "." * 8, "PPFPPPPP"))[0], 3)
+
+    def replay(self, fails):
+        """#5863 on 1 January 2027: at the front, piece 5 failed, the rest passed, and main had passed it before. Three Macs are free, and
+        each round is one test. fails(place, round) is whether that one fails: (rounds after the first failure, who's blamed)."""
+        builds = self.queue("PPPPfPPP", *["." * q.PIECES] * 14)
+        for piece in builds[0]["pieces"]:
+            piece["mac_passed_at"] = "01"
+        builds[1]["pieces"][4].update(failed_at="10", failed_last="05", failed_until="10")
+        for now in range(1, 9):
+            took = []
+            while len(took) < 3 and (found := q.pick(q.whole(builds))) and found[0] < 2:
+                builds[found[0]]["pieces"][found[1]]["going"] = True
+                took.append(found)
+            if not took:
+                return now - 1, q.at_fault(builds)
+            for i, k in took:
+                piece = builds[i]["pieces"][k]
+                piece["going"] = False
+                if fails(i, now):
+                    piece.update(failed=piece["failed"] + 1, failed_at=piece["failed_at"] or f"{now}9", failed_last=f"{now}1", failed_until=f"{now}9", failed_lately=True)
+                else:
+                    piece.update(mac_passed_at=f"{now}9", failed_lately=False)
+        self.fail("never ends")
+
+    def test_a_change_that_breaks_its_tests_at_the_front_is_blamed_a_round_sooner(self):
+        self.assertEqual(self.replay(lambda place, _: place == 1), (2, 1))  # it took three (#6537)
+
+    def test_broken_macs_still_blame_nobody(self):
+        self.assertIsNone(self.replay(lambda *_: True)[1])
+        # They were mended while both were being tested, in time for the build ahead only.
+        self.assertEqual(self.replay(lambda place, now: place == 1 and now == 1), (2, None))
+
+    def test_an_outage_during_the_overlap_doesnt_delay_the_blame_by_half_an_hour(self):
+        self.assertEqual(self.replay(lambda place, now: place == 1 or now == 1), (3, 1))
+
+    def test_the_build_ahead_is_tried_early_only_where_that_can_help(self):
+        for texts, place, early in (("." * 8, "PPfPPPPP"), 2, True), (("." * 8, "." * 8, "PPfPPPPP"), 3, False), (("x" + "." * 8, "="), 2, False):
+            with self.subTest(texts):
+                builds = self.queue(*texts)
+                builds[place]["pieces"][2].update(failed=1, failed_at="3", failed_last="3", failed_until="3", going=True)
+                self.assertEqual(q.pick(builds) == (place - 1, 2), early)
 
     def test_the_others_go_on_where_the_failed_piece_passed(self):
         self.assertEqual(q.pick(self.queue("." * 8, "..P.....", "PPFPPPPP"))[0], 2)
@@ -245,6 +286,12 @@ class Pieces(unittest.TestCase):
             for run, awake, takes in ("11", True, None), ("12", False, (1, 0)), ("13", False, None), ("13", True, (1, 0)):
                 with self.subTest(run=run, awake=awake), mock.patch.dict(os.environ, GITHUB_RUN_ID=run):
                     self.assertEqual(q.share(builds, awake)[0], takes)
+            # It can try the build ahead, but only once another Mac has the retry. Else two failures could be enough to blame.
+            builds[0]["pieces"][0]["mac_passed_at"] = "1"
+            with mock.patch.dict(os.environ, GITHUB_RUN_ID="11"):
+                self.assertIsNone(q.share(q.whole(builds), True)[0])
+                builds[1]["pieces"][0]["going"] = True
+                self.assertEqual(q.share(builds, True)[0], (0, 0))
 
     def test_more_macs_than_one_build_needs_dont_all_wait(self):
         nothing = self.queue("PPPPPPPP")
@@ -345,7 +392,8 @@ class Pieces(unittest.TestCase):
         self.assertNotEqual(q.MAC.removesuffix(" (trial)"), "rust-v2 on macOS")
 
     def play(self, seed, flaky=.02, out=0.0):
-        """A Mac for each piece on a made-up queue, each piece five minutes: (landed, blamed, broken, builds, minutes until that's known)."""
+        """A Mac for each piece on a made-up queue, each piece five minutes: (landed, blamed, broken, builds, minutes until that's known).
+        A failure's last time is when that try began, as in `read`."""
         dice = random.Random(seed)
         n = dice.randint(1, 20)
         builds = self.queue(*["=" if dice.random() < .2 else "." * q.PIECES for _ in range(n)])
@@ -372,9 +420,9 @@ class Pieces(unittest.TestCase):
                 bad = broken is not None and i >= broken and k in where or dice.random() < flaky
                 piece.update(going=False, failed_lately=bad)
                 if bad:
-                    piece.update(failed=piece["failed"] + 1, failed_at=piece["failed_at"] or str(now), failed_last=str(now))
+                    piece.update(failed=piece["failed"] + 1, failed_at=piece["failed_at"] or f"{now * 2:03}", failed_last=f"{now * 2 - 1:03}", failed_until=f"{now * 2:03}")
                 else:
-                    piece["mac_passed_at"] = str(now)
+                    piece["mac_passed_at"] = f"{now * 2:03}"
             if not took:
                 for b in builds:
                     for piece in b["pieces"]:
@@ -444,7 +492,7 @@ def here(path):
 
 
 def build(number, engine, mac=(), others=None, whole=()):
-    piece = {"mac_passed_at": "5" if mac == "P" else "", "failed": 3 if mac == "F" else 0, "failed_at": "3" if mac == "F" else "", "failed_last": "6" if mac == "F" else "", "failed_lately": False, "going": False}
+    piece = {"mac_passed_at": "5" if mac == "P" else "", "failed": 3 if mac == "F" else 0, "failed_at": "3" if mac == "F" else "", "failed_last": "6" if mac == "F" else "", "failed_until": "6" if mac == "F" else "", "failed_lately": False, "going": False}
     return {"number": number, "commit": f"c{number}", "tested": engine, "mac": [], "said_at": "", "pieces": [dict(piece) for _ in range(q.PIECES)], "whole": [{"conclusion": c, "title": t} for c, t in whole], "others": [{"conclusion": others}] if others else [],
             "same": False, "passed_at": "5" if mac == "P" else "", "out": others == "FAILURE"}
 
