@@ -2370,7 +2370,7 @@ impl Copies {
                     && let Ok(mut receipt) = serde_json::from_str::<Value>(&said)
                     && receipt["sense"] == "a2a"
                     && let Some(id) = receipt["message_id"].as_str()
-                    && let Some(session) = abroad_origin(&call.session)
+                    && let Some(session) = from_abroad(&call.session)
                     && let Some(saved) = self
                         .store
                         .a2a_sent_elsewhere(session, id)

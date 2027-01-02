@@ -240,10 +240,29 @@ impl Host {
     /// Records that the person has the reminder `job` hands over, once `given` says it was sent.
     /// Whether that is recorded, or there was nothing to record.
     pub(super) fn confirm_reminder(&self, job: &Job, given: Say) -> bool {
+        let Some(handed) = relay::Handed::of(&job.params)
+            .filter(|h| given == Say::Done && h.from.starts_with("scheduled:"))
+        else {
+            return true;
+        };
+        let receipt = match self.inner.store.get_side_effect(handed.key) {
+            Ok(row) => row.and_then(|row| row.receipt),
+            Err(error) => {
+                self.alert("relay_receipt_failed", &job.key, &error.to_string());
+                return false;
+            }
+        };
+        let submission = receipt
+            .as_ref()
+            .and_then(|receipt| receipt["external_message_id"].as_str())
+            .filter(|_| job.params.transport == "a2a")
+            .and_then(ouro_sense_sdk::A2aSubmission::from_receipt)
+            .map(|(submission, _)| submission)
+            .or(job.handoff_submission);
         self.confirm_reminder_as(
             job,
             given,
-            job.handoff_submission == Some(ouro_sense_sdk::A2aSubmission::Relay),
+            submission == Some(ouro_sense_sdk::A2aSubmission::Relay),
         )
     }
 
@@ -253,7 +272,9 @@ impl Host {
             return true;
         }
         let recorded = if submitted {
-            self.inner.store.record_relay_submission(&job.key, self.now())
+            self.inner
+                .store
+                .record_relay_submission(&job.key, self.now())
         } else {
             self.inner.store.confirm_relay(&job.key, self.now())
         };
