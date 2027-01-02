@@ -1,0 +1,65 @@
+name: Reproduce the first quiet scan after an outage
+
+on:
+  push:
+    branches: [probe/5911-outage-regression]
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 058cb855e16f30a5759c190f4b2e2885191d1fc6
+          fetch-depth: 0
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Add only the saved draft's first-scan regression to unchanged main
+        shell: python
+        run: |
+          import pathlib
+          import subprocess
+
+          path = "engine/crates/ouro-daemon/src/heart/scheduler.rs"
+          saved = subprocess.check_output(
+              ["git", "show", "c1da501172f252734618d4c2b487310ed4476651:" + path],
+              text=True,
+          )
+          start = saved.index("    #[test]\n    fn a_restarted_job_gets_a_fresh_quiet_period_before_monitoring()")
+          end = saved.index("    #[test]", start + 12)
+          test = saved[start:end]
+          startup = test.index("        daemon.set_paused(true)")
+          tick = test.index("        let scheduler = BackgroundScheduler::new(", startup)
+          test = test[:startup] + test[tick:]
+          file = pathlib.Path(path)
+          source = file.read_text()
+          anchor = "    use std::cell::RefCell;\n"
+          assert source.count(anchor) == 1
+          file.write_text(source.replace(anchor, anchor + "\n" + test))
+      - name: The unchanged first observation must reproduce the false quiet notice
+        working-directory: engine
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          cargo test -p ouro-daemon --lib a_restarted_job_gets_a_fresh_quiet_period_before_monitoring -- --nocapture 2>&1 | tee "$RUNNER_TEMP/5911-red.log" || status=$?
+          test "$status" -ne 0
+          grep -F 'monitors_fired: ["wake-job-1"]' "$RUNNER_TEMP/5911-red.log"
+          grep -F 'a_restarted_job_gets_a_fresh_quiet_period_before_monitoring ... FAILED' "$RUNNER_TEMP/5911-red.log"
+          printf 'Confirmed: an offline hour creates a quiet notice on the first observation of unchanged main.\n' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: outage-first-scan-red
+          path: ${{ runner.temp }}/5911-red.log
