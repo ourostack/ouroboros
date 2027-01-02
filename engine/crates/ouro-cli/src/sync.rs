@@ -292,13 +292,21 @@ fn first_due_without_time(text: &str) -> Option<(Value, u64)> {
     Some((body, at_ms))
 }
 
-/// Whether ours is the one to keep of two habit records that differ only in a time each copy
-/// wrote for itself: the later last run, or the earlier first sight. None when anything else does.
+/// Whether ours is the one to keep of two records that differ only in what each copy wrote for
+/// itself: a habit's later last run or earlier first sight, or the task that got further. None when
+/// anything else does.
 fn keeps_ours(path: &str, ours: &str, theirs: &str) -> Option<bool> {
     if path.starts_with("arc/habit_first_due/") {
         let (ours, our_time) = first_due_without_time(ours)?;
         let (theirs, their_time) = first_due_without_time(theirs)?;
         return (ours == theirs).then_some(our_time <= their_time);
+    }
+    if path.starts_with("arc/scheduled-tasks/") {
+        let (ours, theirs) = (
+            serde_json::from_str(ours).ok()?,
+            serde_json::from_str(theirs).ok()?,
+        );
+        return ouro_arc::ScheduledTask::keeps_first(&ours, &theirs);
     }
     let (ours, our_time) = habit_without_last_run(ours)?;
     let (theirs, their_time) = habit_without_last_run(theirs)?;
@@ -1265,8 +1273,10 @@ impl Repo<'_> {
         )))
     }
 
-    /// Resolve only records whose entire difference is a time each copy wrote for itself.
-    fn habit_entries(
+    /// Resolves the clashes that need nobody: records that differ only in what each copy wrote for
+    /// itself, and a day's events from before each machine had its own file of them. Of those the
+    /// remote's stays, and this copy's next export puts what that lacks in its own file.
+    fn own_entries(
         &self,
         ours: &str,
         theirs: &str,
@@ -1274,10 +1284,16 @@ impl Repo<'_> {
     ) -> Result<Vec<(String, String)>, String> {
         let mut entries = Vec::new();
         for (path, what) in clashes {
-            let habit = ["arc/habits/", "arc/habit_first_due/"]
+            let shared_events = ouro_arc::is_shared_events(path);
+            let record = path.ends_with(".json")
+                && [
+                    "arc/habits/",
+                    "arc/habit_first_due/",
+                    "arc/scheduled-tasks/",
+                ]
                 .iter()
                 .any(|folder| path.starts_with(folder));
-            if !habit || *what != CHANGED_BOTH || !path.ends_with(".json") {
+            if !(record || shared_events) || *what != CHANGED_BOTH {
                 continue;
             }
             let (Some(here), Some(there)) = (self.entry(ours, path)?, self.entry(theirs, path)?)
@@ -1290,6 +1306,10 @@ impl Repo<'_> {
                 continue;
             };
             if mode != other_mode || !["100644", "100755"].contains(&mode) {
+                continue;
+            }
+            if shared_events {
+                entries.push((path.clone(), there));
                 continue;
             }
             let left = self.git(&["cat-file", "blob", left])?;
@@ -1325,7 +1345,7 @@ impl Repo<'_> {
                 }
                 None => (ours.to_string(), theirs.to_string(), merged),
             };
-            let entries = self.habit_entries(&ours, &theirs, &merged.1)?;
+            let entries = self.own_entries(&ours, &theirs, &merged.1)?;
             if entries.is_empty() {
                 return Ok(merged);
             }
@@ -5077,6 +5097,360 @@ esac"#
         let w = World::new();
         first_due(&w, "twin.ouro", 5, "30m");
         first_due(&w, "other", 4, "weekly");
+        assert!(w.sync());
+        assert!(!sync_other(&w));
+    }
+
+    /// The two bundles of a [`World`], each with its own database, as on two machines.
+    struct Two {
+        w: World,
+        stores: [(&'static str, ouro_arc::ArcStore); 2],
+    }
+
+    const DAY: &str = "2026-12-21";
+
+    impl Two {
+        /// `older` are the copies whose export gives every machine's events one file, as older
+        /// builds do. Here a database that doesn't know its machine does. The merge is this
+        /// build's.
+        fn new(older: &[&str]) -> Self {
+            let w = World::new();
+            let stores = [("twin.ouro", "here"), ("other", "there")].map(|(copy, machine)| {
+                let store = ouro_arc::ArcStore::open_bundle(&w.dir.path().join(copy)).unwrap();
+                if !older.contains(&copy) {
+                    store.set_machine(machine).unwrap();
+                }
+                (copy, store)
+            });
+            Self { w, stores }
+        }
+
+        fn store(&self, copy: &str) -> &ouro_arc::ArcStore {
+            &self
+                .stores
+                .iter()
+                .find(|(name, _)| *name == copy)
+                .unwrap()
+                .1
+        }
+
+        fn updated(&self, copy: &str) {
+            let machine = if copy == "other" { "there" } else { "here" };
+            self.store(copy).set_machine(machine).unwrap();
+        }
+
+        fn export(&self, copy: &str) {
+            let options = ouro_arc::ExportOptions {
+                prune_stale: true,
+                ..Default::default()
+            };
+            let root = self.w.dir.path().join(copy);
+            ouro_arc::export_snapshots_with_options(self.store(copy), &root, options).unwrap();
+        }
+
+        fn sync(&self, copy: &str) -> bool {
+            self.export(copy);
+            match copy {
+                "other" => sync_other(&self.w),
+                _ => self.w.sync(),
+            }
+        }
+
+        fn synced(&self, copy: &str) {
+            let root = self.w.dir.path().join(copy);
+            let done = self.sync(copy);
+            assert!(done, "{copy}: {:?}", report(&root, SystemClock.now_ms()));
+        }
+
+        /// Syncs the copies in this order until both have what the other wrote, which takes a third
+        /// round when an older build put its lines in place of the other's. One more with nothing
+        /// new then commits nothing.
+        fn settle(&self, order: [&str; 2]) {
+            let round = || order.iter().for_each(|copy| self.synced(copy));
+            round();
+            round();
+            round();
+            let at = self.w.sh("git -C remote.git rev-parse main");
+            round();
+            assert_eq!(self.w.sh("git -C remote.git rev-parse main"), at);
+            for (copy, _) in &self.stores {
+                let left = self.w.sh(&format!("git -C {copy} status --porcelain"));
+                // Each copy has its own summary, which no sync takes along.
+                assert_eq!(left.replace("?? arc/SUMMARY.md", ""), "", "{copy}");
+                assert_eq!(self.w.sh(&format!("git -C {copy} rev-parse HEAD")), at);
+            }
+        }
+
+        fn task(&self, copy: &str, made_ms: u64) -> ouro_arc::ScheduledTask {
+            let store = self.store(copy);
+            let words = ("Left work".to_string(), "Look at step 1.".to_string());
+            let id = "left-step-1".to_string();
+            let mut task = store.wake_task(id, words.0, words.1, "own", made_ms);
+            task.machine_id = None;
+            task
+        }
+
+        fn save(&self, copy: &str, task: &ouro_arc::ScheduledTask) {
+            let store = self.store(copy);
+            match store.get_scheduled_task(&task.id).unwrap() {
+                None => store.create_scheduled_task(task).unwrap(),
+                Some(known) => {
+                    let body = serde_json::to_value(task).unwrap();
+                    let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+                    store
+                        .cas_update(kind, &task.id, known.generation, &body)
+                        .unwrap()
+                }
+            };
+        }
+
+        fn shared_task(&self) -> ouro_arc::ScheduledTask {
+            let shared = "git -C remote.git show main:arc/scheduled-tasks/left-step-1.json";
+            serde_json::from_str(&self.w.sh(shared)).unwrap()
+        }
+
+        fn says(&self, copy: &str, lines: &[&str]) {
+            for line in lines {
+                let event = json!({"event": line});
+                self.store(copy).append_flight_event(DAY, &event).unwrap();
+            }
+        }
+
+        /// Every event line the remote has for the day, over all of its files, sorted.
+        fn shared_events(&self) -> Vec<String> {
+            let lines = self.w.sh("cd remote.git && for f in $(git ls-tree -r --name-only main arc/flight-recorder/events); do git show main:$f; done");
+            let mut lines: Vec<String> = lines
+                .lines()
+                .map(|l| {
+                    serde_json::from_str::<Value>(l).unwrap()["event"]
+                        .as_str()
+                        .unwrap()
+                        .into()
+                })
+                .collect();
+            lines.sort();
+            lines
+        }
+    }
+
+    const ORDERS: [[&str; 2]; 2] = [["twin.ouro", "other"], ["other", "twin.ouro"]];
+
+    #[test]
+    fn two_copies_that_each_made_the_same_task_keep_syncing() {
+        for order in ORDERS {
+            for (twin, other) in [(1_000_000, 1_060_000), (1_060_000, 1_000_000)] {
+                let two = Two::new(&[]);
+                two.save("twin.ouro", &two.task("twin.ouro", twin));
+                two.save("other", &two.task("other", other));
+                two.settle(order);
+                assert_eq!(two.shared_task().created_at_ms, Some(1_000_000));
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_that_ended_on_one_copy_wins_over_one_that_never_ran() {
+        for order in ORDERS {
+            for (status, twin, other) in [
+                ("completed", 1_000_000, 1_060_000),
+                ("cancelled", 1_060_000, 1_000_000),
+            ] {
+                let two = Two::new(&[]);
+                two.save("twin.ouro", &two.task("twin.ouro", twin));
+                let mut ended = two.task("other", other);
+                ended.status = status.into();
+                ended.enabled = false;
+                ended.next_run_ms = None;
+                ended.last_run_ms = (status == "completed").then_some(1_070_000);
+                two.save("other", &ended);
+                two.settle(order);
+                assert_eq!(two.shared_task(), ended);
+            }
+        }
+    }
+
+    /// The other copy's database heard of the run in a note, while its file still says active.
+    #[test]
+    fn a_task_known_here_to_be_done_syncs_when_its_file_still_says_active() {
+        for order in ORDERS {
+            let two = Two::new(&[]);
+            two.save("twin.ouro", &two.task("twin.ouro", 1_000_000));
+            two.export("twin.ouro");
+            let mut ended = two.task("other", 1_060_000);
+            (ended.status, ended.enabled) = ("completed".into(), false);
+            (ended.next_run_ms, ended.last_run_ms) = (None, Some(1_070_000));
+            two.save("other", &ended);
+            two.save("twin.ouro", &ended);
+            two.settle(order);
+            assert_eq!(two.shared_task(), ended);
+        }
+    }
+
+    #[test]
+    fn a_task_given_different_words_or_times_still_waits_for_somebody() {
+        type Change = fn(&mut ouro_arc::ScheduledTask);
+        let changes: [Change; 5] = [
+            |t| t.title = "Other work".into(),
+            |t| t.prompt = "Look at step 2.".into(),
+            |t| t.trust = Some("family".into()),
+            |t| t.target_sense = Some("teams".into()),
+            |t| t.schedule = "2027-01-01T09:00:00Z".into(),
+        ];
+        for change in changes {
+            let two = Two::new(&[]);
+            two.save("twin.ouro", &two.task("twin.ouro", 1_000_000));
+            let mut other = two.task("other", 1_060_000);
+            change(&mut other);
+            two.save("other", &other);
+            two.synced("twin.ouro");
+            assert!(!two.sync("other"));
+        }
+    }
+
+    /// A task can go back here, as when a claim is let go, and then nothing of another copy's is
+    /// in the way.
+    #[test]
+    fn a_task_that_goes_back_on_its_own_copy_is_written_out() {
+        let two = Two::new(&[]);
+        let mut task = two.task("twin.ouro", 1_000_000);
+        two.save("twin.ouro", &task);
+        two.synced("twin.ouro");
+        two.synced("other");
+        task.last_run_ms = Some(1_070_000);
+        two.save("twin.ouro", &task);
+        two.synced("twin.ouro");
+        task.last_run_ms = None;
+        two.save("twin.ouro", &task);
+        two.synced("twin.ouro");
+        assert_eq!(two.shared_task(), task);
+    }
+
+    #[test]
+    fn two_copies_active_on_one_day_keep_every_event_of_both() {
+        for order in ORDERS {
+            let two = Two::new(&[]);
+            // Two equal lines of one copy are two events.
+            two.says("twin.ouro", &["a1", "a2", "a2"]);
+            two.says("other", &["b1", "b2"]);
+            two.settle(order);
+            assert_eq!(two.shared_events(), ["a1", "a2", "a2", "b1", "b2"]);
+            two.says("twin.ouro", &["a3"]);
+            two.says("other", &["b3"]);
+            two.settle(order);
+            let all = ["a1", "a2", "a2", "a3", "b1", "b2", "b3"];
+            assert_eq!(two.shared_events(), all);
+        }
+    }
+
+    /// Both bundles already hold the day under its old name, and wait on that file.
+    #[test]
+    fn copies_stuck_on_one_days_events_sync_again_once_updated() {
+        for order in ORDERS {
+            let two = Two::new(&["twin.ouro", "other"]);
+            two.says("twin.ouro", &["a1", "a2", "a2"]);
+            two.says("other", &["b1", "b2"]);
+            order.iter().for_each(|copy| two.export(copy));
+            two.w.sh(
+                "cd twin.ouro && git add arc && git -c user.name=o -c user.email=o@x commit -qm a
+                 cd ../other && git add arc && git commit -qm b",
+            );
+            two.updated("twin.ouro");
+            two.updated("other");
+            two.says("twin.ouro", &["a3"]);
+            two.settle(order);
+            assert_eq!(two.shared_events(), ["a1", "a2", "a2", "a3", "b1", "b2"]);
+        }
+    }
+
+    #[test]
+    fn an_older_build_beside_a_newer_one_loses_no_event_and_stops_no_sync() {
+        for order in ORDERS {
+            for older in ["twin.ouro", "other"] {
+                let newer = if older == "other" {
+                    "twin.ouro"
+                } else {
+                    "other"
+                };
+                let two = Two::new(&["twin.ouro", "other"]);
+                // Before the update the newer one's lines are in the shared file.
+                two.says(newer, &["n1", "n2"]);
+                two.synced(newer);
+                two.synced(older);
+                two.updated(newer);
+                // The older one puts its own lines in their place.
+                two.says(older, &["o1"]);
+                two.settle(order);
+                assert_eq!(two.shared_events(), ["n1", "n2", "o1"]);
+                two.says(newer, &["n3"]);
+                two.says(older, &["o2"]);
+                two.settle(order);
+                two.updated(older);
+                two.says(older, &["o3"]);
+                two.settle(order);
+                assert_eq!(two.shared_events(), ["n1", "n2", "n3", "o1", "o2", "o3"]);
+            }
+        }
+    }
+
+    /// Both took in the shared file, and then an older build wrote only its own lines there.
+    #[test]
+    fn events_lost_from_the_shared_file_end_up_in_one_file_once() {
+        for order in [
+            ["twin.ouro", "twin.ouro", "other"],
+            ["other", "other", "twin.ouro"],
+            ["twin.ouro", "other", "twin.ouro"],
+        ] {
+            let two = Two::new(&[]);
+            let shared = "arc/flight-recorder/events";
+            let file = format!("{shared}/{DAY}.jsonl");
+            let line = |event: &str| format!("{}\n", json!({"event": event}));
+            for (copy, store) in &two.stores {
+                let root = two.w.dir.path().join(copy);
+                fs::create_dir_all(root.join(shared)).unwrap();
+                fs::write(root.join(&file), line("old")).unwrap();
+                ouro_arc::rebuild_from_snapshots(&root, store).unwrap();
+                fs::write(root.join(&file), line("older build's")).unwrap();
+            }
+            two.says("other", &["b1"]);
+            for _ in 0..3 {
+                order.iter().for_each(|copy| two.synced(copy));
+            }
+            let at = two.w.sh("git -C remote.git rev-parse main");
+            order.iter().for_each(|copy| two.synced(copy));
+            assert_eq!(two.w.sh("git -C remote.git rev-parse main"), at);
+            assert_eq!(two.shared_events(), ["b1", "old", "older build's"]);
+        }
+    }
+
+    /// An older build that hasn't heard of the run puts its own account over it.
+    #[test]
+    fn a_finished_task_is_written_again_over_an_account_that_never_ran() {
+        let two = Two::new(&[]);
+        let mut task = two.task("twin.ouro", 1_000_000);
+        let active = task.clone();
+        (task.status, task.enabled) = ("completed".into(), false);
+        (task.next_run_ms, task.last_run_ms) = (None, Some(1_070_000));
+        two.save("twin.ouro", &task);
+        two.synced("twin.ouro");
+        assert!(sync_other(&two.w));
+        let file = "arc/scheduled-tasks/left-step-1.json";
+        let text = serde_json::to_string_pretty(&active).unwrap();
+        fs::write(two.w.dir.path().join("other").join(file), text).unwrap();
+        assert!(sync_other(&two.w));
+        two.synced("twin.ouro");
+        assert_ne!(two.shared_task(), task);
+        two.synced("twin.ouro");
+        assert_eq!(two.shared_task(), task);
+    }
+
+    #[test]
+    fn a_file_beside_the_events_that_is_no_day_still_waits_for_somebody() {
+        let w = World::new();
+        for (copy, text) in [("twin.ouro", "a"), ("other", "b")] {
+            let dir = w.dir.path().join(copy).join("arc/flight-recorder/events");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("notes.jsonl"), text).unwrap();
+        }
         assert!(w.sync());
         assert!(!sync_other(&w));
     }

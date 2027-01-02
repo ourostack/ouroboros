@@ -15,6 +15,7 @@ use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use std::cmp::{Ordering, Reverse};
 
 const MS_PER_SECOND: u64 = 1_000;
 const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
@@ -976,6 +977,76 @@ pub struct ScheduledTask {
     /// turn is shown what other copies sent from there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_off_sessions: Vec<String>,
+}
+
+impl ScheduledTask {
+    /// Whether a task that could still run is switched off on its copy. That is that copy's
+    /// alone: the others neither hear of it nor switch it on again.
+    pub fn is_paused(&self) -> bool {
+        self.status == "active" && !self.enabled
+    }
+
+    /// Which of two copies' accounts of one task is the later. At the same run, one that ended
+    /// knows more than one still to run, that one more than one paused on its copy, and that one
+    /// more than one cut off (`interrupted`). Of two that are as far, the one made first counts.
+    pub fn how_far(&self) -> impl Ord + use<> {
+        let stage = match self.status.as_str() {
+            "interrupted" => 0,
+            _ if self.is_paused() => 1,
+            _ if self.enabled => 2,
+            _ => 3,
+        };
+        (
+            self.status == "cancelled",
+            self.last_run_ms,
+            stage,
+            Reverse(self.created_at_ms.unwrap_or(u64::MAX)),
+            self.next_run_ms,
+        )
+    }
+}
+
+/// What a task's record says besides how far its copy got with it and what only says who made it
+/// and when. `schedule` is left out when it is that same time.
+fn what_task_is(record: &Value, schedule_too: bool) -> Option<Value> {
+    let mut what = record.clone();
+    let fields = what.as_object_mut()?;
+    for progress in [
+        "status",
+        "enabled",
+        "next_run_ms",
+        "last_run_ms",
+        "claim_token",
+        "claimed_at_ms",
+        "created_at_ms",
+        "machine_id",
+    ] {
+        fields.remove(progress);
+    }
+    if !schedule_too {
+        fields.remove("schedule");
+    }
+    Some(what)
+}
+
+impl ScheduledTask {
+    /// Of two copies' records of one task, whether the first is the one to keep: the one that got
+    /// further, whole. Every copy picks the same one. None when they differ in what the task is, such
+    /// as its words, its trust or a time somebody gave it, which somebody has to settle.
+    pub fn keeps_first(first: &Value, second: &Value) -> Option<bool> {
+        let read = |record: &Value| ScheduledTask::deserialize(record).ok();
+        let (a, b) = (read(first)?, read(second)?);
+        let when_made = |task: &ScheduledTask| {
+            let at = parse_iso8601_utc_ms(&task.schedule).ok();
+            at.is_some_and(|at| task.created_at_ms.map(|made| made / 1000) == Some(at / 1000))
+        };
+        let schedule_too = !(when_made(&a) && when_made(&b));
+        if what_task_is(first, schedule_too)? != what_task_is(second, schedule_too)? {
+            return None;
+        }
+        let order = a.how_far().cmp(&b.how_far());
+        Some(order.then_with(|| first.to_string().cmp(&second.to_string())) != Ordering::Less)
+    }
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know

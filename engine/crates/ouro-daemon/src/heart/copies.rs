@@ -1276,28 +1276,11 @@ fn os_machine_id() -> Option<String> {
     None
 }
 
-/// Whether a task that could still run is switched off on its copy. That is that copy's alone:
-/// the others neither hear of it nor switch it on again.
-fn paused_here(t: &ScheduledTask) -> bool {
-    t.status == "active" && !t.enabled
-}
-
 /// Whether `home`, as a habit or task names the machine it belongs to, is the one with this id
 /// and name. A Mac's name may come with `.local` or without.
 fn is_home(home: &str, id: &str, name: &str) -> bool {
     let bare = |name: &str| name.to_lowercase().trim_end_matches(".local").to_string();
     home == id || bare(home) == bare(name)
-}
-
-/// Which of two copies' accounts of one task is the later. At the same run, one that ended knows
-/// more than one still to run, and that one more than one cut off (`interrupted`).
-fn how_far(t: &ScheduledTask) -> (bool, Option<u64>, u8, Option<u64>) {
-    let stage = match t.status.as_str() {
-        "interrupted" => 0,
-        _ if t.enabled || paused_here(t) => 1,
-        _ => 2,
-    };
-    (t.status == "cancelled", t.last_run_ms, stage, t.next_run_ms)
 }
 
 /// The key the copies share.
@@ -1828,7 +1811,7 @@ impl Copies {
         // A watch or a handed-off job is told of only by its own machine.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
         tasks.retain(|t| {
-            !paused_here(t)
+            !t.is_paused()
                 && !owned.contains(&t.id)
                 && !crate::heart::hand_off::keeps_record(store, &t.id)
                 && !monitors::of(store, &t.id).is_some_and(|m| m.wake_on != ouro_arc::WakeOn::Event)
@@ -1872,7 +1855,7 @@ impl Copies {
                         && now.saturating_sub(ran) < FORGOTTEN
                     || pauses.contains(habit_pause::pause_id(&t.id))
                     || t.status != "interrupted"
-                        && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))
+                        && theirs.any(|o| o.id == t.id && o.how_far() < t.how_far())
             });
             for key in ended {
                 state.acting.remove(&key);
@@ -2709,7 +2692,7 @@ impl Copies {
 
     /// Brings this copy's tasks up to date with what the others say of them.
     pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
-        let theirs = {
+        let mut theirs = {
             let state = lock(&self.state);
             let mut theirs = Vec::new();
             for note in state.peers.values().map(|p| &p.note) {
@@ -2733,6 +2716,21 @@ impl Copies {
             }
             theirs
         };
+        // Sync can bring a task's file when no note says that it ended, as from a copy that is
+        // off, so a task about to run here is looked up there first.
+        let now = self.clock.now_ms();
+        for known in self.store.list_scheduled_tasks()? {
+            let due = known.next_run_ms.is_some_and(|at| at <= now);
+            if due
+                && known.status == "active"
+                && known.enabled
+                && known.last_run_ms.is_none()
+                && let Some(task) =
+                    ouro_arc::task_ended_elsewhere(&self.store, &self.place.bundle, &known)
+            {
+                theirs.push((task, None));
+            }
+        }
         for (task, source) in theirs {
             // One that fails must not keep the other tasks out; the next pass tries again.
             let learn = |task: &ScheduledTask| {
@@ -2745,8 +2743,8 @@ impl Copies {
                     // It may have come first from a copy whose build drops the source.
                     learn(&task);
                     let ended = |t: &ScheduledTask| !t.enabled || t.status != "active";
-                    let further = how_far(&task) > how_far(&known.body)
-                        && (!paused_here(&known.body) || ended(&task));
+                    let further = task.how_far() > known.body.how_far()
+                        && (!known.body.is_paused() || ended(&task));
                     // A build from before tasks said it, or a database copied from one, can't
                     // tell which machine made the task; the other copy may.
                     let machine_id = known.body.machine_id.clone().or(task.machine_id.clone());

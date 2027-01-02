@@ -19,11 +19,11 @@ use crate::store::{
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
     KIND_PRESENCE, KIND_SCHEDULED_TASKS, Target,
 };
-use crate::util::{is_day, sha256_hex, validate_id};
+use crate::util::{is_day, sha256_hex, to_i64, validate_id};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub const IMPORTER_VERSION: u32 = 1;
@@ -126,12 +126,22 @@ enum Route {
         generic: bool,
     },
     Trace(String),
-    Events(String),
+    /// A day, and the machine whose events they are when the name says.
+    Events(String, Option<String>),
     Invalid(String),
 }
 
 fn strip_ext<'a>(name: &'a str, ext: &str) -> Option<&'a str> {
     name.strip_suffix(ext).filter(|s| !s.is_empty())
+}
+
+/// The day and the machine in the name of an events file, `<day>` or `<day>.<machine>`.
+pub(crate) fn events_of(name: &str) -> Option<(&str, Option<&str>)> {
+    let (day, machine) = match name.split_once('.') {
+        Some((day, machine)) => (day, Some(machine)),
+        None => (name, None),
+    };
+    (is_day(day) && machine.is_none_or(crate::machine::names_a_file)).then_some((day, machine))
 }
 
 fn route(parts: &[String]) -> Route {
@@ -178,8 +188,13 @@ fn route(parts: &[String]) -> Route {
             _ => Route::Invalid("expected `<case-id>.jsonl`".into()),
         },
         ["flight-recorder", "events", f] => match strip_ext(f, ".jsonl") {
-            Some(day) if is_day(day) => Route::Events(day.into()),
-            _ => Route::Invalid("expected `<YYYY-MM-DD>.jsonl`".into()),
+            Some(name) => match events_of(name) {
+                Some((day, machine)) => Route::Events(day.into(), machine.map(Into::into)),
+                None => Route::Invalid(
+                    "expected `<YYYY-MM-DD>.jsonl` or `<YYYY-MM-DD>.<machine>.jsonl`".into(),
+                ),
+            },
+            None => Route::Invalid("expected a `.jsonl` file".into()),
         },
         _ => {
             let (kind, rest): (String, &[&str]) = match p.as_slice() {
@@ -259,12 +274,18 @@ struct RecItem {
     sha: String,
 }
 
+/// A trace's lines.
 struct LineItem {
-    table: &'static str,
-    key_col: &'static str,
     key: String,
-    count_key: &'static str,
     lines: Vec<(i64, Value)>,
+    source: String,
+    sha: String,
+}
+
+struct EventsItem {
+    /// Whose events they are, when the file's name says.
+    machine: Option<String>,
+    lines: Vec<Value>,
     source: String,
     sha: String,
 }
@@ -273,6 +294,8 @@ struct LineItem {
 struct Group {
     recs: Vec<RecItem>,
     lines: Vec<LineItem>,
+    /// By day.
+    events: BTreeMap<String, Vec<EventsItem>>,
 }
 
 #[derive(Default)]
@@ -333,45 +356,82 @@ fn apply_group(tx: &crate::store::Tx<'_>, group: &Group, out: &mut GroupResult) 
             }
         }
     }
+    for (day, files) in &group.events {
+        add_events(tx, day, files, out)?;
+    }
     for item in &group.lines {
         let c = tx.conn();
         let mut conflicted = false;
         for (seq, value) in &item.lines {
             let body = serde_json::to_string(value)?;
             let changed = c.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO {} ({}, seq, body, source_path, source_sha256) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    item.table, item.key_col
-                ),
+                "INSERT OR IGNORE INTO evolution_trace_lines \
+                 (case_id, seq, body, source_path, source_sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![item.key, seq, body, item.source, item.sha],
             )?;
             if changed == 1 {
-                *out.inserted.entry(item.count_key.into()).or_default() += 1;
+                *out.inserted
+                    .entry("evolution_trace_lines".into())
+                    .or_default() += 1;
             } else {
                 let existing: String = c.query_row(
-                    &format!(
-                        "SELECT body FROM {} WHERE {} = ?1 AND seq = ?2",
-                        item.table, item.key_col
-                    ),
+                    "SELECT body FROM evolution_trace_lines WHERE case_id = ?1 AND seq = ?2",
                     params![item.key, seq],
                     |r| r.get(0),
                 )?;
                 let existing: Value =
                     serde_json::from_str(&existing).map_err(|e| ArcError::CorruptRow {
-                        table: item.table.into(),
+                        table: "evolution_trace_lines".into(),
                         id: format!("{}#{seq}", item.key),
                         detail: e.to_string(),
                     })?;
                 conflicted |= existing != *value;
             }
-            *out.counts.entry(item.count_key.into()).or_default() += 1;
+            *out.counts
+                .entry("evolution_trace_lines".into())
+                .or_default() += 1;
         }
         if conflicted {
             out.conflicts.push((
                 item.source.clone(),
                 "lines differ from those already in state/ouro.db; not overwritten".into(),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Adds the lines of a day's files that the database doesn't have. One line can be in another file
+/// than the one it came from, and two equal ones can both be real, so they are counted over the
+/// whole day.
+fn add_events(
+    tx: &crate::store::Tx<'_>,
+    day: &str,
+    files: &[EventsItem],
+    out: &mut GroupResult,
+) -> Result<()> {
+    // The day's shared file first, then this machine's own, then the others'.
+    let here = crate::machine::remembered(tx)?;
+    let mut files = Vec::from_iter(files);
+    files.sort_by_key(|file| file.machine.as_ref().map(|m| here.as_ref() != Some(m)));
+    let mut known: HashMap<Value, usize> = HashMap::new();
+    for event in tx.flight_events(day)? {
+        *known.entry(event).or_default() += 1;
+    }
+    for file in files {
+        for event in &file.lines {
+            *out.counts.entry("flight_events".into()).or_default() += 1;
+            if let Some(more) = known.get_mut(event).filter(|n| **n > 0) {
+                *more -= 1;
+                continue;
+            }
+            let seq = tx.append_flight_event(day, event)?;
+            tx.conn().execute(
+                "UPDATE flight_events SET source_path = ?3, source_sha256 = ?4 \
+                 WHERE day = ?1 AND seq = ?2",
+                params![day, to_i64(seq, "event number")?, file.source, file.sha],
+            )?;
+            *out.inserted.entry("flight_events".into()).or_default() += 1;
         }
     }
     Ok(())
@@ -457,31 +517,36 @@ pub fn import_v1_arc(bundle_dir: &Path, store: &ArcStore) -> Result<ImportReceip
                     }
                 }
             }
-            Route::Trace(key) | Route::Events(key) => {
-                let is_trace = matches!(route(parts), Route::Trace(_));
-                match parse_lines(&bytes) {
-                    Err(detail) => reject(&source, detail, &mut diagnostics),
-                    Ok((lines, bad)) => {
-                        if !bad.is_empty() {
-                            reject(&source, bad.join("; "), &mut diagnostics);
-                        }
-                        let (table, key_col, count_key) = if is_trace {
-                            ("evolution_trace_lines", "case_id", "evolution_trace_lines")
-                        } else {
-                            ("flight_events", "day", "flight_events")
-                        };
-                        groups.entry(table).or_default().lines.push(LineItem {
-                            table,
-                            key_col,
-                            key,
-                            count_key,
-                            lines,
-                            source,
-                            sha,
-                        });
+            Route::Events(day, machine) => match parse_lines(&bytes) {
+                Err(detail) => reject(&source, detail, &mut diagnostics),
+                Ok((lines, bad)) => {
+                    if !bad.is_empty() {
+                        reject(&source, bad.join("; "), &mut diagnostics);
                     }
+                    let days = &mut groups.entry("flight_events").or_default().events;
+                    days.entry(day).or_default().push(EventsItem {
+                        machine,
+                        lines: lines.into_iter().map(|(_, event)| event).collect(),
+                        source,
+                        sha,
+                    });
                 }
-            }
+            },
+            Route::Trace(key) => match parse_lines(&bytes) {
+                Err(detail) => reject(&source, detail, &mut diagnostics),
+                Ok((lines, bad)) => {
+                    if !bad.is_empty() {
+                        reject(&source, bad.join("; "), &mut diagnostics);
+                    }
+                    let table = "evolution_trace_lines";
+                    groups.entry(table).or_default().lines.push(LineItem {
+                        key,
+                        lines,
+                        source,
+                        sha,
+                    });
+                }
+            },
         }
     }
 
