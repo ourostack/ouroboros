@@ -368,12 +368,13 @@ pub(super) fn report_with(
         && let Some(desc) = crate::read_descriptor(daemon.bundle().root())
     {
         data["started_ms"] = json!(desc.started_at_ms);
-        // For a reader on another machine, whose clock can be off.
-        data["up_ms"] = json!(daemon.clock().now_ms().saturating_sub(desc.started_at_ms));
         // For one that left its lines alone before: whether it has settled since.
+        // Read before the time up, or a wait could begin with this very run as the one before it.
         data["settled_run"] = json!(ouro_daemon::heart::progress::settled_run(
             daemon.bundle().root()
         ));
+        // For a reader on another machine, whose clock can be off.
+        data["up_ms"] = json!(daemon.clock().now_ms().saturating_sub(desc.started_at_ms));
         if (bot_red || !copies_line(&copies).ok)
             && let Some(place) = ouro_daemon::heart::copies::Place::of(daemon.bundle().root())
         {

@@ -5318,7 +5318,7 @@ mod tests {
     }
 
     /// `found`, whose daemon says that the run which started at `run` last stayed up for long.
-    fn settled(mut found: Read, run: u64) -> Read {
+    fn after_run(mut found: Read, run: u64) -> Read {
         found[0].1[0].up.as_mut().unwrap().settled_run = Some(run);
         found
     }
@@ -5482,14 +5482,14 @@ mod tests {
     #[test]
     fn a_daemon_that_stayed_up_between_two_looks_gets_a_new_wait() {
         for m in own_and_peer() {
-            let red = |run| settled(up(&m, 2, vec![connecting()]), run);
-            let green = |minutes, run| settled(up(&m, minutes, vec![]), run);
+            let red = |run| after_run(up(&m, 2, vec![connecting()]), run);
+            let green = |minutes, run| after_run(up(&m, minutes, vec![]), run);
             for (clears, turns) in [(true, 0), (false, 1)] {
                 let runs = runs();
                 assert_eq!(sent(&runs, 0, &red(5)), [""; 0]);
                 assert_eq!(sent(&runs, 15, &green(6, 5)), [""; 0]);
                 assert_eq!(sent(&runs, 17, &red(7)), [""; 0]);
-                let mut end = settled(up(&m, 12, vec![connecting()]), 8);
+                let mut end = after_run(up(&m, 12, vec![connecting()]), 8);
                 if clears {
                     end = green(12, 8);
                 }
@@ -5502,7 +5502,7 @@ mod tests {
     #[test]
     fn what_a_restarting_daemon_says_of_an_earlier_run_gives_no_second_wait() {
         for m in own_and_peer() {
-            let red = |run| settled(up(&m, 2, vec![connecting()]), run);
+            let red = |run| after_run(up(&m, 2, vec![connecting()]), run);
             let mut down = up(&m, 0, vec![]);
             down[0].1[0].up = Some(peers::Uptime::default());
             let older = up(&m, 2, vec![connecting()]);

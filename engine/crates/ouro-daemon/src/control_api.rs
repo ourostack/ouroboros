@@ -836,8 +836,9 @@ fn show_progress(shown: &Weak<ServerState>) {
             );
         }
         failed = wrote.is_err();
+        let up_ms = clock.now_ms().saturating_sub(state.started_at_ms);
         drop(state);
-        std::thread::sleep(crate::heart::progress::WRITE_EVERY);
+        std::thread::sleep(crate::heart::progress::next_writing(up_ms));
     }
 }
 
