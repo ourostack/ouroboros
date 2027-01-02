@@ -119,7 +119,7 @@ jobs:
         with:
           name: mixed-replies
           path: |
-            ${{ runner.temp }}/mixed-results/results.json
+            ${{ runner.temp }}/mixed-results/*.json
             ${{ runner.temp }}/mixed-stand-in/results.json
           if-no-files-found: error
 

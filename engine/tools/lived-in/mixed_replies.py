@@ -102,12 +102,38 @@ class LiveSession:
     def chat_supported(self):
         token, base = self.credentials()
         request = urllib.request.Request(base.rstrip("/") + "/models",
-                                         headers={"Authorization": f"Bearer {token}"})
+                                         headers=provider_headers(self.config, token))
         with urllib.request.urlopen(request, timeout=REQUEST_SECONDS) as response:
             catalog = json.load(response)
         entries = catalog.get("data", catalog.get("models", []))
         return any(entry.get("id") == self.model and
                    "/chat/completions" in entry.get("supported_endpoints", []) for entry in entries)
+
+
+def provider_headers(config, token):
+    return {"Authorization": f"Bearer {token}",
+            "Copilot-Integration-Id": config.get("integration_id",
+                                                config.get("integrationId", "copilot-developer-cli")),
+            "Editor-Version": "ouroboros/2", "User-Agent": "ouroboros-v2"}
+
+
+def discover_models(selected):
+    models, skipped, errors = [], [], []
+    for index, (model, config) in enumerate(selected):
+        session = LiveSession(model, config)
+        try:
+            supported = session.chat_supported()
+        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+            errors.append({"model": model, "step": "catalog",
+                           "error": str(getattr(error, "code", type(error).__name__))})
+            skipped.extend(f"{other}: not attempted after a catalog refusal"
+                           for other, _ in selected[index + 1:])
+            break
+        if supported:
+            models.append(session)
+        else:
+            skipped.append(f"{model}: the live catalog does not offer chat completions")
+    return models, skipped, errors
 
 
 def version_in_profile(world, release):
@@ -309,10 +335,8 @@ class MomentModel(ModelMock):
             return handler.send_json(503, {"error": {"message": detail}})
         request = urllib.request.Request(
             base.rstrip("/") + "/chat/completions", data=json.dumps(upstream).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-                     "Editor-Version": "vscode/1.100.0",
-                     "Editor-Plugin-Version": "copilot/1.300.0",
-                     "Copilot-Integration-Id": "vscode-chat", "X-Initiator": "user"},
+            headers=dict(provider_headers(self.target.config, token),
+                         **{"Content-Type": "application/json", "X-Initiator": "user"}),
         )
         try:
             with urllib.request.urlopen(request, timeout=REQUEST_SECONDS) as response:
@@ -416,13 +440,14 @@ def main():
         selected, skipped = targets(secrets)
         if not selected:
             raise ValueError("secrets file names no supported live model")
-    models = []
-    for model, config in selected:
-        session = LiveSession(model, config)
-        if session.chat_supported():
-            models.append(session)
-        else:
-            skipped.append(f"{model}: the live catalog does not offer chat completions")
+    models, catalog_skips, catalog_errors = discover_models(selected)
+    skipped.extend(catalog_skips)
+    (args.output / "catalog-errors.json").write_text(json.dumps(catalog_errors, indent=2))
+    for error in catalog_errors:
+        print(f"ERROR: {error['model']}: {error['step']} request failed: {error['error']}")
+    if catalog_errors:
+        print("No live turns were attempted after the catalog refusal; acceptance is unverified.")
+        return 1
     if args.secrets_file and not models:
         for note in skipped:
             print(f"Skipped: {note}")
@@ -433,6 +458,7 @@ def main():
     print("| case | model | ok | misses | errors | reasons |")
     print("|---|---|---:|---:|---:|---|")
     results = []
+    refused = False
     for target in models or [None]:
         for name, (mode, messages) in cases().items():
             counts = Counter()
@@ -441,9 +467,17 @@ def main():
                 results.append(result)
                 counts[result["verdict"]] += 1
                 (args.output / "results.json").write_text(json.dumps(results, indent=2))
+                if any(error.startswith("provider") for error in result["errors"]):
+                    refused = True
+                    break
             ok, errors = counts.pop("ok", 0), counts.pop("ERROR", 0)
             print(f"| {name} | {target.model if target else 'stand-in'} | {ok} | "
                   f"{sum(counts.values())} | {errors} | {dict(counts)} |", flush=True)
+            if refused:
+                break
+        if refused:
+            print("\nRemaining cases and models were not attempted after a provider refusal.")
+            break
     print("\n### Actual destinations and receipts\n")
     for index, result in enumerate(results, 1):
         print(f"{index}. {result['case']}, {result['model']}: `{result['verdict']}`; "
@@ -453,7 +487,7 @@ def main():
           "A model miss does not fail this workflow; errors leave acceptance unverified. "
           "Live calls offer only the released send_message and rest schemas. "
           "Controls check destination and count, not answer quality. Telegram is not exercised.")
-    return int(any(result["errors"] for result in results))
+    return int(bool(catalog_errors) or any(result["errors"] for result in results))
 
 
 if __name__ == "__main__":

@@ -8,8 +8,9 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from mixed_replies import (
-    CHAT_GUID, LiveSession, MomentBubbles, bearer, cases, delivered_events, delivery_receipts, joined_message,
-    live_request, outcome, seed_originals, targets, unpack, version_in_profile,
+    CHAT_GUID, LiveSession, MomentBubbles, bearer, cases, delivered_events, delivery_receipts,
+    discover_models, joined_message, live_request, main, outcome, provider_headers, seed_originals,
+    targets, unpack, version_in_profile,
 )
 from run_lived_in import BlueBubblesMock
 
@@ -95,6 +96,43 @@ class MixedMomentTests(unittest.TestCase):
             ]
             self.assertFalse(LiveSession("gpt-5-codex", {"token": "fiction"}).chat_supported())
             self.assertTrue(LiveSession("sonnet", {"token": "fiction"}).chat_supported())
+            request = opened.call_args.args[0]
+            self.assertEqual(dict(request.header_items()), {
+                key.capitalize(): value for key, value in provider_headers({}, "fiction").items()
+            })
+            self.assertEqual(request.get_header("Copilot-integration-id"), "copilot-developer-cli")
+
+    def test_catalog_refusal_is_reported_separately_and_not_retried(self):
+        from urllib.error import HTTPError
+
+        with patch("mixed_replies.urllib.request.urlopen",
+                   side_effect=HTTPError("https://example.test/models", 400,
+                                         "Bad Request", {}, None)) as opened:
+            models, skipped, errors = discover_models([
+                ("sonnet", {"token": "fiction"}), ("opus", {"token": "fiction"})])
+            self.assertEqual(models, [])
+            self.assertEqual(skipped, ["opus: not attempted after a catalog refusal"])
+            self.assertEqual(errors, [{"model": "sonnet", "step": "catalog", "error": "400"}])
+            self.assertEqual(opened.call_count, 1)
+
+    def test_catalog_refusal_stops_even_a_previously_discovered_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            secrets = root / "secrets.json"
+            secrets.write_text('{"providerContract":[{"provider":"copilot",'
+                               '"model":"sonnet","config":{"token":"fiction"}}]}')
+            args = ["mixed", "--archive", str(root / "archive"), "--checksums", str(root / "sums"),
+                    "--release", "v2-2.0.1", "--output", str(root / "output"),
+                    "--secrets-file", str(secrets)]
+            with patch("sys.argv", args), patch("mixed_replies.unpack", return_value="digest"), \
+                    patch("mixed_replies.World"), \
+                    patch("mixed_replies.version_in_profile", return_value="ouro-v2 2.0.1"), \
+                    patch("mixed_replies.discover_models", return_value=(
+                        [Mock()], [], [{"model": "opus", "step": "catalog", "error": "400"}])), \
+                    patch("mixed_replies.play") as play, patch("sys.stdout", io.StringIO()):
+                self.assertEqual(main(), 1)
+                play.assert_not_called()
+            self.assertTrue((root / "output" / "catalog-errors.json").exists())
 
     def test_original_agent_message_is_resolvable_by_the_actual_stand_in(self):
         world = SimpleNamespace(bb=MomentBubbles("fiction"))
