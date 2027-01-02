@@ -1516,15 +1516,14 @@ fn busy_peer_reopens_one_wait_and_never_extends_its_deadline() {
         wait_for("same-key retry after restart", || peer.kinds().len() == 2);
         if expires {
             clock.advance(50);
-            wait_for("one private expiry notice", || {
-                rig.store
-                    .list_scheduled_tasks()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t.prompt.contains("not delivered"))
+            // The notice already says "not delivered" while a retry waits, so wait for the send.
+            wait_for("the send to be given up", || {
+                let send = rig.store.get_side_effect("same-key").unwrap().unwrap();
+                send.status == SideEffectStatus::Unknown
             });
             let tasks = rig.store.list_scheduled_tasks().unwrap();
             assert_eq!(tasks.len(), 1);
+            assert!(tasks[0].prompt.contains("not delivered"));
             assert!(tasks[0].prompt.contains("private test words"));
             assert!(tasks[0].target_sense.is_none() && tasks[0].target_conversation_id.is_none());
             assert_eq!(rig.store.failing_counts(0).unwrap().1, 0);
