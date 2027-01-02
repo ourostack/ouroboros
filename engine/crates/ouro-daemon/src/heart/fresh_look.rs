@@ -107,10 +107,11 @@ pub(super) fn prompt(words: &str, since: &[String], places: &Places) -> String {
          follow its links, do what they want to do with it. Reading its code isn't using it. Look \
          at a screenshot of it at the size they would see. Check that everyone it is for can open \
          it on their own phone or computer, not only you on this one: who it is shared with, and \
-         what someone who isn't signed in gets. Where using it changes something you can put \
-         back, such as a ticked box, do it, see whether it is kept, and put it back. Change \
-         nothing else, write to nobody, and don't look up how it was made, in cards, chats or \
-         sessions.\n\n\
+         what someone who isn't signed in gets. Where using it changes only the thing itself, \
+         tells nobody and can be put back, such as a ticked box on a list, do it, see whether it \
+         is kept, and put it back at once. If you can't tell what it would set off, leave it and \
+         say so. Change nothing else, write to nobody, and don't look up how it was made, in \
+         cards, chats or sessions.\n\n\
          Your final text goes to the one who will tell them. Write only what you saw:\n\
          - What you couldn't open or try, and why. Put this first, and never guess at the rest.\n\
          - Each thing they asked for: whether it is there and works, and what is missing or \
