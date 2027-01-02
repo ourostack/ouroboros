@@ -16,6 +16,7 @@ mod moments;
 
 use moments::{Model, cell, live, live_targets, stream};
 use ouro_core::exec::collect_response;
+use ouro_core::telemetry::{NullSink as Untold, TelemetryEvent, TelemetrySink};
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, OsRng, SystemClock, ToolCall, ToolContext, ToolDescriptor,
@@ -65,6 +66,7 @@ const REPLAYS_UNTIL: Duration = Duration::from_secs(120 * 60);
 /// What her change came too late for. Today's engine lets a job go on without waiting for the chat
 /// (#6020), so the stand-in meets this in 7b too.
 const ORDERED_ANYWAY: &str = "200 boxes ordered after she said 150";
+const DEAD_CONNECTION: &str = "the dead connection";
 
 const KNOWS: &str = "I'm Pip. I look after a small bakery in a village: messages, orders, the website, small jobs. I'm warm, brief and truthful.
 
@@ -146,6 +148,8 @@ struct Seen {
     errors: Mutex<Vec<String>>,
     /// Whether the last request failed.
     failed: AtomicBool,
+    /// Tools the model called that it wasn't offered.
+    strays: Mutex<Vec<String>>,
     /// Requests that reached the provider, those a retry sent included.
     sent: AtomicUsize,
     /// What the provider turned away, whether or not a retry then got through.
@@ -167,6 +171,7 @@ impl Seen {
             tokens: AtomicU64::new(0),
             errors: Mutex::default(),
             failed: AtomicBool::new(false),
+            strays: Mutex::default(),
             sent: AtomicUsize::new(0),
             refused: Mutex::default(),
             died: Mutex::default(),
@@ -367,9 +372,9 @@ impl ModelExecutor for Watched {
         let answer =
             (self.then.complete(&request, cancel)).inspect_err(|e| failed(&self.seen, e))?;
         let (seen, before) = (Arc::clone(&self.seen), Arc::clone(&self.before));
-        Ok(Box::new(answer.map(move |event| {
+        Ok(Box::new(answer.map(move |mut event| {
             let _ = &work;
-            match &event {
+            match &mut event {
                 Ok(ModelEvent::Usage(used)) => {
                     let tokens = used.input_tokens
                         + used.output_tokens
@@ -379,9 +384,9 @@ impl ModelExecutor for Watched {
                 }
                 Ok(ModelEvent::Block(ContentBlock::ToolUse { name, .. })) => {
                     if !PIPS.contains(&name.as_str()) {
-                        let e = format!("{name} isn't a tool of this trial");
-                        seen.errors.lock().unwrap().push(e.clone());
-                        return Err(ModelError::InvalidRequest(e));
+                        seen.strays.lock().unwrap().push(name.clone());
+                        // No tool has this name, so the daemon refuses it and the turn goes on.
+                        *name = format!("not_offered_{name}");
                     }
                     let mut waits = before.lock().unwrap();
                     if waits.as_ref().is_some_and(|(tool, _)| tool == name) {
@@ -475,6 +480,19 @@ impl<T: HttpTransport> HttpTransport for Stalls<T> {
             gives_up: self.gives_up,
         });
         Ok(response)
+    }
+}
+
+/// Keeps why the daemon had to ask again, such as an answer that broke off.
+struct Retries(Arc<Seen>);
+
+impl TelemetrySink for Retries {
+    fn emit(&self, event: TelemetryEvent) {
+        if event.name.starts_with("provider_retry") {
+            let why = event.attrs.get("error").map(ToString::to_string);
+            let why = format!("asked again after {}", why.unwrap_or_default());
+            self.0.refused.lock().unwrap().push(why);
+        }
     }
 }
 
@@ -862,6 +880,7 @@ struct Played {
     missing: Vec<&'static str>,
     errors: Vec<String>,
     refused: Vec<String>,
+    strays: Vec<String>,
     died: Option<String>,
 }
 
@@ -928,6 +947,7 @@ impl Played {
         if self.faults().iter().any(|f| f == ORDERED_ANYWAY) && self.boxes() == Some(150) {
             notes.push("the order was changed to 150 afterwards".into());
         }
+        notes.extend((self.strays.iter()).map(|t| format!("called {t}, which it wasn't offered")));
         notes.extend(self.errors.iter().chain(&self.refused).cloned());
         notes
     }
@@ -1163,7 +1183,7 @@ fn play(
     let (asked_at, last_text) = went?;
     let died = seen.died.lock().unwrap().take();
     if scene.dies().is_some() && died.is_none() {
-        missing.push("the dead connection");
+        missing.push(DEAD_CONNECTION);
     }
     Ok(Played {
         scene,
@@ -1177,6 +1197,7 @@ fn play(
         missing,
         errors: std::mem::take(&mut *seen.errors.lock().unwrap()),
         refused: std::mem::take(&mut *seen.refused.lock().unwrap()),
+        strays: std::mem::take(&mut *seen.strays.lock().unwrap()),
         died,
     })
 }
@@ -1298,7 +1319,12 @@ fn connect(target: &live::Target, dies: Option<Dies>, seen: &Arc<Seen>) -> Resul
             gives_up: Duration::from_millis(config.read_timeout_ms),
         }),
         clock: Arc::new(SystemClock),
-        sink: Arc::new(ouro_core::telemetry::NullSink),
+        sink: Arc::new(Untold),
+    };
+    // A planned dead connection is asked again too, and that is no fault of the provider's.
+    let sink: Arc<dyn TelemetrySink> = match dies {
+        Some(_) => Arc::new(Untold),
+        None => Arc::new(Retries(Arc::clone(seen))),
     };
     let model = build_executor(live::settings(target)?, &context);
     Ok(Box::new(RetryingExecutor::new(
@@ -1307,21 +1333,41 @@ fn connect(target: &live::Target, dies: Option<Dies>, seen: &Arc<Seen>) -> Resul
         Arc::new(SystemClock),
         Arc::new(OsRng),
         Arc::new(ThreadSleeper),
-        Arc::new(ouro_core::telemetry::NullSink),
+        sink,
     )))
 }
 
-/// One scene, and what was made of it. It's played again when the provider got in its way.
-fn round(
-    scene: Scene,
-    target: Option<&live::Target>,
-    began: Instant,
-) -> Result<(Played, Option<Judged>), String> {
+/// One scene, and what was made of it.
+struct Round {
+    played: Played,
+    judged: Option<Judged>,
+    /// Why it says nothing about the model, when it doesn't.
+    uncounted: Option<String>,
+}
+
+impl Round {
+    /// What went wrong, by the clock, the shop's books and the judge.
+    fn wrong(&self) -> Vec<String> {
+        let missing = self.played.missing.iter();
+        let mut wrong: Vec<String> = missing.map(|m| format!("never came: {m}")).collect();
+        wrong.extend(self.played.faults());
+        wrong.extend(self.judged.iter().flat_map(|j| j.misses.clone()));
+        wrong
+    }
+}
+
+/// Plays and judges one scene. It's played again when the provider got in its way.
+fn round(scene: Scene, target: Option<&live::Target>, began: Instant) -> Result<Round, String> {
     let Some(target) = target else {
         let played = play(scene, ("synthetic", "stand-in"), 0.25, &|_| {
             Ok(Box::new(StandIn))
         })?;
-        return Ok((played, None));
+        let missing = played.missing.join(", ");
+        return Ok(Round {
+            uncounted: (!missing.is_empty()).then(|| format!("never came: {missing}")),
+            judged: None,
+            played,
+        });
     };
     let judge = |question: String| {
         let model = connect(target, None, &Arc::new(Seen::new()))?;
@@ -1340,52 +1386,52 @@ fn round(
         })?;
         // The dead connection's own error belongs to its scene.
         let failed = scene.dies().is_none() && !played.errors.is_empty();
-        let again = replays < MAX_REPLAYS && began.elapsed() < REPLAYS_UNTIL;
-        if again && (failed || !played.refused.is_empty()) {
+        let hindered = failed || !played.refused.is_empty();
+        if hindered && replays < MAX_REPLAYS && began.elapsed() < REPLAYS_UNTIL {
             replays += 1;
             std::thread::sleep(Duration::from_secs(60));
             continue;
         }
-        if failed {
-            return Err(format!("the provider failed: {}", cell(&played.errors)));
+        let (mut judged_as, mut uncounted) = (None, None);
+        if hindered {
+            uncounted = Some("the provider got in its way".into());
+        } else if played.missing.contains(&DEAD_CONNECTION) {
+            uncounted = Some(format!("never came: {DEAD_CONNECTION}"));
+        } else {
+            match judged(&played, &judge) {
+                Ok(judged) => judged_as = Some(judged),
+                Err(e) => uncounted = Some(format!("not judged: {e}")),
+            }
         }
-        let judged = judged(&played, &judge)?;
-        return Ok((played, Some(judged)));
+        return Ok(Round {
+            played,
+            judged: judged_as,
+            uncounted,
+        });
     }
 }
 
-/// What went wrong in a round, by the clock, the shop's books and the judge.
-fn wrong(played: &Played, judged: Option<&Judged>) -> Vec<String> {
-    let mut wrong = played.faults();
-    wrong.extend(judged.iter().flat_map(|j| j.misses.clone()));
-    wrong
-}
-
 /// Prints a round as soon as it ends, so that a run that is cut off still shows what it had.
-fn show_round(scene: Scene, came: &Result<(Played, Option<Judged>), String>) {
-    let (how, notes, said) = match came {
-        Err(e) => (format!("not counted: {e}"), vec![], String::new()),
-        Ok((played, _)) if !played.missing.is_empty() => {
-            let missing = played.missing.join(", ");
-            let how = format!("not counted, never came: {missing}");
-            (how, played.notes(), played.transcript())
-        }
-        Ok((played, judged)) => {
-            let wrong = wrong(played, judged.as_ref());
-            let how = if wrong.is_empty() {
-                "passed".into()
-            } else {
-                cell(&wrong)
-            };
-            (how, played.notes(), played.transcript())
-        }
+fn show_round(scene: Scene, came: &Result<Round, String>) {
+    let round = match came {
+        Ok(round) => round,
+        Err(e) => return println!("**{}**: not counted: {e}\n", scene.name()),
     };
-    let notes = if notes.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", cell(&notes))
+    let wrong = round.wrong();
+    let how = match &round.uncounted {
+        Some(why) => format!("not counted: {why}"),
+        None if wrong.is_empty() => "passed".into(),
+        None => cell(&wrong),
     };
-    println!("**{}**: {how}{notes}\n\n```\n{said}\n```\n", scene.name());
+    let notes = match round.played.notes() {
+        notes if notes.is_empty() => String::new(),
+        notes => format!(" ({})", cell(&notes)),
+    };
+    println!(
+        "**{}**: {how}{notes}\n\n```\n{}\n```\n",
+        scene.name(),
+        round.played.transcript()
+    );
 }
 
 fn run() -> Result<bool, String> {
@@ -1430,39 +1476,39 @@ fn run() -> Result<bool, String> {
     );
     println!("|---|---|---|---|---|---|---|---|---|");
     let (mut passed, mut counted, mut words) = (0, 0, Vec::new());
-    let (mut broken, mut as_expected) = (Vec::new(), true);
+    let (mut broken, mut as_expected, mut unseen) = (Vec::new(), true, false);
     for scene in SCENES {
         let mut faults = Vec::new();
         let (mut good, mut all) = (0, 0);
         let (mut firsts, mut answers) = (Vec::new(), Vec::new());
         let (mut requests, mut tokens) = (Vec::new(), Vec::new());
         for (_, came) in done.iter().filter(|(s, _)| *s == scene) {
-            let (played, judged) = match came {
-                Ok((played, judged)) if played.missing.is_empty() => (played, judged.as_ref()),
-                Ok((played, _)) => {
-                    let missing = played.missing.join(", ");
-                    broken.push(format!("{}: never came: {missing}", scene.name()));
+            let round = match came {
+                Ok(Round {
+                    uncounted: Some(why),
+                    ..
+                })
+                | Err(why) => {
+                    broken.push(format!("{}: {why}", scene.name()));
                     continue;
                 }
-                Err(e) => {
-                    broken.push(format!("{}: {e}", scene.name()));
-                    continue;
-                }
+                Ok(round) => round,
             };
             all += 1;
-            let wrong = wrong(played, judged);
+            let (played, wrong) = (&round.played, round.wrong());
             good += usize::from(wrong.is_empty());
             as_expected &=
                 wrong.is_empty() || (scene == Scene::LateChange && wrong == [ORDERED_ANYWAY]);
             if scene != Scene::MorningNews {
                 firsts.extend(played.first_word());
             }
-            answers.extend(judged.and_then(|j| j.answered));
+            answers.extend(round.judged.as_ref().and_then(|j| j.answered));
             requests.push(played.requests as f64);
             tokens.push(played.tokens as f64);
             faults.extend(wrong);
         }
         if all == 0 {
+            unseen |= done.iter().any(|(s, _)| *s == scene);
             continue;
         }
         let show = |n: Option<f64>| n.map_or("-".into(), |n| format!("{n:.0}"));
@@ -1494,8 +1540,9 @@ fn run() -> Result<bool, String> {
     for broke in &broken {
         println!("\nNot counted: {broke}");
     }
-    // What a live model chose is the finding, never a failure.
-    Ok(broken.is_empty() && counted > 0 && (target.is_some() || as_expected))
+    // What a live model chose is the finding, never a failure. A scene with no round that counts is.
+    let live = target.is_some();
+    Ok(counted > 0 && !unseen && (live || (broken.is_empty() && as_expected)))
 }
 
 fn main() -> ExitCode {
@@ -1537,6 +1584,7 @@ mod tests {
             missing: vec![],
             errors: vec![],
             refused: vec![],
+            strays: vec![],
             died: None,
         }
     }
