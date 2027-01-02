@@ -761,9 +761,9 @@ pub(crate) fn find_with(
                 None if cut_off_call(input).is_some() => {
                     known = false;
                     let why = cut_off_call(input).unwrap_or_default();
-                    ContentBlock::tool_result(id, why, true)
+                    ContentBlock::not_run(id, why)
                 }
-                None if waited => ContentBlock::tool_result(id, never_began(name), true),
+                None if waited => ContentBlock::not_run(id, never_began(name)),
                 // The sub-agent isn't part of this turn, so its work wasn't cut off with the wait.
                 None if name == WAIT => {
                     let why = "`subagent_wait` did not run to its end, because the daemon restarted. Call it again with the same id to hear where the sub-agent stands.";
@@ -1471,10 +1471,9 @@ mod tests {
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
         assert_eq!(
             history[2].content,
-            [ContentBlock::tool_result(
+            [ContentBlock::not_run(
                 "call_0",
-                cut_off_call(&json!("{\"to\": \"a")).unwrap(),
-                true
+                cut_off_call(&json!("{\"to\": \"a")).unwrap()
             )]
         );
     }

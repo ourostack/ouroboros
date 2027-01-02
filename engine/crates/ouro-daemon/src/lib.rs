@@ -296,6 +296,11 @@ const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It 
 /// within 6 s and half were still silent at 40 s. Fairly sure of the size, not of the second.
 const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// How long a first word may take before the answer goes ahead without it. Chosen by the agent on
+/// #6575, 2027-01-02, after one came 89 s late: over three times [`WORD_WITHIN`], and less than the
+/// 30 s after which a silent model is asked again, which a word would then wait for too. A guess.
+const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
@@ -320,6 +325,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         wrote: false,
         // A caller hears nothing written, so a call needs its own way to be told (#4434).
         word_within: (waits && to.sense != "voice").then_some(WORD_WITHIN),
+        word_late: Some(WORD_LATE),
     })
 }
 
@@ -5144,7 +5150,7 @@ impl Daemon {
             // Unless their own folder shows that they did.
             let began = |id: &String| left.iter().any(|(_, asked)| asked.call == *id);
             for (id, name) in after.filter(|(id, _)| open.contains(id) && !began(id)) {
-                let result = ContentBlock::tool_result(id, resume::never_began(name), true);
+                let result = ContentBlock::not_run(id, resume::never_began(name));
                 let result = serde_json::to_value(&result).map_err(ArcError::from)?;
                 shared.arc.keep_call_result(key, attempt, &result)?;
             }

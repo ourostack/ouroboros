@@ -3642,6 +3642,7 @@ impl McpClientTools {
         ToolOutcome {
             content: text,
             is_error: result.is_error,
+            not_run: false,
             media: result.images(),
         }
     }

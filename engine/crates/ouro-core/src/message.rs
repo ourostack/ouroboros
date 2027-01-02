@@ -58,6 +58,9 @@ pub enum ContentBlock {
         tool_search: bool,
         #[serde(default)]
         is_error: bool,
+        /// The call never ran. Unset, it may have: it was cut off, say, or its hook hid the result.
+        #[serde(default, skip_serializing_if = "is_false")]
+        not_run: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -117,9 +120,19 @@ impl ContentBlock {
             content: content.into(),
             tool_search: false,
             is_error,
+            not_run: false,
             cache_control: None,
             media: Vec::new(),
         }
+    }
+
+    /// The result of a call that never ran, and why.
+    pub fn not_run(id: impl Into<String>, why: impl Into<String>) -> Self {
+        let mut result = Self::tool_result(id, why, true);
+        if let Self::ToolResult { not_run, .. } = &mut result {
+            *not_run = true;
+        }
+        result
     }
 
     pub fn tool_result_with_media(
@@ -133,6 +146,7 @@ impl ContentBlock {
             content: content.into(),
             tool_search: false,
             is_error,
+            not_run: false,
             cache_control: None,
             media,
         }
@@ -386,6 +400,7 @@ fn sendable_block(block: &ContentBlock, max_px: u32) -> Option<ContentBlock> {
         } => Some(ContentBlock::ToolResult {
             tool_use_id: tool_use_id.clone(),
             tool_search: false,
+            not_run: false,
             content: if is_blank(content) {
                 EMPTY_TOOL_RESULT.to_string()
             } else {
@@ -549,6 +564,8 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     pending_trim: None,
                     turn_clock: None,
                     wait: None,
+                    stand_in: None,
+                    shown: false,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
                 },
@@ -711,6 +728,13 @@ pub struct Message {
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::waiting::Wait>,
+    /// Who wrote this step in place of the turn's own model, so that one goes on with the turn after
+    /// an approval or a restart. Never sent to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<Box<crate::exec::ModelFallback>>,
+    /// Whether the person the turn answers saw its text as it was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown: bool,
     /// Internal non-wire provenance flag marking assistant messages injected out-of-band by
     /// proactive outbound delivery recording (`outbound_record`). Never sent on provider wires,
     /// and never treated by approval recovery as a completed turn assistant reply.
@@ -734,6 +758,8 @@ impl Message {
             pending_trim: None,
             turn_clock: None,
             wait: None,
+            stand_in: None,
+            shown: false,
             proactive_outbound: false,
             removed: None,
         }
@@ -749,6 +775,8 @@ impl Message {
             pending_trim: None,
             turn_clock: None,
             wait: None,
+            stand_in: None,
+            shown: false,
             proactive_outbound: false,
             removed: None,
         }
@@ -764,6 +792,8 @@ impl Message {
             pending_trim: None,
             turn_clock: None,
             wait: None,
+            stand_in: None,
+            shown: false,
             proactive_outbound: false,
             removed: None,
         }
@@ -779,6 +809,8 @@ impl Message {
             pending_trim: None,
             turn_clock: None,
             wait: None,
+            stand_in: None,
+            shown: false,
             proactive_outbound: false,
             removed: None,
         }
