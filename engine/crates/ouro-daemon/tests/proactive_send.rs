@@ -5485,7 +5485,7 @@ impl World {
         write_file(
             &self.root,
             "habits/heartbeat.md",
-            "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+            "---\ncadence: 30m\nstatus: paused\npause_reason: Isolating the scheduled job.\npause_until: permanent\n---\nBeat.\n",
         );
     }
 
