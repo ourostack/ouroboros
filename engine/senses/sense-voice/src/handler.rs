@@ -534,8 +534,15 @@ impl VoiceHandler {
                 Act::Tell(frame) => {
                     let _ = self.control.tell_model(call_id, frame);
                 }
-                Act::Press(keys) => {
-                    let _ = self.control.send_dtmf(call_id, &keys);
+                Act::Press(press) => {
+                    let result = self.control.send_dtmf(call_id, &press.keys);
+                    let event = match &result {
+                        Ok(()) => TelemetryEvent::new("sense_voice", "keypad_sent", Level::Info, now_ms()),
+                        Err(error) => TelemetryEvent::new("sense_voice", "keypad_error", Level::Error, now_ms())
+                            .attr("error_code", error.code),
+                    };
+                    self.telemetry.emit(event.attr("call_id", call_id));
+                    self.talk(call_id, |talk| talk.keys_sent(&press, &result, Instant::now()));
                 }
                 // It waits until they've heard the goodbye, and the line's audio can't.
                 Act::HangUp => {
@@ -1164,6 +1171,12 @@ impl VoiceHandler {
     pub(crate) fn open_when_due(&self, client: &Arc<SenseClient>, call_id: &str) {
         self.hear_from_host(client, call_id);
         let talks = lock(&self.talks).contains_key(call_id);
+        if self.talk(call_id, |talk| talk.caller().is_none()) == Some(true) {
+            if let Some(call) = lock(&self.calls).get_mut(call_id) {
+                call.opening = None;
+            }
+            return;
+        }
         let (text, waited) = {
             let mut calls = lock(&self.calls);
             let Some(call) = calls.get_mut(call_id) else {
