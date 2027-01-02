@@ -371,15 +371,15 @@ const HANDS_OFF_IN: [&str; 3] = ["imessage", "teams", "telegram"];
 const ASKED_TWICE_IN: [&str; 5] = ["imessage", "teams", "telegram", "mail", "a2a"];
 
 /// Told in the chats that hand work off.
-const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off and tell them you're on it, then end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+const HANDS_OFF: &str = "Their next message waits while you're busy. Look up, record and reply here. Shell, files and sub-agents belong to jobs now. Once the work is clear, start it with hand_off, tell them and end the turn. The result wakes you. Pass changes with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
 
 /// Told after [`HANDS_OFF`] in a chat that doesn't stream: no call runs until the reply is whole, so
 /// an answer waits for every note and hand-off written before it or behind it (#6584).
-const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to a question of theirs, send it by itself with send_message before you write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them. When all you'd say is that you're on it, send that in the same reply as the hand_off, after it.";
+const ANSWER_FIRST: &str = "Calls wait for the whole reply. Once you know the answer, send it by itself with send_message before notes, cards or hand-offs. Say what else you'll do. Make those calls in your next reply; report failures. A bare 'on it' goes after hand_off in the same reply.";
 
 /// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
 /// only of what the person wants done, so agents said they couldn't change it there and left it.
-const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same way: hand off the edit to your psyche in the turn you see it's due, with the new text in `job` and that it's your own idea, and say it's changed once you're woken with that.";
+const HANDS_OFF_ITS_OWN: &str = "When due, hand off the edit to your psyche this turn. Put the new text and that it's your idea in `job`. Report it once confirmed.";
 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
