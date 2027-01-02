@@ -3759,9 +3759,32 @@ impl Host {
                     && job.params.transport == "a2a"
                     && handed.from.starts_with("scheduled:")
                     && !says(&sent(LANDED_WITHOUT_RELAY)?);
-                Ok((own, trying, lost, landed, turn, submitted))
+                let reported = if job.params.transport == "a2a"
+                    && own.as_ref().is_none_or(|own| own.receipt.is_none())
+                {
+                    let reader = match turn.as_deref() {
+                        Some(turn) => format!("i.idempotency_key = {}", sql_text(turn)),
+                        None => format!(
+                            "json_extract(i.payload, '$.sense_id') = 'a2a' AND \
+                             json_extract(i.payload, '$.params.conversation_id') = {}",
+                            sql_text(conversation_id)
+                        ),
+                    };
+                    let reported = format!(
+                        "j.status IN ('unknown', 'cleared') AND EXISTS (SELECT 1 FROM scheduled_tasks n \
+                         WHERE n.id = 'peer-undelivered-' || j.digest) \
+                         AND (j.idempotency_key = {key} OR j.idempotency_key IN \
+                         (SELECT s.value FROM inbound_journal i, json_each(i.payload, '$.peer_sends') s \
+                         WHERE {reader}))",
+                        key = sql_text(handed.key),
+                    );
+                    says(&sent(&reported)?)
+                } else {
+                    false
+                };
+                Ok((own, trying, lost, landed, turn, submitted, reported))
             });
-        let (own, trying, lost, landed, turn, submitted) = match read {
+        let (own, trying, lost, landed, turn, submitted, reported) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.fail_handed(
@@ -3846,28 +3869,8 @@ impl Host {
         }
         // The retry's private notice owns the outcome of this exact send, including one the
         // reading turn sent itself. A second omission wake would give conflicting resend advice.
-        if job.params.transport == "a2a" {
-            let reader = match turn.as_deref() {
-                Some(turn) => format!("i.idempotency_key = {}", sql_text(turn)),
-                // Unsaved reads have no join. As for delivered words above, a send in this
-                // chat since the hand-off can cover them; its exact journal owns the notice.
-                None => format!(
-                    "json_extract(i.payload, '$.sense_id') = 'a2a' AND \
-                     json_extract(i.payload, '$.params.conversation_id') = {}",
-                    sql_text(conversation_id)
-                ),
-            };
-            let reported = format!(
-                "j.status IN ('unknown', 'cleared') AND EXISTS (SELECT 1 FROM scheduled_tasks n \
-                 WHERE n.id = 'peer-undelivered-' || j.digest) \
-                 AND (j.idempotency_key = {key} OR j.idempotency_key IN \
-                 (SELECT s.value FROM inbound_journal i, json_each(i.payload, '$.peer_sends') s \
-                 WHERE {reader}))",
-                key = sql_text(handed.key),
-            );
-            if says(&sent(&reported)) {
-                return true;
-            }
+        if reported {
+            return true;
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
@@ -3919,8 +3922,7 @@ impl Host {
                     // One refused for good, as by a call that has ended, never goes under this key:
                     // its writer hears of it now.
                     Ok(Some(sent)) => {
-                        if job.params.transport == "a2a"
-                            && sent.status == SideEffectStatus::Attempted
+                        if job.params.transport == "a2a" && sent.status == SideEffectStatus::Attempted
                         {
                             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
                             self.book_replay(job, ctx.attempt);
