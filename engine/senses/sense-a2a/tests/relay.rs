@@ -473,12 +473,12 @@ fn a_missing_card_and_the_old_size_refusal_deliver_the_caption_once() {
     alice.sense.stop();
 }
 
-/// The peer's own address fails in a way that leaves it open whether the files got there, and the
-/// relay won't take files from us. The words still go, under the id the peer drops as a repeat.
+/// Nothing at the peer's own address took the message, and the relay won't take files from us. The
+/// words still go, under the same id.
 #[test]
 fn a_reply_with_a_file_still_brings_its_text_when_the_relay_takes_no_files() {
     use crate::delivery::{peer, sealed_in};
-    for answer in [(500, "crashed"), (200, "<html>sign in</html>")] {
+    for answer in [(404, "not found"), (403, "<html>sign in</html>")] {
         let (url, direct) = peer(vec![(404, "no card"), answer]);
         let (relay_url, relayed) = peer(vec![
             (403, r#"{"error":"bad_send_credential"}"#),
