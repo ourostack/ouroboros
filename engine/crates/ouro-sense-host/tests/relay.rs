@@ -1710,6 +1710,102 @@ fn a_refused_message_another_copy_answered_is_not_told_of() {
     client.shutdown();
 }
 
+/// Another machine that has answered the messages it holds.
+#[derive(Default)]
+struct Answered(Mutex<Vec<&'static str>>);
+
+impl Answered {
+    fn has(&self, key: &str) -> bool {
+        self.0.lock().unwrap().contains(&key)
+    }
+}
+
+impl Copies for Answered {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, key: &str) -> bool {
+        self.has(key)
+    }
+    fn given(&self, key: &str) -> Say {
+        self.still_mine(key, false)
+    }
+    fn still_mine(&self, key: &str, _: bool) -> Say {
+        match self.has(key) {
+            true => Say::Done,
+            false => Say::Act,
+        }
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+/// The turn that tells of a refusal comes after it, and another machine may have answered by then.
+#[test]
+fn a_refusal_is_not_told_once_another_machine_answered_what_was_refused() {
+    type Keys = &'static [&'static str];
+    const BOTH: Keys = &["chat:chat-dm:k1", "chat:chat-dm:k2"];
+    // As from a sense that only one machine hears, which says where its chat is reached.
+    let asks = |key: &str, text: &str| ouro_sense_sdk::InboundParams {
+        transport_meta: json!({"route": {}}),
+        ..dm(key, text)
+    };
+    let blocked = || TurnReply::Text("It was blocked.".into());
+    // What was answered before the telling turn, and while it ran; what that says; what goes out.
+    let cases: [(Keys, Keys, TurnReply, usize); 5] = [
+        (&[], &[], blocked(), 1),
+        (BOTH, &[], blocked(), 0),
+        (&[], BOTH, blocked(), 0),
+        // Left without a word, the host's own line would go.
+        (&[], BOTH, TurnReply::Silent, 0),
+        // Nobody answered the other one.
+        (&BOTH[..1], &[], blocked(), 1),
+    ];
+    for (before, meanwhile, says, goes) in cases {
+        let other = Arc::new(Answered::default());
+        let (theirs, telling) = (other.clone(), Arc::new(Mutex::new(0)));
+        let (ran, held) = (telling.clone(), Arc::new(Hold::default()));
+        let reading = held.clone();
+        let reply = says.clone();
+        let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+            if req.text != "is it done?" {
+                *ran.lock().unwrap() += 1;
+                theirs.0.lock().unwrap().extend(meanwhile);
+                return reply.clone();
+            }
+            reading.arrive_and_wait();
+            wait_for("the second message joins", || req.cancel.steering_len() > 0);
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            theirs.0.lock().unwrap().extend(before);
+            TurnReply::Refused {
+                reason: ouro_core::Refusal::from("cyber"),
+                already_sent: false,
+            }
+        };
+        let rig = rig_with(FnRunner::new(run), |_| {});
+        rig.host.set_copies(other);
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        client.send_inbound(&asks("k1", "is it done?")).unwrap();
+        held.wait_arrived();
+        client.send_inbound(&asks("k2", "and the other?")).unwrap();
+        wait_for("the second message", || {
+            rig.store.turn_attempt(BOTH[1]).unwrap().is_some()
+        });
+        held.release();
+        assert!(rig.host.wait_idle(T));
+        assert!(rig.store.turn_refused(BOTH[0]).unwrap());
+        assert_eq!(rec.texts().len(), goes, "{before:?} {meanwhile:?} {says:?}");
+        let ran = *telling.lock().unwrap();
+        assert_eq!(ran, usize::from(before != BOTH), "{before:?}");
+        client.shutdown();
+    }
+}
+
 #[test]
 fn a_hand_off_held_by_a_pause_goes_out_after_it() {
     let chat = Chat::running(false, Box::new(|_, _| TurnReply::Silent));
