@@ -17,7 +17,7 @@ name: rust-v2-release
 #   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
 #   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
 #   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
-#   publishes a GitHub Release. `release` needs every build, so a failing gate stops it.
+#   publishes a GitHub Release. `release` waits for every build and check, so a failing gate stops it.
 # - A manual run on another branch does all of that except publish.
 # - On a branch, binary_verification_only starts and packages all five targets without
 #   signing, notarization, service startup or publishing.
@@ -473,7 +473,8 @@ jobs:
   check-binaries:
     name: check (${{ matrix.target }})
     needs: [resolve-version, build-binaries]
-    if: ${{ !cancelled() && needs.build-binaries.result == 'success' }}
+    # Also when a build failed: the other systems' programs are still tested, and this one's check fails without its programs.
+    if: ${{ !cancelled() && needs.build-binaries.result != 'skipped' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
@@ -1059,11 +1060,16 @@ jobs:
           fetch-depth: 0
           filter: blob:none
 
+      # Or GitHub threw the Windows ones away to make room, which no build puts back.
       - name: Say whether the libraries changed
         id: libraries
         env:
           BEFORE: ${{ github.event.before }}
-        run: git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/rust-toolchain.toml || echo "libraries=changed" >> "$GITHUB_OUTPUT"
+        run: |
+          KEPT="$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=rust-v2-release-x86_64-pc-windows-msvc-" --jq .total_count || echo unknown)"
+          if [ "$KEPT" = 0 ] || ! git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/rust-toolchain.toml; then
+            echo "libraries=changed" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Find what was built ahead
         timeout-minutes: 23
@@ -1198,7 +1204,7 @@ jobs:
         run: echo "done=true" >> "$GITHUB_OUTPUT"
 
   # Builds ahead start from main's caches, which only main may save. The jobs above save them only when they build,
-  # and never for Windows, so this does it whenever the libraries change. No release waits for it.
+  # and never for Windows, so this does it whenever the libraries change or Windows has none. No release waits for it.
   caches:
     name: main's cargo cache (${{ matrix.key }})
     needs: ahead

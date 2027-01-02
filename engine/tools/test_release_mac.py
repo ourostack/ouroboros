@@ -144,12 +144,22 @@ class Take(unittest.TestCase):
         r.run("git", "fetch", "-q", "--tags")
         self.assertEqual([r.version(c) for c in self.commits[1:]], first)
 
+    def test_the_release_waits_for_a_check_that_github_doesnt_list_yet(self):
+        checks = ["check (x86_64-unknown-linux-gnu)", "check (aarch64-unknown-linux-gnu)", "check (x86_64-pc-windows-msvc)"]
+        for missing in checks:
+            there = [*PASSED, *(job(c) for c in checks if c != missing)]
+            with self.subTest(missing), mock.patch.object(r, "jobs", return_value=there), self.assertRaises(SystemExit) as stopped:
+                r.wait(3, 0)
+            self.assertIn(missing, str(stopped.exception))
+        with mock.patch.object(r, "jobs", return_value=[*PASSED, *map(job, checks)]):
+            r.wait(3, 0)
+
     def test_the_release_waits_for_the_other_systems_and_stops_when_one_fails(self):
         going = [job("build (x86_64-unknown-linux-gnu)", "in_progress")]
         failed = [job("container (arm64)", conclusion="failure"), *going]
-        with mock.patch.object(r, "jobs", side_effect=[[], going, PASSED, [*PASSED, *map(job, r.CHECKS), job(r.MAC, "in_progress")]]) as asked, mock.patch.object(r.time, "sleep"):
+        with mock.patch.object(r, "jobs", side_effect=[[], going, [*PASSED, *map(job, r.CHECKS), job(r.MAC, "in_progress")]]) as asked, mock.patch.object(r.time, "sleep"):
             r.wait(3, 45)
-        self.assertEqual(asked.call_count, 4)  # the third had no `check` yet, because GitHub doesn't list one before its build ends
+        self.assertEqual(asked.call_count, 3)
         with mock.patch.object(r, "jobs", return_value=failed), self.assertRaisesRegex(SystemExit, "arm64"):
             r.wait(3, 45)
         with mock.patch.object(r, "jobs", return_value=going), mock.patch.object(r.time, "sleep"), self.assertRaisesRegex(SystemExit, "Still waiting"):
