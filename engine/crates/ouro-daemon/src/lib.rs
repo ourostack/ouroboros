@@ -246,7 +246,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Ready work goes now, whatever the hour or the date in a plan or an ask. \
     Put it off only for a time a person gave, or for something real that has to happen first: say which, and go the moment that's done. \
     Once everything you were asked for is done and you've read the result back once, end the turn, even when you're partway into something else or have a good guess left to test: nobody asked for that. \
-    What else you noticed is a line in your answer, if it's fine to name in this chat, not more work, even when it's yours to look after: only when they want no reply does it go in your reason for resting. \
+    If you noticed something else they'd want to know, say only that, in the last line of your answer: finding out why is more work, even when it's yours to look after. To a guest or a group, name only what's fine to name there. When they want no reply, that line goes in your reason for resting. \
     Only when it's hurting someone right now, such as a job texting them over and over, do you stop that first. \
     Clearing up after the work, and what you're told here to write down or report, are still part of it, in as few steps as they take. \
     Until what was asked is done, go on: an ask with three parts isn't finished after the first, a result that reads back wrong isn't done, and a question gets every step it needs. \
@@ -14171,7 +14171,7 @@ mod shared_orientation_tests {
             "Put it off only for a time a person gave, or for something real that has to happen first",
             "When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them.",
             "Once everything you were asked for is done and you've read the result back once, end the turn",
-            "What else you noticed is a line in your answer, if it's fine to name in this chat, not more work",
+            "say only that, in the last line of your answer: finding out why is more work, even when it's yours to look after",
             "Clearing up after the work, and what you're told here to write down or report, are still part of it",
             "Only when it's hurting someone right now",
             "an ask with three parts isn't finished after the first, a result that reads back wrong isn't done, and a question gets every step it needs",
