@@ -1382,12 +1382,6 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], owners: &Value, now_ms: u6
         .collect()
 }
 
-/// When `key` was last read, if one of the `unread` entries covers it.
-fn last_read(unread: &BTreeMap<String, Option<u64>>, key: &str) -> Option<Option<u64>> {
-    let found = unread.iter().find(|(entry, _)| covers(entry, key));
-    found.map(|(_, at)| *at)
-}
-
 fn red_notices(
     seen: &mut Doctor,
     lines: &[Value],

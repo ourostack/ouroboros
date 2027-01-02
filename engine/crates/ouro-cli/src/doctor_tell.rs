@@ -2199,7 +2199,7 @@ mod tests {
 
     #[test]
     fn a_tool_server_is_told_once_across_an_unread_daemon_status() {
-        let runs = runs();
+        let mut runs = runs();
         let read = |runtime: Value| {
             let mut data = runtime;
             data["lanes"] = json!({});
@@ -2210,22 +2210,49 @@ mod tests {
         ]}}));
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         let before = std::fs::read(said(runs.home.path())).unwrap();
-        let down = read(json!({"unread_areas": ["mcp", "waiting", "turns", "macos", "desk"]}));
-        let unavailable = runs.run(None, &down, &down);
-        assert_eq!(unavailable["cleared"], 0);
-        assert_eq!(unavailable["sent"], false);
-        assert_eq!(std::fs::read(said(runs.home.path())).unwrap(), before);
+        for status in [None, Some(json!({"status": "ok", "senses": []}))] {
+            runs = Runs {
+                home: runs.home,
+                ..self::runs()
+            };
+            let mut data = json!({"mcp": {"unlisted": ["web"]}});
+            crate::doctor_report::add_unasked(status.as_ref(), &[], &mut data);
+            let down = read(data);
+            let unavailable = runs.run(None, &down, &down);
+            assert_eq!(unavailable["cleared"], 0);
+            assert_eq!(unavailable["sent"], false);
+            assert_eq!(std::fs::read(said(runs.home.path())).unwrap(), before);
+            assert!(runs.sent.borrow().is_empty());
+        }
+        runs = Runs {
+            home: runs.home,
+            ..self::runs()
+        };
         let back = runs.run(None, &red, &red);
         assert_eq!(back["new_red"], 0);
         assert_eq!(back["cleared"], 0);
-        assert_eq!(runs.sent.borrow().len(), 1);
+        assert!(runs.sent.borrow().is_empty());
 
+        runs = Runs {
+            home: runs.home,
+            ..self::runs()
+        };
         let green = read(json!({"mcp": {"servers": [
             {"name": "web", "status": "connected"}
         ]}}));
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(runs.sent.borrow().len(), 1);
+        assert!(
+            runs.sent.borrow()[0].contains("cleared"),
+            "{:?}",
+            runs.sent.borrow()
+        );
+        runs = Runs {
+            home: runs.home,
+            ..self::runs()
+        };
         assert_eq!(runs.run(None, &green, &green)["sent"], false);
-        assert_eq!(runs.sent.borrow().len(), 2);
+        assert!(runs.sent.borrow().is_empty());
     }
 
     #[test]

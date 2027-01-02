@@ -573,18 +573,7 @@ fn bundle_report(
     };
     let has = status.filter(waits).and_then(|s| s["plugins"].as_array());
     let has = has.into_iter().flatten().filter_map(Value::as_str);
-    let mut data = daemon.doctor_beside(status, &has.collect::<Vec<_>>());
-    if status.is_none() {
-        let mut unread = vec!["mcp", "waiting", "turns"];
-        if daemon.bundle().agent.desk {
-            unread.push("desk");
-        }
-        if cfg!(target_os = "macos") {
-            unread.push("macos");
-        }
-        data["unread_areas"] = json!(unread);
-    }
-    data
+    daemon.doctor_beside(status, &has.collect::<Vec<_>>())
 }
 
 const DATABASE_LOCK_LOST: &str = "database_lock_lost";
@@ -2874,7 +2863,7 @@ pub(super) fn add_unasked(status: Option<&Value>, unsettled: &[String], data: &m
         let areas = areas
             .chain(["build"])
             .chain(unsettled.iter().map(String::as_str));
-        data["unasked"] = json!(areas.collect::<Vec<_>>());
+        data["unread_areas"] = json!(areas.collect::<Vec<_>>());
     }
 }
 
@@ -2909,7 +2898,7 @@ fn unasked_line(areas: &Value) -> Option<Line> {
         ..Line::green(
             UNASKED,
             format!(
-                "couldn't check {}: the daemon isn't running, or didn't give its full status",
+                "couldn't check {}: the daemon isn't running, or didn't give its full status; run `ouro-v2 doctor` again once the daemon answers",
                 named.join(", ")
             ),
         )
@@ -3504,7 +3493,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let kills = data["macos_kills"].as_str();
     out.extend(kills.map(|says| Line::green(crate::launchd_check::MACOS_KILLS, says)));
     out.extend(mcp_lines(&data["mcp"]));
-    out.extend(unasked_line(&data["unasked"]));
+    out.extend(unasked_line(&data["unread_areas"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
         diagnostics
@@ -3887,22 +3876,6 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     for line in out.iter_mut().filter(|l| !l.ok) {
         line.settles = crate::passing_reds::settles(line, data);
     }
-    for area in data["unread_areas"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if !out.iter().any(|l| l.area == area && l.unread) {
-            out.push(Line {
-                unread: true,
-                ..Line::green(
-                    area,
-                    "not checked: daemon status could not be read; run `ouro-v2 doctor` again once the daemon answers",
-                )
-            });
-        }
-    }
     out
 }
 
@@ -3986,32 +3959,32 @@ mod tests {
             )
             .unwrap();
             let daemon = Daemon::open(&root).unwrap();
-            let report = bundle_report(&daemon, None, None);
-            let found = lines(&report);
-            let mut areas = vec!["mcp", "waiting", "turns"];
-            if desk {
-                areas.push("desk");
-            }
-            if cfg!(target_os = "macos") {
-                areas.push("macos");
-            }
-            for area in areas {
-                let line = found.iter().find(|l| l.area == area).unwrap();
+            let health = json!({"status": "ok", "senses": []});
+            for status in [None, Some(&health)] {
+                let mut report = bundle_report(&daemon, status, None);
+                add_unasked(status, &[], &mut report);
+                let found = lines(&report);
+                let line = found.iter().find(|l| l.area == UNASKED).unwrap();
                 assert!(line.unread && line.unproven(), "{line:?}");
-                assert_eq!(line.to_json()["unread"], true);
+                assert_eq!(line.to_json()["unasked"], report["unread_areas"]);
+                assert!(line.unasked.iter().any(|area| area == "waiting"));
+                assert!(line.unasked.iter().any(|area| area == "turns"));
+                assert_eq!(
+                    line.unasked.iter().any(|area| area == "macos"),
+                    cfg!(target_os = "macos")
+                );
                 let rendered = row(line, 0);
                 assert!(rendered.contains("unproven"), "{rendered}");
-                assert!(rendered.contains("not checked"), "{rendered}");
-                assert!(
-                    rendered.contains("daemon status could not be read"),
-                    "{rendered}"
-                );
+                assert!(rendered.contains("couldn't check"), "{rendered}");
+                assert!(rendered.contains("run `ouro-v2 doctor`"), "{rendered}");
+                if !desk {
+                    assert!(!found.iter().any(|l| l.area == "desk" && l.unread));
+                }
             }
-            if !desk {
-                assert!(!found.iter().any(|l| l.area == "desk" && l.unread));
-            }
-            let read = bundle_report(&daemon, Some(&json!({})), None);
-            assert!(!lines(&read).iter().any(|l| l.unread));
+            let full = json!({"mcp_servers": {"servers": []}});
+            let mut read = bundle_report(&daemon, Some(&full), None);
+            add_unasked(Some(&full), &[], &mut read);
+            assert!(read["unread_areas"].is_null());
         }
     }
 
