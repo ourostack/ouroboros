@@ -32,7 +32,7 @@ describe("coverage workflow contract", () => {
         .map((job) => ({ name: `${file} ${job.trim().split(":")[0]}`, job }))
     const everyJob = readdirSync(folder).filter((file) => file.endsWith(".yml")).flatMap(jobsIn)
     const queueAndMain = `runs-on: \${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}\n`
-    const onlyOnPush = /^    if: github\.event_name == 'push'(?!.*\|\|)/m
+    const neverOnPullRequests = /^    if: github\.event_name == '(?:push|merge_group)'(?!.*\|\|)/m
 
     // These take a machine only to report a failure, and this one comes sooner.
     const reportsOnly = (job: string) => job.includes("runs-on: ubuntu-24.04-arm\n")
@@ -41,7 +41,7 @@ describe("coverage workflow contract", () => {
     const releases = ["build-binaries", "check-binaries", "build-container", "caches"].map((name) => `rust-v2-release.yml ${name}`)
 
     const pullRequestsInTheLine = everyJob
-      .filter(({ name, job }) => !onlyOnPush.test(job) && !releases.includes(name))
+      .filter(({ name, job }) => !neverOnPullRequests.test(job) && !releases.includes(name))
       .filter(({ job }) => job
         .replace(queueAndMain, "")
         .replace(/github\.event_name == 'merge_group' && [^|\n]*\|\|/, "")
@@ -51,7 +51,7 @@ describe("coverage workflow contract", () => {
     const outsideTheLine = ["coverage.yml", "ax-xray.yml", "rust-v2-sim.yml", "v2-plugins.yml"]
       .flatMap(jobsIn)
       .filter(({ job }) => !reportsOnly(job))
-      .filter(({ job }) => !job.includes(onlyOnPush.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
+      .filter(({ job }) => !job.includes(neverOnPullRequests.test(job) ? "runs-on: ubuntu-26.04\n" : queueAndMain))
     expect(["coverage.yml", "rust-v2-sim.yml"].flatMap(jobsIn).filter(({ job }) => reportsOnly(job)).map(({ name }) => name.split(" ")[1])).toEqual([
       "early-prepass", "early-static-checks", "integration", "early-integration-hermetic", "early-integration-windows-friends",
       "early-integration-eval-sandbox", "package-e2e", "early-sim-and-eval", "gate",
