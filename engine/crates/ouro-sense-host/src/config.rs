@@ -96,7 +96,8 @@ pub struct HostConfig {
     pub redactor: Arc<SecretRedactor>,
     /// Confirmed custody is required before any stored copy is hidden.
     pub chat_vault: Option<Arc<dyn crate::chat_secrets::ChatSecretVault>>,
-    /// How long after the vault failed to give the secrets saved from chats to ask it again.
+    /// How long after a secret saved from a chat couldn't be read or its copies hidden to try
+    /// again; twice as long each time, up to a day.
     pub chat_vault_retry: std::time::Duration,
     /// How often a running turn renews its typing indicator, and notes that it is still alive.
     /// Senses drop an indicator a while after its last start (Teams, iMessage and Telegram after

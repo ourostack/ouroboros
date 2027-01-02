@@ -23,8 +23,12 @@ pub fn restore(
     if items.is_empty() {
         return Ok(());
     }
-    let (mut loaded, mut unanswered, mut gone) = (Vec::new(), None, None);
+    let (mut unanswered, mut gone) = (None, None);
+    let known = store.loaded_chat_items();
     for item in items {
+        if known.contains(&item) {
+            continue;
+        }
         let read = match vault {
             Some(vault) => vault.read(&item, cancel),
             None => Err("this agent has no vault here".into()),
@@ -33,7 +37,6 @@ pub fn restore(
             Ok(Some(value)) if !value.is_empty() => {
                 redactor.add_vault_value(&value);
                 store.register_chat_secret(&item, &value).map_err(failed)?;
-                loaded.push(value);
             }
             Ok(_) => {
                 gone.get_or_insert(item);
@@ -43,12 +46,10 @@ pub fn restore(
             }
         }
     }
-    if !loaded.is_empty() {
+    if !store.loaded_chat_items().is_empty() {
         store.recheck_chat_secrets().map_err(|e| {
-            let why = loaded
-                .iter()
-                .fold(e.to_string(), |why, value| why.replace(value, "[secret]"));
-            Unrestored::Cleanup(why)
+            let why = e.to_string();
+            Unrestored::Cleanup(store.hide_chat_text(&why).unwrap_or_default())
         })?;
     }
     match (unanswered, gone) {
@@ -59,13 +60,13 @@ pub fn restore(
 }
 
 /// Why [`restore`] isn't done.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unrestored {
     /// The vault didn't answer for every value; worth asking again.
     Vault(String),
     /// The vault answered, and has no value for this item any more.
     Gone(String),
-    /// A stored copy couldn't be hidden. Asking again soon finds the same.
+    /// A stored copy couldn't be hidden.
     Cleanup(String),
 }
 
@@ -84,13 +85,15 @@ impl std::fmt::Display for Unrestored {
             ),
             Self::Cleanup(why) => write!(
                 f,
-                "A stored copy of a secret saved from a chat couldn't be hidden: {why}"
+                "A stored copy of a secret saved from a chat couldn't be hidden: {why}. I try again later."
             ),
         }
     }
 }
 
-pub fn keep(
+/// Saves `value` in the vault and returns its item. From then on new text is stored without it,
+/// and [`restore`] hides what is stored already. One saved before keeps its item.
+pub fn save(
     store: &ArcStore,
     redactor: &SecretRedactor,
     vault: Option<&dyn ChatSecretVault>,
@@ -104,6 +107,16 @@ pub fn keep(
         "The vault is unavailable. I haven't hidden the only copy; it is still usable here. \
          Retry `keep_secret` when the vault is available.",
     )?;
+    if let Some(item) = store.chat_secret_item(value)
+        && store
+            .chat_secret_items()
+            .is_ok_and(|items| items.contains(&item))
+        && vault
+            .read(&item, cancel)
+            .is_ok_and(|saved| saved.as_deref() == Some(value))
+    {
+        return Ok(item);
+    }
     let item = format!("chat-secrets/{}", random_hex(&OsRng, 16));
     let failed = |why: String| {
         format!(
@@ -118,6 +131,25 @@ pub fn keep(
         _ => return Err(failed("the vault did not return the saved value".into())),
     }
     redactor.add_vault_value(value);
+    store.refer_to_chat_secret(&item, value).map_err(|e| {
+        format!(
+            "The value is in the vault as {item}, but this store couldn't note it: {}. \
+             Retry `keep_secret`; do not say it is hidden.",
+            e.to_string().replace(value, "[secret]")
+        )
+    })?;
+    Ok(item)
+}
+
+/// Saves `value` and hides every stored copy of it before it answers.
+pub fn keep(
+    store: &ArcStore,
+    redactor: &SecretRedactor,
+    vault: Option<&dyn ChatSecretVault>,
+    value: &str,
+    cancel: &CancelToken,
+) -> Result<String, String> {
+    let item = save(store, redactor, vault, value, cancel)?;
     if let Err(error) = store.keep_chat_secret(&item, value) {
         return Ok(json!({
             "saved": true,
