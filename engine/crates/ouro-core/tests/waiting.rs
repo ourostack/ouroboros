@@ -2,6 +2,7 @@
 //! long they have waited and when it last wrote to them. Nothing is held or refused: every call
 //! runs as the model asked.
 
+use crate::patience::PATIENCE;
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::*;
@@ -12,9 +13,9 @@ use ouro_core::turn::*;
 use ouro_core::waiting::{NOT_SENT, OVERTAKEN, SIZE, Wait, Waiting, is_line, is_look, look_again};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying. One
 /// with nothing in it is refused, for another model to answer, and one that only stops is a
@@ -736,8 +737,9 @@ impl Thinker {
                 return Ok(Box::new(std::iter::from_fn(|| panic!("while it is read"))));
             }
             Silence => {
-                think_until(&|| false)?;
-                unreachable!()
+                let asked_at = Instant::now();
+                think_until(&|| asked_at.elapsed() >= PATIENCE)?;
+                panic!("nothing cut this silence short: the word may have been asked for before it")
             }
             OnceAsked(words, then) => {
                 think_until(&|| self.words_asked.load(Ordering::SeqCst) >= words)?;
@@ -932,6 +934,17 @@ fn speak_on(
     words: Vec<Answer>,
     steps: Vec<Answer>,
 ) -> Ran {
+    speak_bringing(None, cancel, waiting, within, words, steps)
+}
+
+fn speak_bringing(
+    brings: Option<Arc<dyn Brings>>,
+    cancel: CancelToken,
+    waiting: Waiting,
+    within: Duration,
+    words: Vec<Answer>,
+    steps: Vec<Answer>,
+) -> Ran {
     let streams = waiting.streams;
     let model = Thinker {
         words: Mutex::new(words.into()),
@@ -976,6 +989,7 @@ fn speak_on(
     cfg.on_backup = Some(BackupTeller(ended.clone()));
     cfg.effort = Some(Effort::High);
     cfg.rest_enabled = true;
+    cfg.brings = brings;
     cfg.waiting = Some(Waiting {
         word_within: Some(within),
         wait: Wait::since(BEGAN),
@@ -1680,7 +1694,8 @@ fn news_is_still_held_up_after_a_word_to_who_waits() {
         ];
         steps.extend(end);
         let words = vec![Says(says("Checking the timetable."))];
-        let ran = speak_on(turn, ari(streams), SOON, words, steps);
+        // The word has to come in the silence, so the steps before it mustn't use up its time.
+        let ran = speak_on(turn, ari(streams), UNHURRIED, words, steps);
         assert_eq!(
             reached(&ran),
             ["Checking the timetable.", "The code is 4711."]
@@ -1812,6 +1827,70 @@ fn the_answer_a_word_leaves_open_comes_from_the_request_that_was_already_running
                 assert_eq!(ran.calls[1].1["in_reply_to"], "m-7");
             }
         }
+    }
+}
+
+/// Brings something to read with the first message to them.
+#[derive(Debug, Default)]
+struct BringsOnce(AtomicBool);
+
+impl Brings for BringsOnce {
+    fn with(&self, result: &str, _: &CancelToken) -> Option<String> {
+        let first = !self.0.swap(true, Ordering::SeqCst);
+        first.then(|| format!("{result}, and read this"))
+    }
+}
+
+/// How often the agent read what [`BringsOnce`] brought.
+fn brought(ran: &Ran) -> usize {
+    format!("{:?}", ran.history)
+        .matches("ok, and read this")
+        .count()
+}
+
+/// The request beside the word was asked before there was this to read, so its answer would miss it.
+#[test]
+fn what_comes_back_with_a_word_is_read_before_the_answer_is_written() {
+    let word = Says(words_with_more(false).remove(1));
+    let steps = vec![Silence, Says(tells(false)), Says(rest())];
+    let brings: Arc<dyn Brings> = Arc::new(BringsOnce::default());
+    let turn = CancelToken::new();
+    let ran = speak_bringing(Some(brings), turn, ari(false), SOON, vec![word], steps);
+    assert_eq!(names(&ran), ["send_message", "send_message"]);
+    assert_eq!(brought(&ran), 1);
+    let let_go = |(what, _): &(String, u64)| what == "let_go_more_to_read";
+    assert!(ran.beside.iter().any(let_go), "{:?}", ran.beside);
+}
+
+/// They were told that an answer is coming, so a blank reply after the list isn't the end.
+#[test]
+fn an_answer_still_owed_after_the_list_is_asked_for_again_when_it_is_blank() {
+    for blank in [stops(), rest()] {
+        let word = Says(words_with_more(false).remove(1));
+        let steps = vec![Silence, Says(blank), Says(tells(false)), Says(rest())];
+        let brings: Arc<dyn Brings> = Arc::new(BringsOnce::default());
+        let turn = CancelToken::new();
+        let ran = speak_bringing(Some(brings), turn, ari(false), SOON, vec![word], steps);
+        assert_eq!(reached(&ran).len(), 2);
+    }
+}
+
+/// Work sent off beside a message doesn't wait for it, and a turn that is over reads nothing.
+#[test]
+fn what_comes_back_with_a_message_waits_for_the_calls_beside_it() {
+    let stop = ("s", "shell", json!({"command": "stop"}));
+    let end = ("r", "rest", json!({}));
+    for beside in [vec![stop, end.clone()], vec![end]] {
+        let list = [vec![word("w", false)], beside].concat();
+        let steps = vec![Says(calls("", &list))];
+        let brings = Arc::new(BringsOnce::default());
+        let given = Some(Arc::clone(&brings) as Arc<dyn Brings>);
+        let hour = Duration::from_secs(3600);
+        let turn = CancelToken::new();
+        let ran = speak_bringing(given, turn, ari(false), hour, Vec::new(), steps);
+        assert_eq!(names(&ran)[0], "send_message");
+        assert!(!brings.0.load(Ordering::SeqCst));
+        assert_eq!(brought(&ran), 0);
     }
 }
 

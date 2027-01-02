@@ -274,7 +274,7 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      SLICES: ${{ matrix.os == 'windows-latest' && 10 || matrix.os == 'ubuntu-latest' && 4 || 1 }}
+      SLICES: ${{ matrix.os == 'windows-latest' && 11 || matrix.os == 'ubuntu-latest' && 4 || 1 }}
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
       # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
@@ -292,10 +292,10 @@ jobs:
         os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest. So several machines share a system's tests, each with a slice of them, and a new
-        # test falls into one by itself. What isn't an ordinary test runs in slice 1, or on Windows in 1 and 2, so that none
-        # takes ten minutes (#6321, #6620). Macs are scarce, so one runs everything (#3074).
+        # test falls into one by itself. What isn't an ordinary test runs in slice 1, or on Windows in slices with time to spare, so
+        # that none takes ten minutes (#6321, #6620). Macs are scarce, so one runs everything (#3074).
         # SLICES above says how many each system has.
-        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         exclude:
           - { os: ubuntu-latest, slice: 5 }
           - { os: ubuntu-latest, slice: 6 }
@@ -303,6 +303,7 @@ jobs:
           - { os: ubuntu-latest, slice: 8 }
           - { os: ubuntu-latest, slice: 9 }
           - { os: ubuntu-latest, slice: 10 }
+          - { os: ubuntu-latest, slice: 11 }
           - { os: macos-latest, slice: 2 }
           - { os: macos-latest, slice: 3 }
           - { os: macos-latest, slice: 4 }
@@ -312,6 +313,7 @@ jobs:
           - { os: macos-latest, slice: 8 }
           - { os: macos-latest, slice: 9 }
           - { os: macos-latest, slice: 10 }
+          - { os: macos-latest, slice: 11 }
     steps:
       - &checkout
         name: Checkout
@@ -367,7 +369,7 @@ jobs:
 
       # Windows's slice 1 came close to ten minutes, so slices with time to spare run this and the database opening below (#6620).
       - name: Format
-        if: matrix.slice == (matrix.os == 'windows-latest' && 7 || 1)
+        if: matrix.slice == (matrix.os == 'windows-latest' && 8 || 1)
         run: cargo fmt --all --check
 
       # Windows's runs on Linux, below.
@@ -433,7 +435,7 @@ jobs:
       # In the jobs that run this step, only this disposable-database regression uses SQLite's no-sync file layer.
       # A separate target keeps its SQLite object out of ordinary and release builds.
       - name: Concurrent database opening with native locks and no disk syncs
-        if: matrix.slice == (matrix.os == 'windows-latest' && 5 || 1)
+        if: matrix.slice == (matrix.os == 'windows-latest' && 7 || 1)
         shell: bash
         run: >-
           cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
@@ -475,14 +477,14 @@ jobs:
 
       # The slice that opens databases at once, above, or that test's own target folder would be missing from the cache.
       - name: Leave out of the cache what no run can use
-        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 5 || 1) && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 7 || 1) && steps.cargo.outputs.cache-hit != 'true'
         shell: bash # a Mac has only python3
         run: $(command -v python3 || command -v python) tools/trim_cargo_cache.py
 
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 5 || 1) && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 7 || 1) && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |

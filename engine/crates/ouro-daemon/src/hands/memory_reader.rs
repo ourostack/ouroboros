@@ -352,17 +352,17 @@ impl MemoryReader {
         self.ask(event, text, lines, limit, cancel, named)
     }
 
-    /// Which of the `lines` in `text` the model picks, as `picks` reads its answer, unless it is
-    /// resting. Reports what that used as `event`.
-    pub(crate) fn ask(
+    /// What the model says to `text`, which has `lines` lines to go by, as `read` takes it from its
+    /// answer, unless it is resting. Reports what that used as `event`.
+    pub(crate) fn ask<T>(
         &self,
         event: TelemetryEvent,
         text: String,
         lines: usize,
         limit: Duration,
         cancel: &CancelToken,
-        picks: fn(&str, usize) -> Option<Vec<usize>>,
-    ) -> Result<Vec<usize>, String> {
+        read: fn(&str, usize) -> Option<T>,
+    ) -> Result<T, String> {
         if let Some(why) = self.resting() {
             return Err(self.skipped_as(&event.name, &why, event.ts_ms));
         }
@@ -393,7 +393,7 @@ impl MemoryReader {
             Err("the turn was stopped".to_string())
         } else {
             answer.and_then(|answer| {
-                picks(&answer.text(), lines).ok_or("its answer named none of them".into())
+                read(&answer.text(), lines).ok_or("its answer named none of them".into())
             })
         };
         if let Err(why) = &picked {

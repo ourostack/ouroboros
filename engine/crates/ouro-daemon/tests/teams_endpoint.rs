@@ -387,8 +387,8 @@ fn an_address_that_fails_from_one_copy_only_is_no_proof() {
     let (mini, studio, laptop) = (w.copy("mini"), w.copy("studio"), w.copy("laptop"));
     w.pass(5 * MINUTE, &[&mini, &studio, &laptop]);
     lock(&w.net.cut).insert(("studio".into(), url("mini")));
-    // While the mini proves its own address, its holding stands.
-    w.pass(20 * MINUTE, &[&mini, &studio, &laptop]);
+    // While the mini proves its own address, its holding stands. A lost one is found in 3 to 4 minutes.
+    w.pass(10 * MINUTE, &[&mini, &studio, &laptop]);
     let doubted = |doubt| Verdict::Doubted {
         holder: "mini".into(),
         holder_machine: "mini".into(),
@@ -411,7 +411,7 @@ fn an_address_that_fails_from_one_copy_only_is_no_proof() {
     };
     assert_eq!(looks_aside(studio.verdict()), doubted(Doubt::HolderProves));
     // Once the mini goes quiet, the laptop still reaches its address.
-    w.pass(20 * MINUTE, &[&studio, &laptop]);
+    w.pass(10 * MINUTE, &[&studio, &laptop]);
     let reached = Doubt::Reached {
         by: "laptop".into(),
     };
@@ -420,7 +420,7 @@ fn an_address_that_fails_from_one_copy_only_is_no_proof() {
 }
 
 #[test]
-fn nothing_is_proven_lost_when_the_bot_cant_be_read_or_isnt_a_teams_address() {
+fn nothing_is_proven_lost_once_the_bot_cant_be_read() {
     // Reads work, then fail: the old answer isn't carried.
     let w = World::new();
     let (mini, studio) = (w.copy("mini"), w.copy("studio"));
@@ -431,8 +431,10 @@ fn nothing_is_proven_lost_when_the_bot_cant_be_read_or_isnt_a_teams_address() {
     assert_eq!(studio.verdict(), Verdict::Unreadable);
     let word = studio.endpoint.word().unwrap();
     assert!(word.unread && word.points_at.is_none());
+}
 
-    // The bot points at something that isn't a Teams address, which nobody asks.
+#[test]
+fn an_address_that_isnt_a_teams_one_is_invalid_and_never_asked() {
     for odd in [
         "http://mini.example.test/api/messages",
         "https://mini.example.test/api/messages?to=x",
@@ -447,7 +449,10 @@ fn nothing_is_proven_lost_when_the_bot_cant_be_read_or_isnt_a_teams_address() {
         assert_eq!(studio.verdict(), Verdict::Invalid, "{odd}");
         assert!(!lock(&w.net.probed).iter().any(|p| p == odd), "{odd}");
     }
+}
 
+#[test]
+fn an_address_that_no_copy_or_two_copies_offer_names_no_holder() {
     // An address no copy offers: another controller's, or an old tunnel's.
     let w = World::new();
     lock(&w.net.points).insert(BOT_A.into(), url("old-tunnel"));

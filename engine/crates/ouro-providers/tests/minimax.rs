@@ -438,6 +438,28 @@ fn a_minimax_call_is_recorded_with_what_it_used() {
     assert_eq!((usage.input_tokens, usage.output_tokens), (17, 3));
 }
 
+/// Its prices: <https://platform.minimax.io/docs/guides/pricing-paygo>, 2 January 2027.
+#[test]
+fn a_reply_partly_read_from_the_cache_costs_what_minimax_asks() {
+    let t = Arc::new(FakeTransport::new());
+    let end = json!({
+        "choices": [{ "delta": { "content": "Four." }, "finish_reason": "stop" }],
+        "usage": {
+            "prompt_tokens": 300_000,
+            "completion_tokens": 10_000,
+            "prompt_tokens_details": { "cached_tokens": 200_000 }
+        }
+    });
+    t.push(FakeResponse::sse(&format!(
+        "data: {end}\n\ndata: [DONE]\n\n"
+    )));
+    let sent = minimax(&t).complete(&req("MiniMax-M3"), &CancelToken::new());
+    let used = collect_response(sent.unwrap()).unwrap().usage;
+    let usd = ouro_providers::prices::list_price("minimax", "MiniMax-M3", &used).unwrap();
+    // $0.30 a million for 100,000 new tokens, $0.06 for 200,000 cached, $1.20 for the answer.
+    assert!((usd - (0.030 + 0.012 + 0.012)).abs() < 1e-9, "{usd}");
+}
+
 /// Its levels: <https://platform.minimax.io/docs/guides/text-models-matrix.md>, 2 January 2027.
 #[test]
 fn minimax_is_sent_the_effort_it_takes() {

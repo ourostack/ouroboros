@@ -289,11 +289,11 @@ describe("the slices of the engine's tests", () => {
 
   // A step that asks for a slice its system hasn't got never runs either. Windows shares these out to stay under ten minutes.
   it.each([
-    ["Format", [1], [1], [7]],
+    ["Format", [1], [1], [8]],
     ["Clippy", [1], [1], []],
     ["Test the examples in the documentation", [1], [], [2]],
     ["Run the default-trust shell in a disposable AppContainer", [], [], [2]],
-    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [5]],
+    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [7]],
     ["The turn loop and the model clients build without SQLite", [1], [], []],
   ])("run %s where they should", (step, ...where) => {
     const condition = match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: (.*)\\n`)).replaceAll("==", "===").replaceAll("!=", "!==")
