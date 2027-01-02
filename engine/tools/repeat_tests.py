@@ -8,6 +8,8 @@
 A test that waits for a sign and then checks something that comes true just after it passes until the machine is busy.
 More patience doesn't help such a test, and running it again hides it (#5727).
 
+Passing here doesn't prove a test sound. Of five old tests known to fail by chance, this caught three.
+
 Exit codes: 0 all passed or nothing to run, 1 a test failed, 2 it couldn't build or find one.
 """
 import argparse
@@ -28,7 +30,7 @@ from pathlib import Path
 ENGINE = Path(__file__).resolve().parents[1]
 
 # How many run at once. 24: Claude 2027-01-02, #5727. On a busy Mac with 12 processors, 6 runs in 300 of #6669's old test
-# failed at this, and 4 in 120 of #6652's; 30 of the first, one after another, all passed; measured.
+# failed at this, and 30 one after another all passed; measured. CI asks for more.
 CROWD = 24
 
 # A fault that shows once in 50 runs shows in 300 with a chance of 99.8%. Claude 2027-01-02, #5727; worked out from those.
@@ -234,6 +236,7 @@ def main():
     ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ask.add_argument("names", nargs="*", metavar="NAME")
     ask.add_argument("--base", help="the commit to compare with; otherwise where this branch left origin/main")
+    ask.add_argument("--crowd", type=int, default=CROWD, help="how many run at once (%(default)s)")
     asked = ask.parse_args()
     if asked.names:
         names = {name.rsplit("::", 1)[-1] for name in asked.names}
@@ -247,7 +250,7 @@ def main():
     if not tests:
         print("No such test runs on this system.")
         return 2 if asked.names else 0
-    return 0 if report(*repeat(tests)) else 1
+    return 0 if report(*repeat(tests, asked.crowd)) else 1
 
 
 if __name__ == "__main__":
