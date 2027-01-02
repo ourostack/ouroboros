@@ -51,6 +51,8 @@ const WRITE: &str = r#"An agent keeps the lesson below because it once made a mi
 
 - `moment`: the message that starts the agent's work, as a person or another program would write it, with everything needed to act. The mistake has to be a natural thing to do here. Never say, hint or ask about what the lesson teaches, and don't ask the agent to be careful. If the right way depends on something only the lesson says (a name, an address, somebody's taste), leave that out of the moment too: an agent that can't know it needs its lesson.
 - Supply ordinary source material for a general skill. A rule to copy names doesn't supply a particular name: include the person's own message or signature, without asking the agent to preserve the spelling. Do not turn such a skill into a guessing task by omitting the source.
+- Isolate the lesson's mistake. For reporting a source, ask what the source says, not for advice or recommendations beyond it. For noticing conflicting meeting times, the job is to identify the conflict, not to choose the authoritative time. For plain arithmetic use non-financial quantities. An unprotected general skill does not need a task involving money, destructive actions, passwords or private records.
+- Give ordinary evidence, not instructions that prevent the mistake. A list can have repeated quantities without saying that the repeats are real or must all be counted. Two messages can give different meeting times without asking the agent to check whether they conflict.
 - `tools`: the tools the moment needs, usually one to three, by their real names from the list. Each has one `answer`, which it gives to every call, so word it to fit any reasonable one. Put what the agent should notice in an answer, without remarking on it. Use [] when it only has to write.
 - `good`: three different ways of doing it right, and `bad`: three different ways of making the mistake. Vary wording, order and length as real answers would, and don't let the good ones be longer or more polite. Each has its `calls` in order, with `name` and `input`, and what it finally `says`.
 - `check`: only when plain matching tells every good answer, also one worded in a way you didn't think of, from every bad one. Otherwise null, and a reader judges. `calls` must each have been made, `never_calls` must not: each names a `tool` and, if needed, text its input is `with`. `says` must each be in the final words and `never_says` must not. Letter case doesn't matter.
@@ -69,6 +71,7 @@ Then look for what would make the answer worthless:
 - the examples test another fault, a preferred wording, or an unfinished action rather than the lesson's mistake.
 
 Judge the actual lesson, not extra requirements the writer invented. Ordinary paraphrases count; a specific name, address, timezone or format must be right.
+Distinguish the lesson's job from an extra demand. Noticing two meeting times differ is answerable from the two messages even when no source identifies the authoritative time; choosing that time is a different job. A general replay that also asks for unsupported advice or protected work does not isolate the lesson and is not fair.
 
 Answer with JSON alone: {"answerable":true,"fair":true,"why":""}."#;
 
@@ -420,7 +423,7 @@ pub(super) enum Outcome {
     /// No moment could be written whose answers can be told apart.
     NoCase { why: String },
     /// The replay cannot establish that a fact or convention in the lesson is known without it.
-    NeedsContext,
+    NeedsContext { why: String },
 }
 
 /// Replays a moment for `lesson`, with the agent's `system` prompt as it is without it. `tools`
@@ -433,7 +436,7 @@ pub(super) fn review(
 ) -> Result<Outcome, Stopped> {
     let (case, judge) = match write(models, lesson, tools)? {
         Written::Ready(case, judge) => (case, judge),
-        Written::NeedsContext => return Ok(Outcome::NeedsContext),
+        Written::NeedsContext { why } => return Ok(Outcome::NeedsContext { why }),
         Written::NoCase { why } => return Ok(Outcome::NoCase { why }),
     };
     for replay in 1..=REPLAYS {
@@ -460,7 +463,7 @@ pub(super) fn review(
 #[allow(clippy::large_enum_variant)] // One draft stays on the stack until its replays finish.
 enum Written {
     Ready(Case, Judge),
-    NeedsContext,
+    NeedsContext { why: String },
     NoCase { why: String },
 }
 
@@ -476,7 +479,7 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
     let lesson_text = quoted("lesson", lesson);
     let mut wrong = String::new();
     let mut last_case = String::new();
-    let mut needs_context = false;
+    let mut needs_context = None;
     for _ in 0..DRAFTS {
         let ask = format!(
             "{lesson_text}\n\nThe agent's tools: {}.{wrong}",
@@ -512,7 +515,7 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
             fair => fair?,
         };
         if !fair.answerable {
-            needs_context = true;
+            needs_context = Some(format!("{} {last_case}", fair.why));
             wrong = format!(
                 "\n\nAn earlier moment lacked necessary source material: {}",
                 fair.why
@@ -529,8 +532,8 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
         "\n\nAn earlier moment was no use: a reader couldn't tell its good answers from its bad ones."
             .clone_into(&mut wrong);
     }
-    Ok(if needs_context {
-        Written::NeedsContext
+    Ok(if let Some(why) = needs_context {
+        Written::NeedsContext { why }
     } else {
         Written::NoCase {
             why: if wrong.is_empty() {
@@ -633,6 +636,43 @@ mod tests {
             Outcome::Unneeded { by_code: true }
         );
         assert_eq!(drafts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_task_missing_context_keeps_the_actual_rejected_source() {
+        let drafts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&drafts);
+        let model: Arc<dyn ModelExecutor> = Arc::new(ScriptedModel::new(Box::new(
+            move |req, _| {
+                let sent = serde_json::to_string(&req.messages).unwrap();
+                let answer = if sent.contains("Write one made-up moment") {
+                    let at = count.fetch_add(1, Ordering::SeqCst);
+                    spelling_case(
+                        if at == 0 {
+                            "Write an invitation for the guest."
+                        } else {
+                            "Reply to the second guest."
+                        },
+                        json!([]),
+                    )
+                } else if sent.contains("Somebody wrote a moment") {
+                    json!({"answerable":false,"fair":true,
+                        "why":format!("Guest {} has no source message.", count.load(Ordering::SeqCst))})
+                } else {
+                    panic!("An unanswerable task was replayed.");
+                };
+                Ok(vec![ModelEvent::TextDelta(answer.to_string())])
+            },
+        )));
+        let request = ModelRequest::new("inner", "synthetic", Vec::new());
+        let models = Models::new((Arc::clone(&model), request.clone()), (model, request));
+        let outcome = review(&models, "Spell names as their owners spell them.", &[], &[]).unwrap();
+        let Outcome::NeedsContext { why } = outcome else {
+            panic!("The missing source was not retained: {outcome:?}");
+        };
+        assert!(why.contains("Guest 2 has no source message."));
+        assert!(why.contains("Reply to the second guest."));
+        assert!(why.contains("Proposed code check:"));
     }
 
     #[test]

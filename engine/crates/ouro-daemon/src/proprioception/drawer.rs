@@ -940,9 +940,11 @@ impl Daemon {
                 &format!("Replay {replay} without it went wrong. {why}"),
                 protected,
             )),
-            Ok(Outcome::NeedsContext) => Ok(record(
+            Ok(Outcome::NeedsContext { why }) => Ok(record(
                 State::Kept,
-                "The right action needs a fact or convention the replay cannot establish without this lesson.",
+                &format!(
+                    "The right action needs a fact or convention the replay cannot establish without this lesson. {why}"
+                ),
                 protected,
             )),
             Ok(Outcome::NoCase { why }) => Ok(record(

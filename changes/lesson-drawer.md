@@ -6,3 +6,5 @@ Replays keep a lesson when it supplies a local fact or convention, even if a mad
 Once a secret has been captured and hidden, an earlier lesson review cannot write it back into the drawer, a restored lesson, a person's note or the diary.
 
 When a replay fails, its saved reason now includes the bounded fictional task, what the agent did and the judge's explanation. An unusable task keeps the reason it was rejected instead of hiding why the lesson stayed.
+
+General-skill trials ask for that skill alone, without unrelated advice, protected work or hints that prevent the mistake. A task missing necessary context keeps its actual reason and source material for inspection too.
