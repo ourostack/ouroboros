@@ -4462,6 +4462,17 @@ fn tune_watch_changes_only_the_settings_it_is_given() {
     let (reply, failed) = tune(json!({"max_wakes": 8}));
     assert!(!failed && reply["status"] == "paused", "{reply}");
     assert_eq!(w.status(&id), "paused");
+    let before = w.record(&id);
+    let (reply, failed) = tune(json!({
+        "max_wakes": 0, "expires_in_minutes": 0, "debounce_seconds": 0
+    }));
+    assert!(!failed && reply["changed"] == true, "{reply}");
+    assert_eq!(reply["debounce_seconds"], 0, "{reply}");
+    let mut want = before;
+    want.debounce_ms = 0;
+    want.settings_epoch += 1;
+    assert_eq!(w.record(&id), want);
+    assert_eq!(w.status(&id), "paused");
     let same = w.record(&id);
     for (input, says) in [
         (json!({}), "max_wakes"),
