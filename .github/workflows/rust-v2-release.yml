@@ -5,7 +5,8 @@ name: rust-v2-release
 #   a version or pushes a tag: the number goes up by one for each commit since the last v2-X.Y.Z tag,
 #   and `release` creates that tag with the GitHub Release, once everything below has passed.
 #   Every push whose release wasn't ready asks for a Mac at once. Its Linux and Windows programs come from the merge queue's run of
-#   that very commit, and it builds them itself only when that run failed or there is none. A Mac can take an hour to come, so it
+#   that very commit, and it builds them itself only when that run failed or there is none. When that run is cancelled after the
+#   landing, or loses its programs, `again` starts a manual run on main, once. A Mac can take an hour to come, so it
 #   takes the newest unreleased commit when it does, whichever push asked for it (#5558,
 #   engine/tools/release_mac.py). Merges that land meanwhile share that release, and a Mac with nothing left to
 #   build stops within a minute. A failed release makes no tag; the next one carries its changes.
@@ -645,6 +646,7 @@ jobs:
       run: ${{ steps.take.outputs.run }}
       version: ${{ steps.take.outputs.version }}
       publish: ${{ steps.take.outputs.publish }}
+      again: ${{ steps.take.outputs.again }}
     steps:
       - name: Checkout with every tag, without old file contents
         uses: actions/checkout@v6
@@ -964,6 +966,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.build-macos.outputs.version }}
+    outputs:
+      again: ${{ steps.wait.outputs.again || steps.fetch.outputs.again }}
     steps:
       - name: Checkout with every tag, without old file contents
         uses: actions/checkout@v6
@@ -973,6 +977,7 @@ jobs:
           filter: blob:none
 
       - name: Wait for its Linux and Windows builds
+        id: wait
         env:
           ITS_COMMIT: ${{ needs.build-macos.outputs.commit }}
           ITS_RUN: ${{ needs.build-macos.outputs.run }}
@@ -981,7 +986,8 @@ jobs:
           LOOK=()
           if [ "$TO_PUBLISH" = true ]; then LOOK=(--commit "$ITS_COMMIT"); fi
           python3 engine/tools/release_mac.py wait --run "$ITS_RUN" "${LOOK[@]}" | tee "$RUNNER_TEMP/wait.txt"
-          # Without these, every step below is skipped: a release has this commit already.
+          grep '^again=' "$RUNNER_TEMP/wait.txt" >> "$GITHUB_OUTPUT" || true
+          # Without these, every step below is skipped: a release has this commit already, or `again` has it built.
           if grep -qx 'released=' "$RUNNER_TEMP/wait.txt"; then
             printf '%s\n' "COMMIT=$ITS_COMMIT" "PUBLISH=$TO_PUBLISH" "QUEUE=$(sed -n 's/^queue=//p' "$RUNNER_TEMP/wait.txt")" >> "$GITHUB_ENV"
           fi
@@ -989,8 +995,9 @@ jobs:
       # When its push left them to the queue's run. They passed the checks there, and get the same finish as in `ahead`.
       - name: Take its Linux and Windows programs from the queue's run
         if: env.COMMIT && env.QUEUE
+        id: fetch
         timeout-minutes: 15 # Slugger, 2 January 2027, a guess: it took 20 seconds from a Mac, and each of the three is tried four times
-        run: python3 engine/tools/release_mac.py fetch --run "$QUEUE" --commit "$COMMIT" --to "$RUNNER_TEMP/ahead"
+        run: python3 engine/tools/release_mac.py fetch --run "$QUEUE" --commit "$COMMIT" --to "$RUNNER_TEMP/ahead" | tee -a "$GITHUB_OUTPUT"
 
       - name: Check that they say what they are
         if: env.COMMIT && env.QUEUE
@@ -1116,6 +1123,31 @@ jobs:
             --generate-notes \
             --notes-start-tag "$PREVIOUS" \
             --latest=false
+
+  # The queue's run was cancelled after the landing, or its programs are gone, and no check failed. A job of this run that was skipped
+  # can't be started any more, so a new run on main builds all of it.
+  again:
+    name: build it after all
+    needs: [build-macos, release]
+    if: ${{ !cancelled() && (needs.build-macos.outputs.again || needs.release.outputs.again) }}
+    runs-on: ubuntu-26.04-arm # a line of its own: see `resolve-version`
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout every tag, without old file contents
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: engine/tools
+
+      - name: Start this workflow on main, unless something has the commit already
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.release.outputs.again || needs.build-macos.outputs.again }}
+        run: python3 engine/tools/release_mac.py again --commit "$COMMIT"
 
   # This push's release, when it was built before it landed: engine/tools/release_ahead.py. Whatever goes wrong here, the jobs
   # below build the release as if nothing had been.
