@@ -2646,7 +2646,7 @@ fn an_unreadable_decision_during_refusal_or_approval_delivery_stays_pending() {
         let (client, rec) = connected_imessage(&rig);
         client.send_inbound(&imessage_dm("m1", text)).unwrap();
         assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
-        assert_eq!(imessage_turn(&rig, "m1"), (TurnStatus::Pending, 1));
+        assert_eq!(imessage_turn(&rig, "m1").0, TurnStatus::Pending);
         assert!(!rig.store.turn_refused("imessage:imessage:m1").unwrap());
         assert!(rec.texts().is_empty(), "{:?}", rec.texts());
         assert!(

@@ -6026,6 +6026,23 @@ impl Host {
         }
     }
 
+    fn wait_for_copy_decision(&self, ctx: &Ctx<'_>) -> bool {
+        if let Err(error) = self
+            .inner
+            .store
+            .defer_waiting_turn(&ctx.job.key, ctx.attempt)
+        {
+            self.alert(
+                "defer_waiting_turn_failed",
+                &ctx.job.key,
+                &error.to_string(),
+            );
+        } else {
+            self.book_replay(ctx.job, ctx.attempt);
+        }
+        false
+    }
+
     fn finish_reply(
         &self,
         ctx: &mut Ctx<'_>,
@@ -6039,7 +6056,7 @@ impl Host {
             Say::Act
         };
         if elsewhere == Say::Wait {
-            return false;
+            return self.wait_for_copy_decision(ctx);
         }
         if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
             return ended;
@@ -6328,7 +6345,7 @@ impl Host {
                 if ctx.sent == 0 {
                     match self.answered_elsewhere(ctx.job) {
                         Say::Done => return true,
-                        Say::Wait => return false,
+                        Say::Wait => return self.wait_for_copy_decision(ctx),
                         Say::Act => {}
                     }
                 }
@@ -8587,7 +8604,7 @@ impl Host {
         if ctx.sent == 0 {
             let elsewhere = self.answered_elsewhere(ctx.job);
             if elsewhere == Say::Wait {
-                return false;
+                return self.wait_for_copy_decision(ctx);
             }
             if self.need_not_tell(ctx, elsewhere == Say::Done, stream_id.as_deref())
                 || elsewhere == Say::Done
