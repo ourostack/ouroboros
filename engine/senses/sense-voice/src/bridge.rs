@@ -1225,9 +1225,10 @@ fn open_session(cfg: &BridgeConfig, talk: Option<Value>) -> Result<ModelSocket, 
     let mut session = session_update(&cfg.voice, &cfg.transcription_model);
     if let Some(talk) = talk {
         add_to_session(&mut session["session"], talk);
-        // People on a phone won't wait for it to think.
+        // People on a phone won't wait for it to think. Chosen by the agent on 2027-01-02; fairly sure:
+        // at "minimal" it talked over half-finished answers, and "low" took 0.1 s longer on trials.
         if cfg.thinks() {
-            session["session"]["reasoning"] = json!({"effort": "minimal"});
+            session["session"]["reasoning"] = json!({"effort": "low"});
         }
     }
     ws.send(Message::text(session.to_string()))
