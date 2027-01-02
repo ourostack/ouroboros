@@ -65,6 +65,7 @@ use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
+use crate::proprioception::open_things::OpenThings;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::related::{self, Desk, Shelf, Topic, cards_room};
@@ -80,15 +81,16 @@ use ouro_arc::{
 use ouro_core::exec::{Answering, ModelCallLog};
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
-use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{
     EchoSink, Level, NotesRead, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
 };
 use ouro_core::turn::{
-    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind, TurnConfig,
-    TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
+    ApprovalDisposition, Brings, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind,
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable,
+    run_turn_observed,
 };
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
@@ -358,6 +360,13 @@ const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
     HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+}
+
+/// The Family member `req` is from when nobody else reads that chat. What the desk's cards have of
+/// theirs may be named there; below Family no turn is shown those.
+fn alone_with(req: &TurnRequest) -> Option<&str> {
+    let alone = hands_off(req) && req.trust == Trust::Family && req.group.is_none();
+    req.friend_id.as_deref().filter(|_| alone)
 }
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it,
@@ -1089,6 +1098,8 @@ pub fn end_commands(bundle: &Path) {
 struct SharedState {
     /// Picks what was said before that applies now. Its rests are its own, not those of searches.
     picker: Arc<hands::memory_reader::MemoryReader>,
+    /// Lists what somebody has open when they ask how everything is. Its rests are its own too.
+    lister: Arc<hands::memory_reader::MemoryReader>,
     /// Where a turn's own file writers write; see [`heart::scheduler::writing_for`].
     files: ouro_hands::Place,
     arc: Arc<ArcStore>,
@@ -3921,15 +3932,18 @@ impl Daemon {
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
-        let picker = Arc::new(hands::memory_reader::MemoryReader::new(
-            lane_sampler(
-                &self.live_lanes,
-                &self.lanes,
-                &self.background,
+        let reader = || {
+            Arc::new(hands::memory_reader::MemoryReader::new(
+                lane_sampler(
+                    &self.live_lanes,
+                    &self.lanes,
+                    &self.background,
+                    self.telemetry_sink(),
+                ),
                 self.telemetry_sink(),
-            ),
-            self.telemetry_sink(),
-        ));
+            ))
+        };
+        let (picker, lister) = (reader(), reader());
         let runner = Arc::new(LiveHabitRunner {
             picker: Arc::clone(&picker),
             versions: Arc::clone(&self.versions),
@@ -3952,6 +3966,7 @@ impl Daemon {
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
             picker,
+            lister,
             files,
             arc,
             jobs,
@@ -8588,6 +8603,12 @@ impl Daemon {
         let (missed, notes) = listing.close();
         let arc = self.arc_store()?;
         let now = self.clock.now_ms();
+        let unsaved = |e: ouro_arc::ArcError| {
+            TurnError::RefusalRetirement(ApprovalError::Store(e.to_string()))
+        };
+        if !settled_at_retirement && req.session.starts_with("scheduled:") {
+            heart::asks::keep_refusal_notes(&arc, key, &notes).map_err(unsaved)?;
+        }
         if settled_at_retirement {
             // Only guidance that arrived between the retirement snapshot and
             // mailbox closure can still need recording. Never queue a second wake.
@@ -8595,7 +8616,7 @@ impl Daemon {
                 arc.refuse_turn(key, reason, None, &[], &notes, now)?;
             }
             self.mark_snapshots_dirty();
-        } else if let Some(origin) = arc.turn_origin(key)? {
+        } else if let Some(origin) = arc.turn_origin(key).map_err(unsaved)? {
             let mut notice = self.direct_notice(&arc, req, key, origin)?;
             if missed > 0
                 && let Some(task) = &mut notice
@@ -8603,7 +8624,8 @@ impl Daemon {
                 task.prompt
                     .push_str(&format!(" Unread guidance: {missed}."));
             }
-            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
+            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)
+                .map_err(unsaved)?;
             self.mark_snapshots_dirty();
         }
         // Only after the journal hides the refused span can the drain tell which
@@ -9405,6 +9427,22 @@ impl Daemon {
         {
             push_line(&mut evidence, &text);
         }
+        // A chat that streams shows the first word without a call, so nothing brings the list there.
+        let whole = cfg.waiting.as_ref().is_some_and(|chat| !chat.streams);
+        let fresh = !apart && !goes_on && !cancel.is_unasked();
+        let asks = alone_with(req).filter(|_| whole && fresh);
+        let open_things = asks.and_then(|friend| {
+            OpenThings::start(
+                Arc::clone(&shared.lister),
+                Arc::clone(&self.redactor),
+                self.bundle().root().to_path_buf(),
+                friend.to_owned(),
+                spoken_text(&user_message),
+                TelemetryEvent::new("daemon", "open_things", Level::Info, self.clock.now_ms())
+                    .attr("session_id", req.session.as_str()),
+            )
+        });
+        cfg.brings = open_things.map(|open| Arc::new(open) as Arc<dyn Brings>);
         if let Some(applies) = picks.as_ref().filter(|_| !goes_on) {
             preparation.next(Phase::SaidBefore);
             let said = applies.opening(
@@ -9522,6 +9560,8 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history)?;
+        let keep_from = needed.unwrap_or(own).min(own);
         let answers = recent_exchange::room_of(req);
         let attempts = if history_trust < req.trust && own < history.len() {
             TurnGuard::attempts(&history, key)
@@ -9542,8 +9582,9 @@ impl Daemon {
             push_line(&mut news, quotes.as_deref().unwrap_or_default());
             sent.push(opening_with(base, &news));
             let (measured, by, budget) = self.measure(&cfg, &offered, &sent);
-            let trim =
-                trim_report_with_tools(&history, &sent, &budget, measured, own, own, &offered);
+            let trim = trim_report_with_tools(
+                &history, &sent, &budget, measured, keep_from, own, &offered,
+            );
             sent.pop();
             (trim, by, budget)
         };
@@ -9644,7 +9685,7 @@ impl Daemon {
         });
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
-        looped.keep_from = mine;
+        looped.keep_from = keep_from - trim.messages_dropped;
         looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
         looped.earlier_measure = self.saved_measure(&req.session);
         if let Some(quotes) = quotes {
@@ -10633,6 +10674,11 @@ impl Daemon {
         }
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history);
+        let needed = match needed {
+            Ok(needed) => needed,
+            Err(error) => return early_err(error),
+        };
         let answers = recent_exchange::room_of(req);
         let (_, _, budget) = self.measure(
             &cfg,
@@ -10667,7 +10713,8 @@ impl Daemon {
         looped.keep_from = original_key
             .as_deref()
             .and_then(|key| resume::span(&history, key))
-            .map_or(opened, |(first, _, _)| first);
+            .map_or(opened, |(first, _, _)| first)
+            .min(needed.unwrap_or(usize::MAX));
         // What only the requests carried isn't saved, so the rest of the turn is given it again.
         let asked = TurnRequest {
             inbound_key: original_key.clone(),
@@ -10961,6 +11008,23 @@ impl Daemon {
             self.clock.now_ms(),
         );
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
+        if matches!(resume.result, Err(TurnError::RefusalRetirement(_)))
+            && req.session.starts_with("scheduled:")
+            && let Some(key) = original_key.as_deref()
+            && let Err(error) =
+                heart::asks::keep_refusal_notes(&shared.arc, key, &cancel.steer_notes())
+        {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "refusal_notes_not_kept",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("inbound_key", key)
+                .attr("error", error.to_string()),
+            );
+        }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;

@@ -595,6 +595,15 @@ fn an_approval_after_a_read_batch_suspends_with_its_results_then_resumes_in_orde
     assert!(rig.tools.approved("s1"));
 }
 
+#[derive(Debug)]
+struct BringsNothing;
+
+impl Brings for BringsNothing {
+    fn with(&self, _: &str, _: &CancelToken) -> Option<String> {
+        None
+    }
+}
+
 #[test]
 fn a_call_that_ended_is_told_before_the_next_one_starts() {
     let batch = [
@@ -602,30 +611,35 @@ fn a_call_that_ended_is_told_before_the_next_one_starts() {
         ("w2", "write_note", json!({})),
         ("w3", "write_note", json!({})),
     ];
-    let rig = Rig::new(Scripted::new(vec![calls(&batch), say("ok")]));
-    let mut ended = Vec::new();
-    let mut on_call_end = |result: &ContentBlock| {
-        let id = tool_results(&Message::user(vec![result.clone()]))[0]
-            .0
-            .clone();
-        let started: Vec<_> = ["w1", "w2", "w3"].map(|c| rig.tools.started(c)).into();
-        ended.push((id, started));
-    };
-    let observer = TurnObserver {
-        on_call_end: Some(&mut on_call_end),
-        ..TurnObserver::default()
-    };
-    let mut history = Vec::new();
-    let go = Message::user_text("go");
-    run_turn_observed(&rig.deps(), &cfg(), &mut history, go, observer).unwrap();
-    // The last one's result is saved with the whole step.
-    assert_eq!(
-        ended,
-        [
+    for waits in [false, true] {
+        let rig = Rig::new(Scripted::new(vec![calls(&batch), say("ok")]));
+        let mut cfg = cfg();
+        cfg.brings = waits.then(|| Arc::new(BringsNothing) as Arc<dyn Brings>);
+        let mut ended = Vec::new();
+        let mut on_call_end = |result: &ContentBlock| {
+            let id = tool_results(&Message::user(vec![result.clone()]))[0]
+                .0
+                .clone();
+            let started: Vec<_> = ["w1", "w2", "w3"].map(|c| rig.tools.started(c)).into();
+            ended.push((id, started));
+        };
+        let observer = TurnObserver {
+            on_call_end: Some(&mut on_call_end),
+            ..TurnObserver::default()
+        };
+        let mut history = Vec::new();
+        let go = Message::user_text("go");
+        run_turn_observed(&rig.deps(), &cfg, &mut history, go, observer).unwrap();
+        // The last one's result is saved with the whole step, unless that may have to wait.
+        let mut told = vec![
             ("w1".to_string(), vec![true, false, false]),
             ("w2".to_string(), vec![true, true, false]),
-        ]
-    );
+        ];
+        if waits {
+            told.push(("w3".to_string(), vec![true, true, true]));
+        }
+        assert_eq!(ended, told);
+    }
 }
 
 #[test]
