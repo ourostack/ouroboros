@@ -141,7 +141,7 @@ describe("the engine tests that start at once in the merge queue", () => {
   const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
   const jobOf = (name: string) => workflow.split(`\n  ${name}:\n`)[1]!.split(/\n {2}[a-z]/)[0]!
 
-  it.each(["rust", "install", "windows-clippy", "audit"])("%s has a twin that waits for no job and runs the same steps", (name) => {
+  it.each(["rust", "install", "mac-code", "windows-clippy", "audit"])("%s has a twin that waits for no job and runs the same steps", (name) => {
     expect(jobOf(name)).toContain("\n    if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'\n")
     const twin = `\n${jobOf(`${name}-at-once`)}\n`
     expect(twin).not.toMatch(/^ {4}needs:/m)
@@ -149,7 +149,7 @@ describe("the engine tests that start at once in the merge queue", () => {
     expect(twin).toContain(`\n    steps: *${name}-steps\n`)
   })
 
-  it.each(["rust", "install", "windows-clippy", "audit"])("every later step of %s asks whether it's needed", (name) => {
+  it.each(["rust", "install", "mac-code", "windows-clippy", "audit"])("every later step of %s asks whether it's needed", (name) => {
     const steps = jobOf(name).split(/^(?= {6}- )/m).slice(1)
     const mine = steps.findIndex((step) => /^ {6}- [&*]mine\b/.test(step))
     expect(steps.slice(0, mine).every((step) => /^ {6}- (?:[&*]checkout|name: Checkout)\b/.test(step))).toBe(true)
@@ -362,7 +362,7 @@ describe("the closing job of rust-v2.yml", () => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
   const gate = text.slice(text.indexOf("\n  failed:\n"))
 
-  const twins = ["rust-at-once", "windows-clippy-at-once", "install-at-once", "audit-at-once"]
+  const twins = ["rust-at-once", "mac-code-at-once", "windows-clippy-at-once", "install-at-once", "audit-at-once"]
   const condition = /\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!
 
   // `atOnce` has the results of the jobs that started at once, when `changes` left the tests to them.
@@ -406,8 +406,8 @@ describe("the closing job of rust-v2.yml", () => {
 
   it("fails for anything else", () => {
     for (const bad of ["failure", "cancelled", "skipped"]) {
-      tests.forEach((job, at) => {
-        if (job !== "mac-code" || bad !== "skipped") expect(report("success", "true", all("success").with(at, bad))).toBe("fails")
+      tests.forEach((_, at) => {
+        expect(report("success", "true", all("success").with(at, bad))).toBe("fails")
         expect(report("success", "true", all("success").with(at, bad), "pull_request")).toBe("fails")
       })
       expect(report(bad, "", all("skipped"))).toBe("fails")
@@ -418,15 +418,14 @@ describe("the closing job of rust-v2.yml", () => {
     expect(report("success", "", all("skipped"), "pull_request")).toBe("fails")
   })
 
-  const macCode = tests.indexOf("mac-code")
-  it("requires the Mac compile check only on pull requests", () => {
+  it("requires every check on every event", () => {
     expect(report("success", "true", all("success"), "pull_request")).toBe("passes")
     expect(report("success", "false", all("skipped"), "pull_request")).toBe("passes")
     for (const event of ["merge_group", "push", "workflow_dispatch"]) {
-      expect(report("success", "true", all("success").with(macCode, "skipped"), event)).toBe("skipped")
-      expect(report("success", "true", all("success").with(macCode, "failure"), event)).toBe("fails")
-      expect(report("success", "true", all("success").with(macCode, "cancelled"), event)).toBe("fails")
-      expect(report("success", "true", all("success").with(macCode, "skipped").with(0, "failure"), event)).toBe("fails")
+      expect(report("success", "true", all("success"), event)).toBe("skipped")
+      for (const bad of ["failure", "cancelled", "skipped"]) {
+        tests.forEach((_, at) => expect(report("success", "true", all("success").with(at, bad), event)).toBe("fails"))
+      }
     }
   })
 

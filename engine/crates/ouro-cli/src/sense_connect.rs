@@ -1090,7 +1090,7 @@ impl Connect<'_> {
 
     /// Two copies could answer the same person, so another machine that has it keeps it.
     fn no_other_machine(&self) -> Result<(), Stop> {
-        match self.elsewhere()? {
+        match self.elsewhere(true)? {
             None => Ok(()),
             Some(holder) if !holder.silent() => {
                 let machine = holder.machine;
@@ -1120,8 +1120,9 @@ impl Connect<'_> {
         }
     }
 
-    /// The other machine that has this channel, when one does.
-    fn elsewhere(&self) -> Result<Option<Holder>, Stop> {
+    /// The other machine that has this channel, when one does. With `to_take`, for who can set it up
+    /// here, it also waits until no other machine can turn out to have it.
+    fn elsewhere(&self, to_take: bool) -> Result<Option<Holder>, Stop> {
         let word = agent_word(self.bundle);
         let copies = (self.copies)();
         let unknown = |why: &str, fix: String| {
@@ -1195,7 +1196,7 @@ impl Connect<'_> {
             let all = recent(&(self.copies)());
             ((self.hears)() && !may_return(&all)) || has(&all).is_some()
         };
-        if !known() {
+        if to_take && !known() {
             crate::printing::say_err!(
                 "Checking whether another machine has `{}` on {}; this can take a few minutes.",
                 self.agent,
@@ -1206,7 +1207,7 @@ impl Connect<'_> {
         // One last look answers everything: one of several that failed would pass for nobody
         // having it.
         // Asked again when no: one call that failed would refuse what the wait just found well.
-        let hears = (self.hears)() || (self.hears)();
+        let hears = !to_take || (self.hears)() || (self.hears)();
         let last = (self.copies)();
         if let Some(why) = last["unread"].as_str() {
             return unknown(
@@ -1218,7 +1219,7 @@ impl Connect<'_> {
         if let Some(holder) = has(&last) {
             return Ok(Some(holder));
         }
-        if !hears || may_return(&last) {
+        if !hears || to_take && may_return(&last) {
             return unknown("can't hear its copies on other machines", doctor);
         }
         if last.iter().any(|c| c["unreadable"] == true) {
