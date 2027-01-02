@@ -171,7 +171,7 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
                 let _keep_alive = &watcher;
                 budget.reason().is_some()
             }),
-        );
+        )?;
         Ok(())
     })
 }
@@ -216,7 +216,8 @@ mod tests {
                     false
                 }
             }),
-        );
+        )
+        .unwrap();
         let count: i64 = conn
             .query_row("SELECT count(*) FROM synthetic", [], |r| r.get(0))
             .unwrap();
@@ -253,7 +254,8 @@ mod tests {
                 // Model a non-VM stall: the progress callback itself does not cancel.
                 false
             }),
-        );
+        )
+        .unwrap();
         let error = conn
             .query_row("SELECT count(*) FROM synthetic", [], |r| r.get::<_, i64>(0))
             .unwrap_err();
