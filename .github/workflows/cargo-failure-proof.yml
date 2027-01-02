@@ -1,0 +1,123 @@
+name: cargo-failure-proof
+
+on:
+  push:
+    branches: [probe/cargo-failure-5756-01021158]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  checks: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # Proof author, 2027-01-02: bound disposable nested runs to 30 minutes; estimate.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [before-failure, after-failure, after-success]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Check launcher prerequisites
+        run: |
+          if ! git hook list pre-push >/dev/null 2>&1; then
+            sudo add-apt-repository -y ppa:git-core/ppa >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq git
+          fi
+          command -v uuidgen || sudo apt-get install -y -qq uuid-runtime
+          git hook list pre-push
+          git --version
+          rustup show active-toolchain
+
+      - name: Run the real launcher against the normal workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROOF_CASE: ${{ matrix.case }}
+          PROOF_BRANCH: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          root=$PWD
+          evidence=$RUNNER_TEMP/cargo-failure-evidence
+          mkdir -p "$evidence" "$RUNNER_TEMP/cargo-failure-bin"
+          git config user.name cargo-failure-proof
+          git config user.email cargo-failure-proof@localhost
+          git fetch origin main
+          printf '%s\n' "$(git rev-parse HEAD)" > "$evidence/source.txt"
+          sha256sum engine/tools/cargo .github/workflows/cargo-off-host.yml > "$evidence/source-hashes.txt"
+
+          real_gh=$(command -v gh)
+          export REAL_GH="$real_gh"
+          export PROOF_REF="$PROOF_BRANCH"
+          if [ "$PROOF_CASE" = before-failure ]; then export PROOF_REF=main; fi
+          # The launcher normally dispatches main. Route only that field to this
+          # scratch branch to exercise the unmerged workflow; all APIs stay real.
+          cat > "$RUNNER_TEMP/cargo-failure-bin/gh" <<'SH'
+          #!/bin/bash
+          if [[ "$*" == *"/cargo-off-host.yml/dispatches"* ]]; then
+            jq --arg ref "$PROOF_REF" '.ref = $ref' | "$REAL_GH" "$@"
+          else
+            exec "$REAL_GH" "$@"
+          fi
+          SH
+          chmod +x "$RUNNER_TEMP/cargo-failure-bin/gh"
+          export PATH="$RUNNER_TEMP/cargo-failure-bin:$PATH"
+          expected=101
+          test_name=deliberate_failure
+          if [ "$PROOF_CASE" = after-success ]; then expected=0; test_name=passing_control; fi
+          cd engine/cargo-failure-proof
+          set +e
+          bash "$root/engine/tools/cargo" --remote-only test --locked -- "$test_name" \
+            > "$evidence/launcher.stdout" 2> "$evidence/launcher.stderr"
+          actual=$?
+          set -e
+          printf '%s\n' "$actual" > "$evidence/launcher-exit.txt"
+          cat "$evidence/launcher.stdout" "$evidence/launcher.stderr"
+          run=$(sed -nE 's@.*https://github.com/[^/]+/[^/]+/actions/runs/([0-9]+).*@\1@p' "$evidence/launcher.stderr" | head -1)
+          [[ "$run" =~ ^[1-9][0-9]*$ ]]
+          printf 'https://github.com/%s/actions/runs/%s\n' "$GH_REPO" "$run" > "$evidence/run-url.txt"
+          "$REAL_GH" api "repos/$GH_REPO/actions/runs/$run" > "$evidence/run.json"
+          "$REAL_GH" api "repos/$GH_REPO/actions/runs/$run/jobs" > "$evidence/jobs.json"
+          "$REAL_GH" run view "$run" --json status,conclusion,jobs > "$evidence/run-view.json"
+          cargo_job=$(jq -r '.jobs[] | select(.name == "cargo") | .id' "$evidence/jobs.json")
+          "$REAL_GH" run view --job "$cargo_job" > "$evidence/cargo-job-view.txt"
+          report_job=$(jq -r '.jobs[] | select(.name == "cargo failed") | .id' "$evidence/jobs.json")
+          if [ -n "$report_job" ]; then
+            "$REAL_GH" run view --job "$report_job" > "$evidence/report-job-view.txt"
+            check=$(jq -r '.jobs[] | select(.name == "cargo failed") | .check_run_url' "$evidence/jobs.json")
+            "$REAL_GH" api "$check/annotations" > "$evidence/annotations.json"
+          fi
+          "$REAL_GH" api "repos/$GH_REPO/commits/$(jq -r .head_sha "$evidence/run.json")/check-runs" > "$evidence/check-runs.json"
+          jq -e '.status == "completed" and .conclusion == "success"' "$evidence/run.json"
+          test "$actual" = "$expected"
+          grep -F "exit $expected after" "$evidence/launcher.stderr"
+          if [ "$PROOF_CASE" = before-failure ]; then
+            jq -e '[.jobs[] | select(.name == "cargo failed")] | length == 0' "$evidence/jobs.json"
+            grep -F 'deliberate_failure ... FAILED' "$evidence/launcher.stdout"
+          elif [ "$PROOF_CASE" = after-failure ]; then
+            jq -e '.jobs[] | select(.name == "cargo failed") | .conclusion == "failure"' "$evidence/jobs.json"
+            jq -e '.[] | select(.annotation_level == "failure" and (.message | contains("cargo exited with status 101")))' "$evidence/annotations.json"
+            grep -F 'cargo failed' "$evidence/report-job-view.txt"
+            grep -F 'deliberate_failure ... FAILED' "$evidence/launcher.stdout"
+          else
+            jq -e '.jobs[] | select(.name == "cargo failed") | .conclusion == "skipped"' "$evidence/jobs.json"
+            grep -F 'passing_control ... ok' "$evidence/launcher.stdout"
+          fi
+          printf '%s: verified real Cargo exit %s, workflow success; inspect jobs, not wrapper colour.\n' "$PROOF_CASE" "$actual" | tee "$evidence/verdict.txt"
+          cat "$evidence/verdict.txt" "$evidence/run-url.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-failure-${{ matrix.case }}
+          path: ${{ runner.temp }}/cargo-failure-evidence
