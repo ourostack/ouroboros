@@ -9,6 +9,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ouro_core::CancelToken;
+#[cfg(unix)]
+use ouro_core::exec::OutputOnceEnded;
 use ouro_sandbox::{Launch, Limits, run_foreground};
 use serde_json::Value;
 
@@ -375,7 +377,9 @@ fn read_output(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
 /// started along, and one whose remote never answers would stay for good.
 #[cfg(unix)]
 fn ask_to_end(pid: u32) {
-    let listed = Command::new("ps").args(["-axo", "pid=,ppid="]).output();
+    let listed = Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output_once_ended();
     let listed = listed.map_or_else(
         |_| String::new(),
         |o| String::from_utf8_lossy(&o.stdout).into_owned(),
