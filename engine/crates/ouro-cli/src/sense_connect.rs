@@ -1932,45 +1932,35 @@ mod tests {
         }
     }
 
-    fn closed(at: &str) {
-        let address = at
-            .strip_prefix("http://")
-            .unwrap()
-            .parse::<std::net::SocketAddr>()
-            .unwrap();
-        let refused = std::net::TcpStream::connect(address).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
-    }
-
     #[test]
     fn a_disposable_sense_fixture_closes_its_http_listener() {
         let mac = Mac::new();
         let at = mac.api.clone();
         drop(mac);
-        closed(&at);
+        until_gone(&at);
 
         let texts = Texts::new(&[]);
         let at = texts.at.clone();
         drop(texts);
-        closed(&at);
+        until_gone(&at);
 
         let phones = voice::Phones::new(vec![]);
         let at = phones.mac.api.clone();
         drop(phones);
-        closed(&at);
+        until_gone(&at);
 
         let service = mail::Service::new();
         let mac = service.mac();
         let at = mac.api.clone();
         drop(mac);
         drop(service);
-        closed(&at);
+        until_gone(&at);
 
         let mut mac = Mac::new();
         microsoft(&mut mac, "botframework.com");
         let at = mac.api.clone();
         drop(mac);
-        closed(&at);
+        until_gone(&at);
     }
 
     #[test]
@@ -1986,7 +1976,7 @@ mod tests {
             failed.downcast_ref::<&str>(),
             Some(&"synthetic fixture teardown")
         );
-        closed(&at);
+        until_gone(&at);
     }
 
     #[test]
@@ -2000,7 +1990,7 @@ mod tests {
             failed.downcast_ref::<&str>(),
             Some(&"synthetic worker failure")
         );
-        closed(&at);
+        until_gone(&at);
     }
 
     #[test]
@@ -2017,7 +2007,7 @@ mod tests {
             failed.downcast_ref::<&str>(),
             Some(&"synthetic fixture teardown")
         );
-        closed(&at);
+        until_gone(&at);
     }
 
     /// A Mac with one agent, `ada`, Telegram, and the web.
@@ -3275,8 +3265,9 @@ mod tests {
     }
 
     /// A process another test is starting holds a copy of a listener just dropped until it runs its
-    /// program, and the port answers until then.
+    /// program, and the port answers until then. tiny_http also closes its listener asynchronously.
     fn until_gone(at: &str) {
+        let at = at.strip_prefix("http://").unwrap_or(at);
         // 10 s: Claude 2026-12-28, far longer than starting a program takes; guess.
         let deadline = Instant::now() + Duration::from_secs(10);
         while listener(at.parse().unwrap()) != Listener::Gone {
