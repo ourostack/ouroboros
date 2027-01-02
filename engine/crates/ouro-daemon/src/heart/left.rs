@@ -8,6 +8,7 @@ use super::untold::{Step, steps, time, waits_until};
 use crate::proprioception::now_board::View;
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::Trust;
+use ouro_core::exec::OutputOnceEnded;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -62,7 +63,10 @@ pub(crate) fn work_home() -> Option<PathBuf> {
 fn repo_of(dir: &Path) -> Option<String> {
     let mut git = super::git::git_in(dir);
     git.args(["config", "--get", "remote.origin.url"]);
-    let out = git.output().ok().filter(|out| out.status.success())?;
+    let out = git.output_once_ended().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let url = String::from_utf8(out.stdout).ok()?.trim().to_lowercase();
     let (web, rest) = match url.split_once("://") {
         Some((_, rest)) => (true, rest.to_string()),
@@ -321,7 +325,7 @@ fn prompt(left: &Left, had: usize) -> String {
         prompt.push_str(
             " This is the last one that starts by itself, whatever time the step names, until \
              another step is settled or they ask for more. So don't put it off again: finish it, \
-             ask the person, or open the issue.",
+             ask the person for what only they can decide or must approve, or open the issue.",
         );
     }
     prompt
