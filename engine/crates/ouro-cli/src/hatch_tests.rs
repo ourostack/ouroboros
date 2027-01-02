@@ -898,7 +898,8 @@ fn the_watch_brings_every_code_and_the_end() {
             .find(|block| block["type"] == "tool_result")
             .unwrap();
         assert_ne!(result["is_error"], true, "{result}");
-        serde_json::from_str::<Value>(result["content"].as_str().unwrap()).unwrap()
+        let said = ouro_core::outside::unmarked(result["content"].as_str().unwrap());
+        serde_json::from_str::<Value>(said).unwrap()
     };
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),

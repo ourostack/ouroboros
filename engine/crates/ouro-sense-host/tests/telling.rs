@@ -190,6 +190,43 @@ fn a_pause_holds_before_the_agent_says_so() {
     client.shutdown();
 }
 
+/// What the host tells the agent isn't the email's, so it stays above the mark on the email's words.
+#[test]
+fn what_happened_is_told_outside_the_mark_on_an_email() {
+    let owner = "owner@example.com";
+    let (runner, seen) = says("paused");
+    let mut known = friends();
+    known.push(friend("mail-owner", Trust::Family, "mail", owner));
+    let rig = rig_with_friends(
+        runner,
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "mail",
+                "tok-mail",
+                vec![TransportBinding {
+                    transport: "mail".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ));
+        },
+        known,
+    );
+    let (mail, _rec) = connect(&rig.host, "mail", "tok-mail", text_caps());
+    assert!(mail.wait_connected(T));
+    mail.send_inbound(&inbound("mail", owner, owner, "p1", "/pause"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let text = seen.lock().unwrap().last().unwrap().clone();
+    let (fact, email) = text.split_once("<outside from=").unwrap();
+    assert!(fact.contains("just paused you"), "{text}");
+    assert!(
+        email.contains("/pause") && !email.contains("just paused you"),
+        "{text}"
+    );
+    mail.shutdown();
+}
+
 #[test]
 fn a_pause_gets_one_line_when_the_turn_cannot_say_it() {
     for (runner, seen) in cannot() {

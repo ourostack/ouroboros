@@ -17,7 +17,8 @@ fn last_tool_result(root: &Path, session: &str) -> (Value, bool) {
     for msg in history.iter().rev() {
         for block in msg["content"].as_array().into_iter().flatten().rev() {
             if block["type"] == "tool_result" {
-                let text = block["content"].as_str().unwrap_or_default();
+                let text =
+                    ouro_core::outside::unmarked(block["content"].as_str().unwrap_or_default());
                 let body = serde_json::from_str(text).unwrap_or(Value::String(text.into()));
                 return (body, block["is_error"].as_bool().unwrap_or(false));
             }

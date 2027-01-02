@@ -208,7 +208,8 @@ impl ToolExecutor for VisionTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .with_outside("a picture file"),
         ]
     }
 

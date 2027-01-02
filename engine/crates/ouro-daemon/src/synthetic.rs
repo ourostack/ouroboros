@@ -5,6 +5,7 @@
 //! - A `beforeTrim` flush request is acknowledged without writing.
 //! - Anything else is echoed back (clipped).
 
+use ouro_core::outside::unmarked;
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
     Role, StopReason, Usage,
@@ -59,7 +60,7 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
             events.push(ModelEvent::Stop(StopReason::EndTurn));
             return events;
         }
-        if let Some(rest) = user.strip_prefix("/tool ") {
+        if let Some(rest) = unmarked(&user).strip_prefix("/tool ") {
             let (name, raw) = rest.split_once(' ').unwrap_or((rest, "{}"));
             let input = serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}));
             events.push(ModelEvent::Block(ContentBlock::tool_use(

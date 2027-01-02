@@ -15,6 +15,7 @@
 
 use crate::vision::{MAX_IMAGE_BYTES, detect_image_mime, encode_base64};
 use crate::{amazon, github};
+use ouro_core::outside::Words;
 use ouro_core::{
     ContentBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, given,
 };
@@ -607,7 +608,8 @@ impl ToolExecutor for WebTools {
             )
             .for_web_lookup()
             .needing_for("a private address", Trust::Family)
-            .in_chat(),
+            .in_chat()
+            .with_outside("a web page"),
         ]
     }
 
@@ -622,7 +624,11 @@ impl ToolExecutor for WebTools {
             ));
         }
         match self.fetch_url(&call.input, ctx.trust) {
-            Ok((text, pictures)) => ToolOutcome::ok_with_media(text, pictures),
+            Ok((text, pictures)) => {
+                let url = call.input["url"].as_str().unwrap_or_default().trim();
+                ToolOutcome::ok_with_media(text, pictures)
+                    .with_words(Words::From(format!("web page {url}")))
+            }
             Err(err) => ToolOutcome::error(err),
         }
     }

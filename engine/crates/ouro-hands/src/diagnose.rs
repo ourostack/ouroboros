@@ -3,6 +3,7 @@
 //! escaped line breaks, a change that is already in place), so the next call can be right
 //! instead of a guess.
 
+use ouro_core::outside::mark;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -304,6 +305,10 @@ fn quote(line: &str) -> String {
 
 /// File lines around 0-based `center`, numbered as `read_file` shows them.
 fn snippet(file: &[&str], center: usize) -> String {
+    mark("the file", &numbered(file, center))
+}
+
+fn numbered(file: &[&str], center: usize) -> String {
     let from = center.saturating_sub(SNIPPET_RADIUS);
     let to = (center + SNIPPET_RADIUS + 1).min(file.len());
     (from..to)
@@ -430,12 +435,18 @@ fn describe(
         )
     };
     format!(
-        "{lead}\n  {:<6}`{}`\n  {:<6}`{}`\n{}",
-        "file:",
-        quote(file[at]),
+        "{lead}\n  {:<6}`{}`\n{}",
         format!("{label}:"),
         quote(needle[d].text),
-        snippet(file, at)
+        mark(
+            "the file",
+            &format!(
+                "  {:<6}`{}`\n{}",
+                "file:",
+                quote(file[at]),
+                numbered(file, at)
+            )
+        )
     )
 }
 

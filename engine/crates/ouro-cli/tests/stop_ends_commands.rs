@@ -1156,6 +1156,8 @@ fn a_command_goes_on_while_its_daemon_is_replaced() {
         assert_eq!(runs, "ran\n", "{stop}: it ran once");
         let told = store.session_history_blob("desk").unwrap().unwrap();
         assert!(told.contains("made it\\\\n"), "{stop}: {told}");
+        let marks = told.matches("a command's output").count();
+        assert_eq!(marks, 1, "{stop}: what it printed is marked once: {told}");
         assert!(told.contains("cut nothing off"), "{stop}: {told}");
         assert!(!told.contains("You were cut off"), "{stop}: {told}");
         // The row says what the turn waited for, not that its history was slow to read.

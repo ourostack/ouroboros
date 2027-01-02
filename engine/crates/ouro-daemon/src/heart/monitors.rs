@@ -41,6 +41,7 @@ use ouro_arc::{
     MonitorEnd, MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn,
     WatchPosition, bundle_db_path, format_iso8601_utc,
 };
+use ouro_core::outside::mark;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, random_hex};
@@ -1851,13 +1852,14 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         text.push_str(&format!("This watch will not continue here: {reason}.\n"));
     }
     if !wake.lines.is_empty() {
-        text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
+        let lines = mark("a background command's output", &wake.lines.join("\n"));
+        text.push_str(&format!("Matched lines:\n{lines}\n"));
         text.push_str(&earlier(monitor, wake, wake.left_out.matched));
     }
     if !wake.repeats.is_empty() {
+        let lines = mark("a background command's output", &wake.repeats.join("\n"));
         text.push_str(&format!(
-            "An earlier run of the command had already printed these, so they're maybe old news:\n{}\n",
-            wake.repeats.join("\n")
+            "An earlier run of the command had already printed these, so they're maybe old news:\n{lines}\n"
         ));
         text.push_str(&earlier(monitor, wake, wake.left_out.repeats));
         if wake.lines.is_empty() && !wake.last {
@@ -1871,7 +1873,8 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         ));
     }
     if !wake.tail.trim().is_empty() {
-        text.push_str(&format!("End of its output:\n{}\n", wake.tail.trim_end()));
+        let tail = mark("a background command's output", wake.tail.trim_end());
+        text.push_str(&format!("End of its output:\n{tail}\n"));
     }
     text.push_str(&still_watching(
         monitor,
@@ -1929,7 +1932,7 @@ fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> Strin
     } else {
         format!(
             "Event (you watch for `{pattern}`):\n{}\n{}",
-            wake.lines.join("\n"),
+            mark("the events log", &wake.lines.join("\n")),
             earlier(monitor, wake, wake.left_out.matched)
         )
     };

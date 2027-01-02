@@ -19,6 +19,7 @@ pub mod hooks;
 pub mod macos_keychain;
 pub mod message;
 pub mod ouro_cli;
+pub mod outside;
 pub mod panics;
 pub mod policy;
 pub mod polled;

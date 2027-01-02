@@ -2,6 +2,7 @@
 
 use super::{Client, Tool};
 use crate::util::lock;
+use ouro_core::outside::Words;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -110,7 +111,8 @@ impl ToolExecutor for McpToolExecutor {
                 };
                 out.push(
                     ToolDescriptor::new(&name, description, tool.input_schema.clone())
-                        .with_effect(effect, confirm),
+                        .with_effect(effect, confirm)
+                        .with_outside(format!("the {} tool server", server.name)),
                 );
                 routes.insert(name, (idx, tool.name, tool.input_schema));
             }
@@ -149,6 +151,7 @@ impl ToolExecutor for McpToolExecutor {
                 is_error: result.is_error,
                 not_run: false,
                 media: result.images(),
+                words: Words::Unsaid,
             },
             Err(e) => ToolOutcome::error(format!("MCP call failed: {e}")),
         }

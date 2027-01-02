@@ -219,7 +219,11 @@ fn results(message: &Message) -> Vec<(String, String, bool)> {
                 content,
                 is_error,
                 ..
-            } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+            } => Some((
+                tool_use_id.clone(),
+                ouro_core::outside::unmarked(content).to_string(),
+                *is_error,
+            )),
             _ => None,
         })
         .collect()
@@ -1424,14 +1428,14 @@ fn read_file_grep_and_edit_file_page_search_and_explain_misses_through_the_daemo
     assert_eq!(
         got("e1"),
         (
-            "`old` was not found in project/config.py; nothing changed. The closest text is lines 2-4, where 2 of 3 lines match exactly. The first difference is line 3:\n  file: `HOST = \"0.0.0.0\"`\n  old:  `HOST = \"localhost\"`\n     1\tDEBUG = False\n     2\tPORT = 8080\n     3\tHOST = \"0.0.0.0\"\n     4\tWORKERS = 4\nread_file with start_line 1 and end_line 4 shows the current text.".to_string(),
+            "`old` was not found in project/config.py; nothing changed. The closest text is lines 2-4, where 2 of 3 lines match exactly. The first difference is line 3:\n  old:  `HOST = \"localhost\"`\n<outside from=\"the file\">\n  file: `HOST = \"0.0.0.0\"`\n     1\tDEBUG = False\n     2\tPORT = 8080\n     3\tHOST = \"0.0.0.0\"\n     4\tWORKERS = 4\n</outside>\nread_file with start_line 1 and end_line 4 shows the current text.".to_string(),
             true
         )
     );
     assert_eq!(
         got("e2"),
         (
-            "`old` was not found in project/main.rs; nothing changed. `old` matches lines 2-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in `old`. Copy the exact whitespace from the file:\n     1\tfn main() {\n     2\t\tlet x = 1;\n     3\t\tprintln!(\"{x}\");\n     4\t}\nread_file with start_line 1 and end_line 4 shows the current text.".to_string(),
+            "`old` was not found in project/main.rs; nothing changed. `old` matches lines 2-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in `old`. Copy the exact whitespace from the file:\n<outside from=\"the file\">\n     1\tfn main() {\n     2\t\tlet x = 1;\n     3\t\tprintln!(\"{x}\");\n     4\t}\n</outside>\nread_file with start_line 1 and end_line 4 shows the current text.".to_string(),
             true
         )
     );

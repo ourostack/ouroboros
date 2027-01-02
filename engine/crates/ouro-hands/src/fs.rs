@@ -5,6 +5,7 @@
 use crate::plain::{self, How};
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
+use ouro_core::outside::Words;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -1304,7 +1305,8 @@ impl ToolExecutor for FsTools {
                         "limit": {"type": "integer", "minimum": 1, "description": "Most lines."}
                     }),
                 ),
-            ),
+            )
+            .with_outside("a file"),
             changes_files(ToolDescriptor::new(
                 "write_file",
                 "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written and replaced. To add to a file, use append_file. For a new habit, write habits/<id>.md under your agent bundle with --- frontmatter; the harness records who asked, not you.",
@@ -1352,7 +1354,8 @@ impl ToolExecutor for FsTools {
                         "pattern": {"type": "string", "description": "Glob pattern relative to the workspace root (for example `src/**/*.rs` or `**/*.{ts,tsx}`)."}
                     }),
                 ),
-            ),
+            )
+            .with_outside("file names"),
             ToolDescriptor::new(
                 "grep",
                 "Search text files with a Rust regex. Optional path, glob (without `/` it matches file names at any depth), case_insensitive, output_mode (`content`, `files_with_matches` or `count`) and context lines. Returns up to 500 matches or 64 KiB; binary files are skipped.",
@@ -1369,7 +1372,8 @@ impl ToolExecutor for FsTools {
                         "after_lines": context_side("after")
                     }),
                 ),
-            ),
+            )
+            .with_outside("files"),
         ]
     }
 
@@ -1384,6 +1388,10 @@ impl ToolExecutor for FsTools {
             other => Err(format!("unknown tool `{other}`")),
         };
         match result {
+            Ok(text) if call.name == "read_file" => {
+                let path = call.input["path"].as_str().unwrap_or_default();
+                ToolOutcome::ok(text).with_words(Words::From(format!("file {path}")))
+            }
             Ok(text) => ToolOutcome::ok(text),
             Err(e) => ToolOutcome::error(e),
         }

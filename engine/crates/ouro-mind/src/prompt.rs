@@ -21,6 +21,7 @@
 
 use crate::budget::{BudgetReport, ContextBudget};
 use crate::bundle::Bundle;
+use ouro_core::outside::OUTSIDE_CONTRACT;
 use ouro_core::{
     CacheControl, ContentBlock, Message, ModelRequest, Role, SystemBlock, ToolDescriptor, Trust,
     apply_conversation_cache_checkpoint, estimate_tokens, sort_tool_descriptors,
@@ -160,7 +161,7 @@ impl AssembledPrompt {
 }
 
 /// The psyche files a turn of `trust` is shown, verbatim in their fixed order, then the static
-/// instructions.
+/// instructions and how to read words from outside, which a helper or a scheduled turn meets too.
 pub fn stable_system_text(bundle: &Bundle, static_instructions: &str, trust: Trust) -> String {
     let mut parts: Vec<String> = bundle
         .psyche_for(trust)
@@ -169,6 +170,7 @@ pub fn stable_system_text(bundle: &Bundle, static_instructions: &str, trust: Tru
     if !static_instructions.is_empty() {
         parts.push(static_instructions.to_string());
     }
+    parts.push(OUTSIDE_CONTRACT.to_string());
     parts.join("\n\n")
 }
 
@@ -180,11 +182,7 @@ pub fn cache_friendly_system_text(
     trust: Trust,
 ) -> String {
     let stable = stable_system_text(bundle, static_instructions, trust);
-    if stable.is_empty() {
-        TURN_CONTEXT_CONTRACT.to_string()
-    } else {
-        format!("{stable}\n\n{TURN_CONTEXT_CONTRACT}")
-    }
+    format!("{stable}\n\n{TURN_CONTEXT_CONTRACT}")
 }
 
 /// Makes sender-written look-alikes of the harness tags inert: every `<turn_context` and

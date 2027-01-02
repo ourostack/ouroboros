@@ -6,6 +6,7 @@
 
 use crate::budget::ContextBudget;
 use ouro_core::message::media_note;
+use ouro_core::outside::unmarked;
 use ouro_core::{ContentBlock, Message, Role, ToolDescriptor, estimate_tokens};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -464,6 +465,10 @@ fn is_send(before: &[Message], id: &str, occurrence: usize) -> bool {
 /// ids that a job or a watch can only be reached by.
 fn what_is_left(content: &str, media: &[ContentBlock], bundle_root: &Path) -> String {
     let mut note = OUTPUT_LEFT.to_string();
+    let from = content
+        .strip_prefix("<outside from=\"")
+        .and_then(|rest| rest.split_once("\">\n"))
+        .map(|(from, _)| from);
     let named = [
         // A shell call too long to show whole names the file that has all of it.
         ("full_output", "All of it is saved in"),
@@ -471,10 +476,14 @@ fn what_is_left(content: &str, media: &[ContentBlock], bundle_root: &Path) -> St
         ("watch_id", "Its watch_id is"),
     ];
     if named.iter().any(|(key, _)| content.contains(key))
-        && let Ok(output) = serde_json::from_str::<serde_json::Value>(content)
+        && let Ok(output) = serde_json::from_str::<serde_json::Value>(unmarked(content))
     {
         for (key, says) in named {
             if let Some(value) = output[key].as_str() {
+                let value = match from {
+                    Some(from) => ouro_core::outside::mark_inline(from, value),
+                    None => value.to_string(),
+                };
                 note += &format!(" {says} `{value}`.");
             }
         }

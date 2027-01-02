@@ -319,6 +319,7 @@ impl Host {
             steer: None,
             handoff_submission: None,
             waited: None,
+            marked: false,
             saved: false,
             told: false,
             files: Vec::new(),

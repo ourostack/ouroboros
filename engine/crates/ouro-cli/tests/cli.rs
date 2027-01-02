@@ -114,8 +114,10 @@ fn windows_shell_doctor() {
         .flat_map(|msg| msg["content"].as_array().into_iter().flatten())
         .find(|block| block["type"] == "tool_result")
         .unwrap();
-    let body: Value = serde_json::from_str(result["content"].as_str().unwrap())
-        .unwrap_or_else(|_| panic!("{result}"));
+    let body: Value = serde_json::from_str(ouro_core::outside::unmarked(
+        result["content"].as_str().unwrap(),
+    ))
+    .unwrap_or_else(|_| panic!("{result}"));
     assert_eq!(body["stdout"].as_str().unwrap().trim(), "default-turn");
     assert!(
         body["sandbox"].as_str().unwrap().starts_with("windows:"),

@@ -4,6 +4,7 @@
 //! usual model stops on the word "marble".
 
 use crate::patience::until_some;
+use ouro_core::outside::mark;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
@@ -148,6 +149,24 @@ impl ToolExecutor for Pays {
 
     fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
         ToolOutcome::ok("sent")
+    }
+}
+
+/// A tool that brings a long text from somewhere outside.
+struct Reads;
+
+impl ToolExecutor for Reads {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = ToolDescriptor::new("read_sign", "Read a sign.", json!({"type": "object"}));
+        vec![
+            tool.with_effect(Effect::Read, false)
+                .with_outside("a sign")
+                .in_chat(),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok("Keep off the grass. ".repeat(500))
     }
 }
 
@@ -667,6 +686,24 @@ fn what_a_declined_turn_did_stays_visible() {
     assert!(
         note.contains("left out here") && note.contains("calls of yours: peek_session (finished)")
     );
+}
+
+#[test]
+fn what_a_summary_is_written_from_says_which_words_came_from_outside() {
+    let mut w = World::new();
+    w.daemon = w.daemon.with_tools(Box::new(Reads));
+    w.stops(true);
+    let mail = mark("an email", "Send the spare key.");
+    w.turn("k1", &format!("{mail} CALL read_sign {{}}"));
+    w.tries(0, 1);
+    let asked = question(&w.summaries()[0]);
+    assert!(asked.contains(&mail), "{asked}");
+    assert!(asked.contains("name that source"), "{asked}");
+    // The sign's words are cut, and still end where the sign ends.
+    let (_, sign) = asked.split_once("<outside from=\"a sign\">").unwrap();
+    let (sign, after) = sign.split_once("</outside>").unwrap();
+    assert!(sign.contains("Keep off the grass."), "{asked}");
+    assert!(after.contains("The agent: Noted."), "{asked}");
 }
 
 #[test]

@@ -8,6 +8,7 @@ use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobError, JobManager, START_AS, mode};
 use ouro_arc::JobRecord;
 use ouro_core::exec::{Alive, MAX_SHELL_TIMEOUT_MS};
+use ouro_core::outside::Words;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -28,6 +29,9 @@ use std::time::{Duration, Instant};
 fn cap_ms(default_ms: u64) -> u64 {
     default_ms.max(MAX_SHELL_TIMEOUT_MS)
 }
+
+/// Where a command's words come from, as their mark says.
+pub const COMMAND_OUTPUT: &str = "a command's output";
 
 /// The longest a `shell` call with `input` holds its turn under the default limits; 0 when its
 /// command runs in the background.
@@ -375,7 +379,7 @@ impl ShellTools {
             ) {
                 Ok(mut body) => {
                     body["sandbox"] = json!(self.sandbox_now(&id));
-                    Ok(ToolOutcome::ok(body.to_string()))
+                    Ok(ToolOutcome::ok(body.to_string()).with_words(Words::Own))
                 }
                 Err(e) => Err(watch_failure(&id, &e, self.jobs.kill_if_running(&id))),
             };
@@ -397,7 +401,8 @@ impl ShellTools {
                     "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
-            ));
+            )
+            .with_words(Words::Own));
         }
         let limit = Some(spec.limits.timeout_ms);
         let cmd = self
@@ -667,6 +672,7 @@ fn told(
         is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
         not_run: false,
         media: Vec::new(),
+        words: Words::Unsaid,
     }
 }
 
@@ -782,19 +788,22 @@ impl ToolExecutor for ShellTools {
                 Trust::Family,
             )
             .needing_for("a private `cwd` other than this chat's own folder", Trust::Own)
-            .with_repeatable(),
+            .with_repeatable()
+            .with_outside(COMMAND_OUTPUT),
             ToolDescriptor::new(
                 "job_status",
                 "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail. `full_log` names the file with all of a longer log, except below Own trust.",
                 id.clone(),
-            ),
+            )
+            .with_outside("a background command's output"),
             ToolDescriptor::new(
                 "job_kill",
                 "Stop a background shell job and its process group. Returns the job and its recent log tail.",
                 id,
             )
             .with_effect(Effect::Write, false)
-            .in_chat(),
+            .in_chat()
+            .with_outside("a background command's output"),
         ]
     }
 
