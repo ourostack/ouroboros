@@ -1,0 +1,1 @@
+An agent that has done a lot of scheduled work starts on your message sooner. Before each answer it used to go through every reminder and scheduled task it ever had, and if it runs on more than one machine, again while it wrote its note for the others. Now it passes over the ones that ended.

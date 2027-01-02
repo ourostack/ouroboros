@@ -649,7 +649,7 @@ impl ScheduleTools {
         let now_ms = self.clock.now_ms();
         let paused = self.store.flag("paused").unwrap_or(false);
         // Read before the tasks: one that ends meanwhile isn't taken for another machine's.
-        let mut monitors = monitors::all(&self.store);
+        let mut monitors = monitors::all(&self.store).unwrap_or_default();
         let mut all_tasks = self
             .store
             .list_scheduled_tasks()

@@ -9356,6 +9356,35 @@ fn joins_in_chat(w: &World, copy: &Copy, turn: &str, words: &str, meta: Value) {
     copy.store.complete_turn(&p.idempotency_key).unwrap();
 }
 
+/// A note is written while it has the repository, which a chat's turn waits for.
+#[test]
+fn a_note_reads_the_store_no_more_often_for_all_the_work_that_ended() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for copy in [&a, &b, &a, &b] {
+        copy.copies.beat();
+        w.clock.advance(SECOND);
+    }
+    let arc = a.daemon.arc_store().unwrap();
+    let reads = || {
+        let before = arc.reads();
+        a.copies.beat();
+        w.clock.advance(SECOND);
+        arc.reads() - before
+    };
+    let few = reads();
+    let now = w.clock.now_ms();
+    for n in 0..100 {
+        let id = format!("ended-{n}");
+        let mut task = arc.wake_task(id, "done".into(), "done".into(), "family", now);
+        task.enabled = false;
+        task.status = "completed".into();
+        arc.create_scheduled_task(&task).unwrap();
+    }
+    let many = reads();
+    assert!(few > 0 && many < few + 100, "{few} reads, then {many}");
+}
+
 #[test]
 fn conversation_follows_the_guest_back_and_forth_without_copying_private_context() {
     let w = World::with_remote();

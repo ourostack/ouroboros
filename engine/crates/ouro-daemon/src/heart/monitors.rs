@@ -1587,10 +1587,11 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<JobMonitor> {
 }
 
 /// Every monitor, by its task's id.
-pub(crate) fn all(arc: &ArcStore) -> HashMap<String, JobMonitor> {
-    let recs = arc.list(KIND_JOB_MONITORS).unwrap_or_default().into_iter();
-    recs.filter_map(|r| Some((r.id, serde_json::from_value(r.body).ok()?)))
-        .collect()
+pub(crate) fn all(arc: &ArcStore) -> ouro_arc::Result<HashMap<String, JobMonitor>> {
+    let recs = arc.list(KIND_JOB_MONITORS)?.into_iter();
+    Ok(recs
+        .filter_map(|r| Some((r.id, serde_json::from_value(r.body).ok()?)))
+        .collect())
 }
 
 /// A machine that isn't known, but isn't this one.
@@ -1612,15 +1613,6 @@ pub(crate) fn kept_by(
         theirs(job.and_then(|j| j.machine_id))
             .or_else(|| copied.then(|| ANOTHER_MACHINE.to_string()))
     })
-}
-
-/// The ids of those of `tasks` whose monitor this machine keeps and that aren't over.
-pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> {
-    let live = tasks.iter().filter(|t| {
-        t.status != "cancelled"
-            && of(arc, &t.id).is_some_and(|m| !m.done && kept_by(arc, t, &m).is_none())
-    });
-    live.map(|t| t.id.clone()).collect()
 }
 
 /// Expiry stops waiting for a match, not work on a wake already fired.
@@ -1737,19 +1729,21 @@ pub(super) fn restart(task: &ScheduledTask, monitor: &JobMonitor) -> Value {
     json!({"tool":tool, "input":input})
 }
 
-/// What each of `tasks` that is a watch this machine keeps is for.
+/// What each of `tasks` that is a watch this machine keeps, and that isn't over, is for.
 pub(crate) fn watched(
     arc: &ArcStore,
     root: &Path,
     tasks: &[ScheduledTask],
     paused: bool,
 ) -> Vec<Watched> {
-    let kept = kept_here(arc, tasks);
-    let kept = tasks.iter().filter(|t| kept.contains(&t.id));
+    let kept = tasks.iter().filter(|t| t.status != "cancelled");
     let redactor = SecretRedactor::new();
     let desks = CardDesks::read(root);
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
+        if monitor.done || kept_by(arc, t, &monitor).is_some() {
+            return None;
+        }
         let live = live_on_board(t, Some(&monitor), paused);
         Some(Watched {
             id: t.id.clone(),
@@ -1795,7 +1789,8 @@ pub(crate) fn watch_look(
                 && t.body["created_by_session"] == ctx.session_id.as_str()
         })
     };
-    if (all(arc).iter()).any(|(id, m)| m.job_id == job && !m.done && tells(id)) {
+    if (all(arc).unwrap_or_default().iter()).any(|(id, m)| m.job_id == job && !m.done && tells(id))
+    {
         return Ok(());
     }
     let id = format!("watch-{now_ms}-{}", random_hex(&OsRng, 4));
