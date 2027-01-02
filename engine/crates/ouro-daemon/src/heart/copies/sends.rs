@@ -569,7 +569,7 @@ impl SentElsewhere {
                 )
             }
         };
-        format!("not sent yet: {told} {next}")
+        format!("{}: {told} {next}", ouro_core::waiting::NOT_SENT_YET)
     }
 }
 

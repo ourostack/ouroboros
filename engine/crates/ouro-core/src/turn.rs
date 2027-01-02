@@ -14,7 +14,7 @@ use crate::exec::{
     ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
     collect_response, collect_response_streaming, offered_tools, random_hex,
 };
-use crate::going_on::{Became, Heard, Running};
+use crate::going_on::{Became, Heard, Running, Until};
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
@@ -1138,6 +1138,7 @@ pub fn run_turn_counted(
         predecessor_disposition: None,
         ownership_fence: None,
         suspended_successor_generation: None,
+        heard: 0,
     };
     let outcome = drive(deps, cfg, history, usage, &mut dctx);
     end_turn_trace(deps, cfg, outcome.is_err());
@@ -3639,6 +3640,7 @@ fn run_fenced_executed_turn(
             predecessor_disposition: Some(disposition),
             ownership_fence: Some(fence),
             suspended_successor_generation: None,
+            heard: 0,
         };
         let outcome = drive(&fenced_deps, cfg, history, usage, &mut dctx)?;
         if fence.is_lost() {
@@ -6179,9 +6181,11 @@ fn deliver_steering(
         disown_cut_reply(history);
     }
     let mut waits = *wait;
+    let mut heard = 0;
     if let Some(waits) = &mut waits {
         let now_ms = deps.clock.now_ms();
         let said = deps.cancel.said(count);
+        heard = said.len();
         if deps.cancel.is_unasked() && !said.is_empty() {
             // Until now it held when the news came, which nobody waited on.
             waits.since_ms = u64::MAX;
@@ -6250,6 +6254,7 @@ fn deliver_steering(
         return Err(error);
     }
     *wait = waits;
+    dctx.heard += heard;
     if count > 0 {
         deps.telemetry
             .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
@@ -6269,6 +6274,8 @@ struct DriveContext<'a, 'b, 'c> {
     predecessor_disposition: Option<ApprovalDisposition>,
     ownership_fence: Option<&'a OwnershipFence<'a>>,
     suspended_successor_generation: Option<u64>,
+    /// How many messages of theirs it has read since it began or went on.
+    heard: usize,
 }
 
 /// The daemon saves data URLs as `session-media:<sha256 of bytes>` before approval.
@@ -6758,6 +6765,15 @@ fn drive_on<'scope>(
     let opened_unasked = deps.cancel.is_unasked();
     // How many requests in a row hung while there was something to read.
     let mut gave_up: u32 = 0;
+    // How often the turn tried to tell them that the model is stuck. Of an earlier attempt's try
+    // nobody may know whether it arrived.
+    let mut stuck_tries = match told_stuck(history, &turn_keys(history, dctx.turn_start, cfg)) {
+        true => STUCK_TRIES,
+        false => 0,
+    };
+    // Whether the turn only looked up from `kept` to say that, and goes on listening to it. What
+    // came meanwhile is read once that answers or hangs for too long, as if it hadn't looked up.
+    let mut listens_on = false;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
     // Whether they were told of an answer whose request was let go for what there is to read first.
@@ -6819,7 +6835,10 @@ fn drive_on<'scope>(
         // A blank reply can resend a result already prepared.
         let tool_result =
             history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
-        if deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back, tool_result)?
+        let listens =
+            std::mem::take(&mut listens_on) && kept.is_some() && !deps.cancel.holds_changes();
+        if !listens
+            && deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back, tool_result)?
             && let Some(mut first) = kept.take()
         {
             // It was asked before they wrote this, or before there was this news.
@@ -6850,13 +6869,13 @@ fn drive_on<'scope>(
             && dctx.observer.on_delta.is_some()
             && (cfg.waiting.as_ref())
                 .is_some_and(|w| w.streams && w.thread.as_deref() == w.thread_now(wait.as_ref()));
-        let may_ask = steps_left
+        let may_speak = steps_left
             && !continuing
             && in_question.is_none()
-            && (kept.as_ref()).is_none_or(|first| first.cancel().leaves_room())
             && cfg.rest_enabled
             && dctx.ownership_fence.is_none()
             && (live || tools.iter().any(|t| t.name == "send_message"));
+        let may_ask = may_speak && (kept.as_ref()).is_none_or(|first| first.cancel().leaves_room());
         // Nobody waits for a word on news until they write.
         let owed = wait.as_ref().filter(|_| !deps.cancel.is_unasked());
         // They wrote while it was on something else, such as a slow tool.
@@ -6864,14 +6883,28 @@ fn drive_on<'scope>(
             .filter(|_| opened_unasked)
             .map_or(0, |wait| now_ms.saturating_sub(wait.since_ms));
         let waited = Duration::from_millis(waited);
+        // A model that says nothing can't tell them so. They hear it from the turn when they wrote
+        // again, or when it was stuck before, and have had no word since.
+        // Their first message in a turn that only news opened is no second one.
+        let only_one = opened_unasked && dctx.heard == 1;
+        let again = |wait: &Wait| wait.joined && !only_one || gave_up > 0;
+        let stuck_after = (cfg.waiting.as_ref())
+            .filter(|w| may_speak && stuck_tries < STUCK_TRIES && w.who.is_some())
+            .and_then(|w| w.stuck_after)
+            .filter(|_| owed.is_some_and(|wait| !wait.replied && again(wait)));
+        let quiet = (kept.as_ref()).and_then(|first| Some(first.cancel().quiet_since()?.elapsed()));
+        let stuck_step = stuck_after
+            .zip(quiet)
+            .is_some_and(|(after, quiet)| quiet >= after);
         let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask, waited);
         let overdue = word_due.is_some_and(|due| Instant::now() >= due);
         // The step is asked for before a word that is late, so that it needn't wait for the word to
         // start. An answer to news is asked for again before it goes out, so that one waits.
-        let word_step = overdue
-            && (kept.is_some()
-                || first_word.comes_alone(waited)
-                    && (!first_word.had_request || deps.cancel.read_news()));
+        let word_step = stuck_step
+            || overdue
+                && (kept.is_some()
+                    || first_word.comes_alone(waited)
+                        && (!first_word.had_request || deps.cancel.read_news()));
         first_word.late |= overdue && !word_step && first_word.comes_alone(waited);
         let gives_way = opened_unasked
             && may_ask
@@ -6897,7 +6930,10 @@ fn drive_on<'scope>(
             }
         };
 
-        if word_step && let (Some(w), Some(wait)) = (&cfg.waiting, &wait) {
+        if word_step
+            && !stuck_step
+            && let (Some(w), Some(wait)) = (&cfg.waiting, &wait)
+        {
             first_word.asks(deps, cfg);
             let sent = turn_so_far(deps, cfg, history, dctx.turn_start).sent;
             let ask = w.ask(
@@ -6979,17 +7015,27 @@ fn drive_on<'scope>(
             };
             let overtaken = goes == Some(StillGoes::Again)
                 || held
+                    && !stuck_step
                     && goes != Some(StillGoes::Now)
                     && deps.cancel.person_before_news(usize::MAX);
             (goes, overtaken)
         };
         let (mut goes, mut overtaken) = (None, false);
         // Counted from when it is asked for: a slow tool can have used up the time before that.
-        let late_at = word_step
+        let late_at = (word_step && !stuck_step)
             .then(|| cfg.waiting.as_ref()?.word_late)
             .flatten()
             .map(|late| Instant::now() + late);
-        let until = if word_step { late_at } else { word_due };
+        let until = match word_step {
+            true => Until {
+                word: late_at,
+                stuck: None,
+            },
+            false => Until {
+                word: word_due,
+                stuck: stuck_after,
+            },
+        };
         // What a model that takes over is told of the turn so far.
         let before =
             |cut_start: bool| turn_so_far(deps, cfg, history, dctx.turn_start).told(cut_start);
@@ -7006,8 +7052,10 @@ fn drive_on<'scope>(
             let first = kept.take_if(|_| !word_step);
             let beside = kept.as_ref();
             let asks_first =
-                first.is_none() && (gives_way || until.is_some() || lets_go_after.is_some());
+                first.is_none() && (gives_way || until.ever() || lets_go_after.is_some());
             let asking = match beside {
+                // Nothing is asked, and only an answer that has begun comes before it.
+                Some(_) if stuck_step => deps.cancel.child(),
                 Some(first) => deps.cancel.word_beside(first.cancel()),
                 None if word_step || asks_first => deps.cancel.first_request(),
                 None => deps.cancel.clone(),
@@ -7019,11 +7067,11 @@ fn drive_on<'scope>(
                 asking.lets_go_after(after);
             }
             // The request whose answer this is.
-            let own = (first.as_ref()).map_or_else(|| asking.clone(), |f| f.cancel().clone());
+            let mut own = (first.as_ref()).map_or_else(|| asking.clone(), |f| f.cancel().clone());
             let beside = beside.is_some();
             stays |= word_step && first_word.late && asking.stay();
             // A panic while this thread reads a request of its own ends that too.
-            let read_here = word_step || asks_first && until.is_none();
+            let read_here = word_step || asks_first && !until.ever();
             let _ends = read_here.then(|| EndsWith(asking.clone()));
             let mut picture_ids = Vec::new();
             let mut repair_original = request.clone();
@@ -7043,9 +7091,17 @@ fn drive_on<'scope>(
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
+                _ if stuck_step => {
+                    let line = format!("{} {}", crate::waiting::MORE, crate::waiting::STUCK);
+                    let says = [
+                        crate::exec::ModelEvent::TextDelta(line),
+                        crate::exec::ModelEvent::Stop(StopReason::EndTurn),
+                    ];
+                    Heard::Answer(Ok(Box::new(says.into_iter().map(Ok))))
+                }
                 (Some(first), _) => first.hear(until),
                 (None, _) if asking.gave_way() => Heard::Answer(Err(ModelError::Cancelled)),
-                (None, Some(until)) => {
+                (None, until) if until.ever() => {
                     let asked = own.clone();
                     let heard = Running::ask(requests, deps.model, &request, asked, until, !wrote);
                     if let Heard::Silence(first) = &heard
@@ -7055,7 +7111,7 @@ fn drive_on<'scope>(
                     }
                     heard
                 }
-                (None, None) => Heard::Answer(deps.model.complete(&request, &asking)),
+                (None, _) => Heard::Answer(deps.model.complete(&request, &asking)),
             };
             let sent = match heard {
                 Heard::Answer(sent) => sent,
@@ -7069,7 +7125,9 @@ fn drive_on<'scope>(
                     // A word may promise what it says.
                     deps.cancel.stays();
                     // Somebody already waited when the news came: it is asked about on its own.
-                    if held && !opened_unasked {
+                    let for_word = word_due.is_some_and(|due| Instant::now() >= due)
+                        && first.cancel().leaves_room();
+                    if held && !opened_unasked && for_word {
                         first.let_go("first_request_let_go_read_news");
                     } else {
                         if resumed_repair {
@@ -7081,6 +7139,7 @@ fn drive_on<'scope>(
                             });
                         }
                         kept = Some(first);
+                        listens_on = !for_word;
                     }
                     break None;
                 }
@@ -7088,9 +7147,7 @@ fn drive_on<'scope>(
             if sent.is_err() {
                 asking.take();
             }
-            hung = own.hung();
-            let goes_on = beside || own.gave_way();
-            let mut repair_running = None;
+            let (mut repair_running, mut repair_asked) = (None, None);
             let sent = match sent {
                 // The older model gets the blocked request as it is or not at all.
                 Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
@@ -7118,21 +7175,35 @@ fn drive_on<'scope>(
                                 return Err(ModelError::Cancelled.into());
                             }
                             deps.cancel.beat();
+                            // It can hang as the one before it could, and gives way like that one.
+                            let asking = match kept.as_ref().filter(|_| word_step) {
+                                Some(first) => deps.cancel.word_beside(first.cancel()),
+                                None => deps.cancel.first_request(),
+                            };
+                            if gives_way {
+                                asking.gives_way();
+                            }
+                            if let Some(after) = lets_go_after {
+                                asking.lets_go_after(after);
+                            }
+                            stays |= word_step && first_word.late && asking.stay();
+                            let read_here = word_step || !until.ever();
+                            let ends = read_here.then(|| EndsWith(asking.clone()));
+                            repair_asked = Some((asking.clone(), ends));
                             let heard = match until {
-                                Some(until) => Running::ask(
-                                    requests,
-                                    deps.model,
-                                    candidate,
-                                    deps.cancel.first_request(),
-                                    until,
-                                    !wrote,
+                                _ if asking.gave_way() => Heard::Answer(Err(ModelError::Cancelled)),
+                                until if until.ever() => Running::ask(
+                                    requests, deps.model, candidate, asking, until, !wrote,
                                 ),
-                                None => Heard::Answer(deps.model.complete(candidate, &asking)),
+                                _ => Heard::Answer(deps.model.complete(candidate, &asking)),
                             };
                             match heard {
                                 Heard::Answer(answer) => Ok(Some(answer?)),
                                 Heard::Silence(first) => {
-                                    first_word.beside.push(first.became());
+                                    if !word_step {
+                                        deps.cancel.stays();
+                                        first_word.beside.push(first.became());
+                                    }
                                     repair_running = Some(first);
                                     Ok(None)
                                 }
@@ -7144,8 +7215,24 @@ fn drive_on<'scope>(
                 }
                 other => other.map(Some).map_err(TurnError::from),
             };
+            let _repair_ends = repair_asked.map(|(asked, ends)| {
+                own = asked;
+                ends
+            });
+            if sent.is_err() {
+                own.take();
+            }
+            hung = own.hung();
+            let goes_on = beside || own.gave_way();
+            if word_step && let Some(word) = &repair_running {
+                word.cancel().give_up();
+                first_word.tries = WORD_TRIES;
+                break None;
+            }
             if let Some(mut first) = repair_running {
-                if held {
+                let for_word = word_due.is_some_and(|due| Instant::now() >= due)
+                    && first.cancel().leaves_room();
+                if held && for_word {
                     first.let_go("first_request_let_go_read_news");
                 } else {
                     kept_picture_repair = Some(PendingPictureRepair {
@@ -7155,6 +7242,7 @@ fn drive_on<'scope>(
                         failed: failed_picture_requests,
                     });
                     kept = Some(first);
+                    listens_on = !for_word;
                 }
                 break None;
             }
@@ -7301,7 +7389,7 @@ fn drive_on<'scope>(
                 }
             };
             own.done();
-            asking.take();
+            own.take();
             cut_start |= shown_some && response_res.is_err();
             hung = own.hung();
             let goes_on = beside || own.gave_way();
@@ -7309,8 +7397,8 @@ fn drive_on<'scope>(
                 // It was let go as it ended.
                 Ok(_) if own.gave_way() && !shown_some => break None,
                 Ok(resp) => {
-                    if word_step {
-                        first_word.came(deps, cfg, &resp.usage, asking.first_byte());
+                    if word_step && !stuck_step {
+                        first_word.came(deps, cfg, &resp.usage, own.first_byte());
                     }
                     break Some(resp);
                 }
@@ -7365,10 +7453,13 @@ fn drive_on<'scope>(
         if !word_step {
             gave_up = 0;
         }
-        if let Some((to, blocked)) = fallback.as_mut() {
+        // No model wrote the line that it is stuck.
+        if let (false, Some((to, blocked))) = (stuck_step, fallback.as_mut()) {
             to.answered = true;
             blocked.restored = false;
         }
+        let stood_in = fallback.as_ref().filter(|_| !stuck_step);
+        let stood_in = stood_in.map(|(to, _)| to.clone());
         deps.telemetry.emit(
             event(deps, cfg, "model_step", Level::Debug)
                 .attr("step", breaker.steps())
@@ -7398,6 +7489,7 @@ fn drive_on<'scope>(
             kept = first;
             continue;
         }
+        listens_on = stuck_step;
         let was_kept_back = kept_back;
         kept_back = keeps(&response) || overtaken && kept_back;
         if overtaken {
@@ -7459,7 +7551,7 @@ fn drive_on<'scope>(
             response.stop.clone()
         };
         let mut message = response.into_message();
-        message.stand_in = (fallback.as_ref()).map(|(to, _)| Box::new(to.clone()));
+        message.stand_in = stood_in.clone().map(Box::new);
         if message.id.is_none() {
             message.id = Some(format!("step_{}", random_hex(deps.rng, 8)));
         }
@@ -7477,6 +7569,7 @@ fn drive_on<'scope>(
         let asked = message_tool_calls(&message).unwrap_or_default();
         // How it ends on record once words reach them.
         let reached = match word_step {
+            true if stuck_step => "first_word_that_it_is_stuck",
             true => "first_word_from_word_step",
             false => "first_word_from_turn",
         };
@@ -7556,8 +7649,14 @@ fn drive_on<'scope>(
                     dctx.commit_history,
                     dctx.ownership_fence,
                 )?;
-                let line = step_line(fallback.as_ref().map(|(to, _)| to), cfg, &mut labelled_step);
+                let line = match stuck_step {
+                    true => None,
+                    false => step_line(stood_in.as_ref(), cfg, &mut labelled_step),
+                };
                 dctx.observer.step_end(true, line);
+                if stuck_step {
+                    stuck_tries = STUCK_TRIES;
+                }
                 kept = first.filter(|_| more).map(Running::promise);
                 continue;
             }
@@ -7578,7 +7677,7 @@ fn drive_on<'scope>(
             message.content.push(rest);
             text.clear();
         }
-        let line = fallback.as_ref().map(|(to, _)| to.label());
+        let line = stood_in.as_ref().map(|to| to.label());
         label_sends(&mut message, line.as_deref());
         if !text.trim().is_empty()
             && let Some(by) = dctx.observer.taken_over.as_deref_mut()
@@ -7830,6 +7929,14 @@ fn drive_on<'scope>(
         }
         // With another call beside the word, what comes next builds on its result.
         kept = first.filter(|_| more && calls.len() == 1 && to_them(&calls[0]));
+        if stuck_step {
+            // No model is there to make a call again that was turned away. One that may have arrived
+            // isn't made again.
+            stuck_tries = match !sent && results.iter().all(reached_nobody) {
+                true => stuck_tries + 1,
+                false => STUCK_TRIES,
+            };
+        }
         if sent {
             first_word.record(deps, cfg, reached);
             kept = kept.map(Running::promise);
@@ -7840,6 +7947,7 @@ fn drive_on<'scope>(
             crate::Reached::Nothing
         });
         if let (Step::Done(results), Some(brings), Some(w)) = (&mut ran, &cfg.brings, &cfg.waiting)
+            && !stuck_step
             && bring(brings.as_ref(), w, &calls, results, deps.cancel)
             && let Some(mut first) = kept.take()
         {
@@ -7943,6 +8051,11 @@ fn no_word_came(error: &ModelError, goes_on: bool) -> bool {
 /// agent on #4434, 2026-12-31: a second time in case the send failed, and no more, so the work
 /// still gets done. A guess.
 const WORD_TRIES: u32 = 2;
+
+/// How often the turn tries to tell them that the model is stuck. The same words sent here a short
+/// while ago are turned away the first time.
+// 2: agent ouroboros 2027-01-02, the fewest that get past that; sure
+const STUCK_TRIES: u32 = 2;
 
 /// The first word a turn owes the person who waits on it ([`Waiting::word_within`]).
 #[derive(Default)]
@@ -8120,6 +8233,41 @@ mod claim_owner_tests {
 #[cfg(test)]
 mod first_word_tests {
     use super::*;
+
+    /// Else a restart would have them hear it twice.
+    #[test]
+    fn the_line_that_it_is_stuck_counts_from_every_attempt_of_this_turn_only() {
+        let cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        let opens = |text: &str, key: &str| Message {
+            id: Some(format!("turn:{key}")),
+            ..Message::user_text(text)
+        };
+        let said = |failed: bool| {
+            let input = serde_json::json!({"text": crate::waiting::STUCK});
+            [
+                Message::assistant(vec![ContentBlock::tool_use("w", "send_message", input)]),
+                Message::user(vec![ContentBlock::tool_result("w", "delivery", failed)]),
+            ]
+        };
+        let shown = [
+            Message::assistant(vec![ContentBlock::text(crate::waiting::STUCK)]),
+            Message::user_text("go on"),
+        ];
+        for line in [said(false), said(true), shown] {
+            let asks = "is there a table?";
+            let mut history = vec![opens(asks, "one")];
+            history.extend(line);
+            // Another turn, a fresh start of the first, and that one picked up after a restart.
+            for (text, key) in [(asks, "two"), (asks, "one"), (GO_ON, "one")] {
+                history.push(opens(text, key));
+                let keys = turn_keys(&history, history.len() - 1, &cfg);
+                assert_eq!(keys, [key]);
+                assert_eq!(told_stuck(&history, &keys), key == "one");
+            }
+            // After a yes to an approval, it goes on under the key of that.
+            assert!(told_stuck(&history, &["yes".into(), "one".into()]));
+        }
+    }
 
     #[test]
     fn a_word_that_came_leaves_the_next_message_its_whole_time() {
@@ -8436,6 +8584,38 @@ fn without_restart<'a>(so_far: Option<&str>, text: &'a str) -> &'a str {
 fn waits_for_word(cfg: &TurnConfig, wait: Option<&Wait>) -> bool {
     let someone = cfg.waiting.as_ref().is_some_and(|w| w.who.is_some());
     someone && wait.is_some_and(|w| !w.replied)
+}
+
+/// The keys the work of the turn that opens at `turn_start` has run under.
+fn turn_keys(history: &[Message], turn_start: usize, cfg: &TurnConfig) -> Vec<String> {
+    let opening = history.get(turn_start).and_then(|m| m.id.as_deref());
+    let own = opening.and_then(|id| id.strip_prefix(crate::effort::TURN_MARK));
+    let others = cfg.goes_on.iter().flat_map(|goes_on| goes_on.keys.clone());
+    own.map(str::to_string).into_iter().chain(others).collect()
+}
+
+/// Whether any attempt of the turn that ran under these `keys` has told them in `history` that the
+/// model is stuck, sent or shown. That holds after a restart, and for one that started afresh and
+/// isn't shown what it did before.
+pub fn told_stuck(history: &[Message], keys: &[String]) -> bool {
+    let stuck = crate::waiting::STUCK;
+    let mut own = false;
+    history.iter().any(|step| {
+        let opens = step.id.as_deref();
+        if let Some(key) = opens.and_then(|id| id.strip_prefix(crate::effort::TURN_MARK)) {
+            own = keys.iter().any(|known| known == key);
+        }
+        own && step.role == Role::Assistant
+            && !step.proactive_outbound
+            && (step.text().trim() == stuck
+                || (step.tool_uses().iter()).any(|(_, _, input)| input["text"] == stuck))
+    })
+}
+
+/// Whether this `result` of a send says that it certainly went nowhere.
+fn reached_nobody(result: &ContentBlock) -> bool {
+    matches!(result, ContentBlock::ToolResult { content, is_error, not_run, .. }
+        if *not_run || *is_error && content.starts_with(crate::waiting::NOT_SENT_YET))
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.
