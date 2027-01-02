@@ -145,6 +145,10 @@ describe("the built-in Desk", () => {
       else if (route.startsWith(base + "/issues/17/comments?")) {
         say([[{body:"\\u0060\\u0060\\u0060\\n<!-- ouro-claim: example -->\\n\\u0060\\u0060\\u0060"}],
           [{body:"<!-- ouro-claim: shepherd-worker -->", created_at:new Date().toISOString()}]])
+      } else if (route === base + "/git/ref/ouro-claims/17") {
+        // Nobody has kept a claim on it in Git.
+        process.stderr.write("gh: Not Found (HTTP 404)")
+        process.exitCode = 1
       } else process.exitCode = 1
     `, { mode: 0o755 })
     const run = (input: Record<string, string>) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", adapter], {
