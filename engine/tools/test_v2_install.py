@@ -50,7 +50,7 @@ class LocalInstall(unittest.TestCase):
         engine.mkdir()
         for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build-commit.rs"):
             shutil.copy(ENGINE / name, engine)
-        for name in ("crates", "senses"):
+        for name in ("crates", "senses", "words"):
             shutil.copytree(ENGINE / name, engine / name)
         self.git("add", ".")
         self.commit("base")

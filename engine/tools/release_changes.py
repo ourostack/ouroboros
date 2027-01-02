@@ -26,7 +26,7 @@ BY_TAG = "v2-2.0.72"
 # What goes into the program an agent runs: its source, its dependencies, and what the build reads.
 # The sim and eval crates, tests and examples are in no release.
 ENGINE = re.compile(
-    r"engine/(crates/(?!ouro-(sim|eval)/)|senses/|Cargo\.|rust-toolchain|\.cargo/|build-commit\.rs$)"
+    r"engine/(crates/(?!ouro-(sim|eval)/)|senses/|words/.*\.inc$|Cargo\.|rust-toolchain|\.cargo/|build-commit\.rs$)"
     r"(?!.*(\b|_)(tests?|examples|benches)(/|\.rs$))"
 )
 RELEASE = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")

@@ -41,12 +41,19 @@ pub fn code(engine: &Path, package: &str) -> Option<String> {
         return None;
     }
     let mut args: Vec<String> = ["ls-files", "-s", "--"].map(String::from).into();
-    args.extend(built_from(engine, package)?);
+    let crates = built_from(engine, package)?;
+    // Few crates include words, and a new wording isn't a reason to restart the senses that don't.
+    let mut reads_words = vec!["grep", "-qE", r#"include!\("[./]+/words/"#, "--"];
+    reads_words.extend(crates.iter().map(String::as_str));
+    if git(engine, &reads_words).is_some() {
+        args.push("words/*.inc".into());
+    }
+    args.extend(crates);
     // Those of `INPUTS` that every crate shares.
     args.extend(
         INPUTS
             .iter()
-            .filter(|i| !["crates", "senses"].contains(i))
+            .filter(|i| !["crates", "senses", "words"].contains(i))
             .map(|i| i.to_string()),
     );
     // Built together, one crate's features can reach into another's.
@@ -129,6 +136,7 @@ mod tests {
         );
         write("crates/ouro-core/src/lib.rs", "1");
         write("crates/ouro-daemon/src/lib.rs", "1");
+        write("words/a.inc", "1");
         git(dir.path(), &["init", "-q"]).unwrap();
         commit();
         let word = || code(&engine, "sense-mail");
@@ -136,6 +144,7 @@ mod tests {
         for other in [
             "crates/ouro-daemon/src/lib.rs",
             "crates/ouro-core/tests/a.rs",
+            "words/a.inc",
         ] {
             write(other, "2");
             assert_eq!(word(), None, "a checkout with changes of its own");
@@ -152,6 +161,22 @@ mod tests {
             commit();
             let now = word().unwrap();
             assert!(!seen.contains(&now), "{own}");
+            seen.push(now);
+        }
+        for (own, text) in [
+            (
+                "crates/ouro-core/src/lib.rs",
+                "include!(\"../../../words/a.inc\")",
+            ),
+            ("words/a.inc", "3"),
+        ] {
+            write(own, text);
+            commit();
+            let now = word().unwrap();
+            assert!(
+                !seen.contains(&now),
+                "{own}, read by a crate it is built from"
+            );
             seen.push(now);
         }
         write(

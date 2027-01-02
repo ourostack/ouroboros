@@ -1,0 +1,1 @@
+What the harness itself tells an agent on waking and in a chat now lives in one folder, `engine/words/`. Each line there names a made-up moment that should go wrong without it, and a check fails a line that names none. The words haven't changed.

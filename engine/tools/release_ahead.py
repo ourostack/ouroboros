@@ -35,7 +35,7 @@ MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 OTHER_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc")
 # What starts a release when it changes: `on.push.paths` in rust-v2-release.yml. A test compares the two.
 MADE_OF = (
-    "engine/Cargo.toml", "engine/Cargo.lock", "engine/rust-toolchain.toml", "engine/build-commit.rs", "engine/crates", "engine/senses",
+    "engine/Cargo.toml", "engine/Cargo.lock", "engine/rust-toolchain.toml", "engine/build-commit.rs", "engine/crates", "engine/senses", "engine/words",
     "engine/.cargo", ".cargo", "engine/Dockerfile.v2", "engine/.dockerignore", "engine/tools/package-release.py", "engine/tools/test_release_binaries.py", "engine/tools/release_mac.py",
     "engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/release_changes.py", "engine/tools/Register-OuroStartup.ps1", "engine/tools/lived-in",
     ".github/workflows/rust-v2-release.yml", ".github/workflows/rust-v2-release-macos.yml",
