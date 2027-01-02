@@ -16,8 +16,7 @@
 use crate::vision::{MAX_IMAGE_BYTES, detect_image_mime, encode_base64};
 use crate::{amazon, github};
 use ouro_core::{
-    ContentBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
-    given,
+    ContentBlock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, given,
 };
 use serde_json::{Value, json};
 use std::io::Read;
