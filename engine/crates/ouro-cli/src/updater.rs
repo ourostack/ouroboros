@@ -1464,6 +1464,73 @@ fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
     issues
 }
 
+/// Moves what is in `from` into `to`, all or nothing. Windows won't move a folder with a running
+/// program in it, but moves the program itself.
+#[cfg(windows)]
+fn move_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut moved = Vec::new();
+    let all = std::fs::read_dir(from)?.try_for_each(|entry| {
+        let entry = entry?;
+        let new = to.join(entry.file_name());
+        // Renaming would replace it, and it may be the only copy of a build.
+        if new.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::rename(entry.path(), &new)?;
+        moved.push((entry.path(), new));
+        Ok(())
+    });
+    if all.is_err() {
+        for (old, new) in moved {
+            let _ = std::fs::rename(new, old);
+        }
+    }
+    all
+}
+
+/// Moves the kept build and its hold to `aside`, and leaves `kept` empty.
+fn set_kept_aside(kept: &Path, aside: &Path) -> std::io::Result<()> {
+    match std::fs::rename(kept, aside) {
+        Ok(()) => std::fs::create_dir(kept).inspect_err(|_| {
+            let _ = std::fs::rename(aside, kept);
+        }),
+        #[cfg(windows)]
+        Err(_) => {
+            std::fs::create_dir(aside)?;
+            move_files(kept, aside).inspect_err(|_| {
+                let _ = std::fs::remove_dir(aside);
+            })
+        }
+        #[cfg(not(windows))]
+        Err(e) => Err(e),
+    }
+}
+
+fn restore_kept_folder(kept: &Path, aside: Option<&Path>) -> Vec<String> {
+    let Some(aside) = aside else {
+        return Vec::new();
+    };
+    let put_back = || {
+        let moved = std::fs::rename(aside, kept);
+        #[cfg(windows)]
+        let moved = moved.or_else(|_| {
+            std::fs::create_dir(kept)?;
+            move_files(aside, kept)?;
+            std::fs::remove_dir(aside)
+        });
+        moved
+    };
+    // Refuses a folder that still holds the build being replaced.
+    let restored = std::fs::remove_dir(kept).and_then(|()| put_back());
+    match restored {
+        Ok(()) => Vec::new(),
+        Err(e) => vec![format!(
+            "cannot restore the previous build and hold from {}: {e}; they remain there",
+            aside.display()
+        )],
+    }
+}
+
 /// Swaps the staged binaries in, all or none. With `keep`, the build they replace goes to
 /// [`previous::folder`] for `ouro-v2 rollback`, unless it is the same build.
 ///
@@ -1486,6 +1553,9 @@ pub fn install_binaries_atomically(
         .map(|(name, _)| name.clone())
         .unwrap_or_else(|| format!("ouro-v2{}", std::env::consts::EXE_SUFFIX));
     let staged_main = staged_binaries.iter().find(|(name, _)| *name == main);
+    let mut database_guard = staged_main
+        .map(|(_, staged)| crate::schema_compatibility::check(&install_dir.join(&main), staged))
+        .transpose()?;
     let new = staged_main.and_then(|(_, staged)| Record::read(staged));
     let old = Record::read(&install_dir.join(&main));
     let again = matches!((&old, &new), (Some(old), Some(new)) if previous::same_build(old, new));
@@ -1496,6 +1566,14 @@ pub fn install_binaries_atomically(
     if keep {
         // Made before anything is swapped, so a folder that can't be made changes nothing.
         std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+        let probe = tempfile::NamedTempFile::new_in(&kept).map_err(|e| format!(
+            "cannot write the kept-build folder {}: {e}. Nothing was installed; restore access before retrying",
+            kept.display()
+        ))?;
+        probe.close().map_err(|e| format!(
+            "cannot remove the kept-build write probe in {}: {e}. Nothing was installed; restore access before retrying",
+            kept.display()
+        ))?;
     }
     let mut swapped: Vec<SwappedBinary> = Vec::with_capacity(staged_binaries.len());
     let transaction = random_hex(&OsRng, 16);
@@ -1557,9 +1635,21 @@ pub fn install_binaries_atomically(
         });
     }
 
+    let kept_before = if keep {
+        let aside = install_dir.join(format!(".ouro-v2-previous.{transaction}.bak"));
+        if let Err(e) = set_kept_aside(&kept, &aside) {
+            let issues = rollback_swapped(&swapped);
+            return Err(format!(
+                "cannot preserve the previous build and hold: {e}; rollback issues: {}",
+                issues.join("; ")
+            ));
+        }
+        Some(aside)
+    } else {
+        None
+    };
     if keep {
         // One file missing would make a mixed build, so it is all or nothing.
-        clear(&kept, install_dir);
         let mut moved: Vec<(PathBuf, &Path)> = Vec::new();
         for entry in swapped.iter().filter(|entry| entry.had_existing) {
             let to = kept.join(entry.target.file_name().unwrap_or_default());
@@ -1576,8 +1666,9 @@ pub fn install_binaries_atomically(
                 })
                 .collect();
             rb.extend(rollback_swapped(&swapped));
+            rb.extend(restore_kept_folder(&kept, kept_before.as_deref()));
             return Err(format!(
-                "cannot keep the build being replaced in {}: {e}. {}; delete that folder, then try again",
+                "cannot keep the build being replaced in {}: {e}. {}; retain the named backup files and resolve the filesystem error before retrying",
                 kept.display(),
                 if rb.is_empty() {
                     "Nothing was installed".into()
@@ -1588,6 +1679,38 @@ pub fn install_binaries_atomically(
         }
     }
 
+    if let Some(Some(guard)) = database_guard.as_mut()
+        && let Err(error) = guard.commit()
+    {
+        let mut issues = Vec::new();
+        if keep {
+            for entry in swapped.iter().filter(|entry| entry.had_existing) {
+                let path = kept.join(entry.target.file_name().unwrap_or_default());
+                if let Err(e) = std::fs::rename(&path, &entry.backup) {
+                    issues.push(format!("cannot restore {}: {e}", path.display()));
+                }
+            }
+        }
+        issues.extend(rollback_swapped(&swapped));
+        issues.extend(restore_kept_folder(&kept, kept_before.as_deref()));
+        return Err(format!(
+            "database compatibility: could not commit the guarded installation: {error}; {}",
+            if issues.is_empty() {
+                "nothing was installed".into()
+            } else {
+                format!("rollback issues: {}", issues.join("; "))
+            }
+        ));
+    }
+    if let Some(aside) = kept_before {
+        clear(&aside, install_dir);
+        if let Err(e) = std::fs::remove_dir(&aside) {
+            crate::printing::say_err!(
+                "The installed and kept builds were committed, but superseded backups remain in {}: {e}. Hold and restart processing will continue. Run `ouro doctor` and include this cleanup error if reporting it.",
+                aside.display()
+            );
+        }
+    }
     // On Windows a running executable may stay locked until process exit.
     for entry in &swapped {
         if entry.had_existing {
@@ -3130,7 +3253,9 @@ pub(crate) mod tests {
                 "ouro-v2" => String::new(),
                 sense => format!("{sense}:"),
             };
-            format!("\x1eouro-v2-build:{name}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e")
+            let record =
+                format!("\x1eouro-v2-build:{name}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
+            [record.as_bytes(), ouro_arc::compatibility::stamp()].concat()
         };
         let dir = tempfile::tempdir().unwrap();
         let unpacked = dir.path().join("unpacked");
@@ -3204,9 +3329,10 @@ pub(crate) mod tests {
                 assert_ne!(mode & 0o111, 0, "{name} must be executable");
             }
         }
+        assert!(bin.join(".test-database-compatibility").is_dir());
         assert_eq!(
             std::fs::read_dir(&bin).unwrap().count(),
-            done.installed_binaries.len()
+            done.installed_binaries.len() + 1
         );
         // An install that is there already isn't a first one.
         assert!(run(&opts).is_err());
@@ -3963,13 +4089,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tag = "v2-alpha.7";
         let asset_name = target.archive_name(tag);
+        let engine = [
+            b"#!/bin/sh\necho alpha7\n".as_slice(),
+            ouro_arc::compatibility::stamp(),
+        ]
+        .concat();
         let archive_bytes = build_mock_archive(
             target,
             tag,
-            &[
-                ("ouro-v2", b"#!/bin/sh\necho alpha7\n"),
-                ("sense-mail", b"fixture"),
-            ],
+            &[("ouro-v2", engine.as_slice()), ("sense-mail", b"fixture")],
         );
         let good_sha = sha256_hex(&archive_bytes);
         let sums = format!("{good_sha}  {asset_name}\n");
@@ -4044,7 +4172,7 @@ pub(crate) mod tests {
         assert_eq!(first.current_version, "not_installed");
         assert_eq!(
             std::fs::read(empty.join(target.main_binary_name())).unwrap(),
-            b"#!/bin/sh\necho alpha7\n"
+            engine
         );
         std::fs::remove_file(empty.join(target.main_binary_name())).unwrap();
         let sense = empty.join(format!("sense-mail{}", target.exe_suffix));
@@ -4116,7 +4244,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             std::fs::read(dir.path().join(target.main_binary_name())).unwrap(),
-            b"#!/bin/sh\necho alpha7\n"
+            engine
         );
     }
 
@@ -4495,11 +4623,16 @@ pub(crate) mod tests {
         let target = current_target().unwrap();
         let tag = "v2-0.2.0-alpha.2";
         let asset_name = target.archive_name(tag);
+        let engine = [
+            b"#!/bin/sh\necho new-ouro-v2\n".as_slice(),
+            ouro_arc::compatibility::stamp(),
+        ]
+        .concat();
         let archive_bytes = build_mock_archive(
             target,
             tag,
             &[
-                ("ouro-v2", b"#!/bin/sh\necho new-ouro-v2\n"),
+                ("ouro-v2", engine.as_slice()),
                 ("sense-mail", b"#!/bin/sh\necho new-sense-mail\n"),
             ],
         );
@@ -4659,10 +4792,7 @@ pub(crate) mod tests {
         };
         assert_eq!(ins.latest_version, tag);
         assert_eq!(ins.sha256, good_sha);
-        assert_eq!(
-            std::fs::read(&main_bin_path).unwrap(),
-            b"#!/bin/sh\necho new-ouro-v2\n"
-        );
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), engine);
         assert_eq!(
             std::fs::read(
                 install_dir
@@ -4688,7 +4818,11 @@ pub(crate) mod tests {
 
         let staged_1 = staging.join("ouro-v2");
         let staged_2 = staging.join("sense-mail");
-        std::fs::write(&staged_1, b"new-v2").unwrap();
+        std::fs::write(
+            &staged_1,
+            [b"new-v2".as_slice(), ouro_arc::compatibility::stamp()].concat(),
+        )
+        .unwrap();
         std::fs::write(&staged_2, b"new-sense-mail").unwrap();
 
         let err = install_binaries_atomically(
@@ -4708,6 +4842,35 @@ pub(crate) mod tests {
         );
         assert!(!dir.path().join("ouro-v2.bak").exists());
         assert!(previous::kept(dir.path()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_update_goes_on_while_a_daemon_still_runs_the_kept_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ouro-v2{}", std::env::consts::EXE_SUFFIX);
+        let kept = previous::folder(dir.path());
+        std::fs::create_dir_all(&kept).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("ping.exe"), kept.join(&name)).unwrap();
+        let mut daemon = Command::new(kept.join(&name))
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let old = [b"old".as_slice(), ouro_arc::compatibility::stamp()].concat();
+        std::fs::write(dir.path().join(&name), &old).unwrap();
+        let new = [b"new".as_slice(), ouro_arc::compatibility::stamp()].concat();
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, &new).unwrap();
+        let done = install_binaries_atomically(dir.path(), &[(name.clone(), staged)], true);
+        let running = daemon.try_wait().unwrap().is_none();
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        done.unwrap();
+        assert!(running, "the kept build was still running");
+        assert_eq!(std::fs::read(dir.path().join(&name)).unwrap(), new);
+        assert_eq!(std::fs::read(kept.join(&name)).unwrap(), old);
     }
 
     /// macOS finds a running job's permissions through this path (#4140).
@@ -4740,12 +4903,17 @@ pub(crate) mod tests {
         };
         assert_eq!(program(), installed);
 
-        for (new, replaced) in [("first", old.as_slice()), ("second", &b"first"[..])] {
+        let first = [b"first".as_slice(), ouro_arc::compatibility::stamp()].concat();
+        let second = [b"second".as_slice(), ouro_arc::compatibility::stamp()].concat();
+        for (label, new, replaced) in [
+            ("first", first.as_slice(), old.as_slice()),
+            ("second", second.as_slice(), first.as_slice()),
+        ] {
             let staged = dir.path().join("staged");
             std::fs::write(&staged, new).unwrap();
             install_binaries_atomically(dir.path(), &[("ouro-v2".into(), staged)], true).unwrap();
-            assert_eq!(program(), installed, "after the {new} update");
-            assert_eq!(std::fs::read(&installed).unwrap(), new.as_bytes());
+            assert_eq!(program(), installed, "after the {label} update");
+            assert_eq!(std::fs::read(&installed).unwrap(), new);
             let kept = previous::folder(dir.path()).join("ouro-v2");
             assert_eq!(std::fs::read(kept).unwrap(), replaced);
         }

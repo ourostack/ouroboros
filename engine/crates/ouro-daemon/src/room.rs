@@ -12,9 +12,9 @@ use ouro_core::{
 use ouro_mind::now::ago;
 use ouro_sense_host::host::{WORDS_LEFT_OUT, split_headings};
 use ouro_sense_host::identity::{GroupChat, Participant};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The chats people write in, where a reply can be too much.
@@ -378,11 +378,7 @@ impl Daemon {
         {
             return None;
         }
-        let (name, live) = self.pin_lane(LaneName::Inner).ok()?;
-        let model = live.or_else(|| {
-            let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-            lanes.as_ref().map(|lanes| lanes.executor(LaneName::Inner))
-        })?;
+        let (name, model) = self.quick_model()?;
         let mut request = question(history, req, &self.bundle().agent.name, &name);
         for block in request.messages.iter_mut().flat_map(|m| &mut m.content) {
             if let ContentBlock::Text { text, .. } = block {

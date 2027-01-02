@@ -997,6 +997,12 @@ def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
         and NEWS_LAST.sub("", r.final_text()).rstrip().endswith(text)
 
 
+def when_asked_for_a_word(request: ModelRequest) -> bool:
+    """Matches the request for a short first word, sent beside one that is still silent."""
+    return request.final_role() == "user" \
+        and "you haven't written to them since they wrote" in request.final_text()
+
+
 def when_habit_is_asked(habit_id: str) -> Callable[[ModelRequest], bool]:
     """Matches this turn's habit trigger, not other sessions mentioned in its context."""
     def matches(request: ModelRequest) -> bool:
@@ -1139,8 +1145,10 @@ class ModelMock:
             return [r for r in self.requests if predicate(r)]
 
     def asked(self, fragment: str) -> List[ModelRequest]:
-        """Requests whose final message is the user's `fragment` (one per model run of a turn)."""
-        return self.requests_where(when_user_says(fragment))
+        """Requests whose final message is the user's `fragment` (one per model run of a turn),
+        without those for a first word."""
+        says = when_user_says(fragment)
+        return self.requests_where(lambda q: says(q) and not when_asked_for_a_word(q))
 
     def _pick(self, request: ModelRequest) -> Reply:
         with self.lock:
@@ -2774,16 +2782,18 @@ def shows_friend_time(line: Optional[str], zone: str, start: float, end: float) 
     return False
 
 
-def heard_at_next_step(request: ModelRequest, result: str, follow_ups: List[str]) -> bool:
-    """The chat adapter sends the tool result, then the words that joined the step."""
+def heard_at_next_step(request: ModelRequest, result: Optional[str], follow_ups: List[str]) -> bool:
+    """The chat adapter sends the tool result, then the words that joined the step. Without a
+    `result`, the step was let go for those words and the turn opens with them."""
     messages = request.messages
-    if len(messages) < 2 or messages[-2].get("role") != "tool" \
-            or result not in message_text(messages[-2]):
+    if result is not None and (len(messages) < 2 or messages[-2].get("role") != "tool"
+                               or result not in message_text(messages[-2])):
         return False
     text = request.final_text()
     positions = [text.find(words) for words in follow_ups]
     prompt = request.all_texts()
-    return request.final_role() == "user" and TURN_CONTEXT_OPEN not in text and -1 not in positions \
+    return request.final_role() == "user" and (TURN_CONTEXT_OPEN in text) == (result is None) \
+        and -1 not in positions \
         and positions == sorted(positions) \
         and all(sum(part.count(words) for part in prompt) == 1 for words in follow_ups)
 
@@ -3398,7 +3408,10 @@ def scenario_h(ctx: Context) -> ScenarioResult:
     answer = "The venue still has the 6pm table for Saturday, and I asked them to hold it."
     key = imessage_turn_key("li-h-1")
     model_hold, send_hold = threading.Event(), threading.Event()
+    word_hold = threading.Event()
     with World("H", ctx, extra_senses=(SECOND_SENSE,)) as w:
+        # Still unwritten when the answer begins, so the friend gets the answer alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("venue", when_user_says(ask), Reply(text=answer, hold=model_hold))
         try:
             w.start()
@@ -3422,6 +3435,7 @@ def scenario_h(ctx: Context) -> ScenarioResult:
             after_reconnect = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
             in_flight = [c["outcome"] for c in w.bb.text_sends_of(answer)]
         finally:
+            word_hold.set()
             model_hold.set()
             send_hold.set()
         replied = w.wait_reply("li-h-1", answer, 30)
@@ -3734,9 +3748,12 @@ def scenario_k(ctx: Context) -> ScenarioResult:
     key = imessage_turn_key("li-k-1")
     stale = f"stale-{os.urandom(6).hex()}"
     model_hold, send_hold = threading.Event(), threading.Event()
+    word_hold = threading.Event()
     runs: Dict[str, Dict[str, Any]] = {}
     with World("K", ctx, habits={f"{HABIT_ID}.md": HABIT_FILE}) as w:
         _script_habit(w)
+        # Still unwritten when the answer begins, so the friend gets the answer alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("train", when_user_says(ask), Reply(text=answer, hold=model_hold))
         try:
             w.start()
@@ -3763,6 +3780,7 @@ def scenario_k(ctx: Context) -> ScenarioResult:
             runs["mid_send"] = _doctor(w)
             in_flight = [c["outcome"] for c in w.bb.text_sends_of(answer)]
         finally:
+            word_hold.set()
             model_hold.set()
             send_hold.set()
         # 5. The reply lands and the turn settles: the doctor finds nothing left to repair.
@@ -4613,8 +4631,10 @@ def scenario_t(ctx: Context) -> ScenarioResult:
         "Found it: the boiler service receipt is in your email from March."
     key1, key2 = imessage_turn_key("li-t-1"), imessage_turn_key("li-t-2")
     keys = [key1, key2]
-    hold = threading.Event()
+    hold, word_hold = threading.Event(), threading.Event()
     with World("T", ctx) as w:
+        # A slow machine may ask for a first word too; the answer is to go out alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("plumber", when_user_ends_with(ask1), Reply(text=answer1))
         w.model.add_rule("receipt", when_user_ends_with(ask2), Reply(text=answer2, hold=hold))
         backups = w.state / "backups"
@@ -4656,6 +4676,7 @@ def scenario_t(ctx: Context) -> ScenarioResult:
             hold.set()
         # 5. The held turn goes on: the agent never stopped to take the backup.
         replied2 = w.wait_reply("li-t-2", answer2)
+        word_hold.set()
         settled2 = w.wait_turn_settled(key2)
         same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid \
             and (w.descriptor() or {}).get("pid") == pid
@@ -5790,7 +5811,9 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
         w.set_agent_setting("autoUpdate", False)
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "shows.md").write_text(note, encoding="utf-8")
-        release = threading.Event()
+        release, word_hold = threading.Event(), threading.Event()
+        # A slow machine may ask for a first word too; the answer is to go out alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("look", when_user_ends_with(ask), Reply(
             tool_name="read_file", tool_args={"path": "notes/shows.md"}, hold=release))
         w.model.add_rule("answer", lambda _: True, Reply(text=answer))
@@ -5800,7 +5823,8 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
             started = wait_until(lambda: w.model.asked(ask), HOLD_LIMIT_SECONDS)
             statuses = [w.deliver(guid, text) for guid, text in zip(ids[1:], follow_ups)]
             running = w.turn_status(keys[0])
-            held = len(w.model.requests) == 1 and not w.model.requests[0].answered
+            first = w.model.requests_where(lambda q: not when_asked_for_a_word(q))
+            held = len(first) == 1 and not first[0].answered
         finally:
             release.set()
         r.check("both_arrived_mid_step", started and held and running == "running"
@@ -5808,9 +5832,12 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
                 f"first request held {held}, turn {running}, webhook statuses {statuses}")
         settled = wait_until(lambda: all(w.turn_status(k) == "completed" for k in keys),
                              SETTLE_SECONDS)
-        requests = w.model.requests_where(lambda _: True)
+        word_hold.set()
+        requests = w.model.requests_where(lambda q: not when_asked_for_a_word(q))
+        # Words that come while a first word is being written may let the step beside it go.
+        results = [note, None] if w.model.requests_where(when_asked_for_a_word) else [note]
         r.check("next_step_heard_both_in_order", len(requests) == 2
-                and heard_at_next_step(requests[1], note, follow_ups),
+                and any(heard_at_next_step(requests[1], result, follow_ups) for result in results),
                 f"model calls: {[q.rule for q in requests]}, next message: "
                 + (repr(requests[1].final_text()[:400]) if len(requests) > 1 else "missing"))
         seen = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
@@ -5838,6 +5865,8 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
         w.model.add_rule("job", when_user_says(in_job), Reply(tool_name="shell", tool_args={
             "command": f"touch '{began}'; while [ ! -e '{sorted_}' ]; do sleep 0.2; done; "
                        f"echo {result}", "timeout_ms": 600_000}))
+        # Whether their question means the job should wait (`ouro-daemon`'s `wait_check`).
+        w.model.add_rule("wait-check", when_user_says('"they_just_wrote"'), Reply(text="GO_ON"))
         w.model.add_rule("job-done", when_tool_returns(result), Reply(text="412 photos sorted."))
         w.model.add_rule("news", when_user_says("A job you handed off is over"), Reply(
             tool_name="send_message", tool_args={**to, "text": last}))
@@ -5881,6 +5910,8 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
                 f"of hand_off and shell, the chat's two turns held {held}")
         r.check("the_result_is_told_once", done and sees == [on_it, note, last],
                 f"they saw {sees!r}")
+        r.check("asked_once_if_it_should_wait", rules.count("wait-check") == 1,
+                f"the model calls were {rules!r}")
     return r
 
 

@@ -269,10 +269,16 @@ pub(crate) fn command() -> ExecResult {
 }
 
 fn refused(code: &str, why: String) -> (OutcomeBuilder, String) {
-    let fix = format!(
-        "pick a release at https://github.com/{}/releases and run `{TOOL_NAME} update --version <tag>`",
-        updater::DEFAULT_REPO
-    );
+    let fix = if crate::schema_compatibility::refused(&why) {
+        crate::schema_compatibility::REPAIR.to_owned()
+    } else if crate::schema_compatibility::busy(&why) {
+        format!("run `{TOOL_NAME} rollback` again in a minute")
+    } else {
+        format!(
+            "pick a release at https://github.com/{}/releases and run `{TOOL_NAME} update --version <tag>`",
+            updater::DEFAULT_REPO
+        )
+    };
     (failure("rollback", code, why.clone(), fix), why)
 }
 
@@ -404,7 +410,13 @@ pub(crate) mod fixture {
     pub(crate) fn build(tag: &str) -> Vec<u8> {
         let sha = commit(tag);
         let record = format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
-        [record.as_bytes(), WAITS, bad_release::marker()].concat()
+        [
+            record.as_bytes(),
+            WAITS,
+            bad_release::marker(),
+            ouro_arc::compatibility::stamp(),
+        ]
+        .concat()
     }
 
     /// Installs a build as an update does: the engine and one sense.
@@ -516,12 +528,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         install(dir, "v2-alpha.47");
-        let old = build("v2-alpha.47");
-        std::fs::write(
-            dir.join(main_binary()),
-            &old[..old.len() - WAITS.len() - bad_release::marker().len()],
-        )
-        .unwrap();
+        let mut old = build("v2-alpha.47");
+        for marker in [WAITS, bad_release::marker()] {
+            let at = old
+                .windows(marker.len())
+                .position(|part| part == marker)
+                .unwrap();
+            old.drain(at..at + marker.len());
+        }
+        std::fs::write(dir.join(main_binary()), old).unwrap();
         install(dir, "v2-alpha.48");
         let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
@@ -574,6 +589,24 @@ mod tests {
         mode(0o755);
         assert!(why.contains("Nothing was installed"), "{why}");
         assert_eq!(installed(dir), ("v2-alpha.47".into(), "v2-alpha.47".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_populated_kept_folder_cannot_partly_complete_a_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        install(dir, "v2-alpha.47");
+        install(dir, "v2-alpha.48");
+        std::fs::set_permissions(folder(dir), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (out, text) = go_back(dir, NOW, None);
+        std::fs::set_permissions(folder(dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(out.error.is_some(), "{text}");
+        assert!(text.contains("Nothing was installed"), "{text}");
+        assert_eq!(installed(dir), ("v2-alpha.48".into(), "v2-alpha.48".into()));
+        assert_eq!(kept(dir).unwrap().tag.as_deref(), Some("v2-alpha.47"));
+        assert!(hold(dir, NOW).is_none());
     }
 
     #[test]

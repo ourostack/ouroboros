@@ -161,6 +161,8 @@ jobs:
           cargo build --release --locked --target x86_64-unknown-linux-gnu "${BUILD_ARGS[@]}"
           python3 tools/package-release.py verify-binaries \
             --bin-dir target/x86_64-unknown-linux-gnu/release --version v2-dryrun --commit "$(git rev-parse HEAD)"
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "./target/x86_64-unknown-linux-gnu/release/ouro-v2" | wc -l)" -eq 1
           ./target/x86_64-unknown-linux-gnu/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       # A synthetic week in an agent's life against the release binaries just built;
@@ -531,6 +533,8 @@ jobs:
           python tools/package-release.py verify-binaries \
             --bin-dir "target/$TARGET/release" --version "$VERSION" --commit "$(git rev-parse HEAD)"
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "$BIN" | wc -l)" -eq 1
           "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       - name: Verify unattended Windows startup
@@ -809,6 +813,10 @@ jobs:
               --bin-dir "$t/release" --version "$VERSION" --commit "$(git rev-parse HEAD)"
           done
           BIN=aarch64-apple-darwin/release/ouro-v2
+          # Without it, no database is safe to open on this build, and nothing would say so (#5030).
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "$t/release/ouro-v2" | wc -l)" -eq 1
+          done
           if [ "$PUBLISH" = true ]; then
             for b in {aarch64,x86_64}-apple-darwin/release/ouro-v2; do
               grep -aqF "\"version\": \"$VERSION\"" "$b" || { echo "::error::$b carries no change notes"; exit 1; }

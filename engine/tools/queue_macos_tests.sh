@@ -63,7 +63,8 @@ if [ -z "$piece" ] || [ "$piece" = 1/1 ]; then  # one piece is all of them
 elif [ "${piece%/*}" = "${piece#*/}" ]; then
   gate
 else
-  cargo nextest run --workspace --locked --no-fail-fast --test-threads 12 --status-level fail --final-status-level fail \
+  # nextest's summary lists the failures and every test that took over a minute, so slow tests are named in the log (#6323).
+  cargo nextest run --workspace --locked --no-fail-fast --test-threads 12 --status-level fail --final-status-level slow \
     --partition "hash:${piece%/*}/$((${piece#*/} - 1))"
   case "${piece%/*}" in
     2) keychain_tests ;;

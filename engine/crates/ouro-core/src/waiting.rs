@@ -71,14 +71,28 @@ pub const LOOK_AGAIN: &str = "[Your turn here is over. Read once more what ";
 
 /// What the agent is told in the turn that follows its answer to one person, so that a question in
 /// a burst or an ask in passing isn't missed (#4111). `who` wrote `words`, each on one line.
-pub fn look_again(who: &str, words: &[String]) -> String {
+/// `unreported` is there when it used tools since its last look and reported none of them, and
+/// names the calls that failed (#4103).
+pub fn look_again(who: &str, words: &[String], unreported: Option<&[String]>) -> String {
     let words: String = words.iter().map(|w| format!("- \"{w}\"\n")).collect();
+    let gap = unreported.map_or(String::new(), |failed| {
+        let failed = match failed {
+            [] => String::new(),
+            some => format!("These calls of yours failed: {}. ", some.join(", ")),
+        };
+        format!(
+            "{failed}If one of your own tools failed, or left out something they asked for, nobody \
+             may be on that yet, even if you found a way round it: report it with report_friction, \
+             so somebody can fix it. An empty answer, a wrong request or something you aren't \
+             allowed to see is no fault. "
+        )
+    });
     format!(
         "{LOOK_AGAIN}{who} wrote:\n{words}What you sent them has reached them, so don't say any of \
          it again. If a question there has no answer yet, write only that answer. If there is \
          something for you to do or see to that isn't finished, handed off or saved, start it with \
          hand_off if it can be done now, or save it on a desk card in their words (schedule_task \
-         where you have no desk). A bare yes or no answers only what it was written under. Thinking \
+         where you have no desk). {gap}A bare yes or no answers only what it was written under. Thinking \
          aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, \
          call rest.]"
     )
@@ -149,6 +163,9 @@ pub struct Waiting {
     /// How long they may go without a word before the turn asks for one. `None` leaves it to the
     /// model.
     pub word_within: Option<Duration>,
+    /// How long after it is asked for that word may still begin. One later than that is dropped, and
+    /// the turn goes straight on to its answer. `None` waits for it.
+    pub word_late: Option<Duration>,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -212,7 +229,17 @@ impl Waiting {
     /// The word comes before the thinking, so it is asked to settle nothing (#6575). Asked for "the
     /// whole answer if you have it", claude-opus-5.6 at low effort settled 7 of 20 made-up
     /// questions that wanted a decision, and leaned on 8 more; asked like this, none (2027-01-02).
-    pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool, goes_on: bool) -> String {
+    ///
+    /// What the turn has already `sent` them is quoted, so a second word doesn't go against the
+    /// first.
+    pub fn ask(
+        &self,
+        now_ms: u64,
+        wait: &Wait,
+        news: bool,
+        goes_on: bool,
+        sent: &[String],
+    ) -> String {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
         let open = "You haven't thought it through yet and may come out either way, so that line has no yes or no in it, no leaning, and nothing you will do, are doing or have done beyond looking";
@@ -241,8 +268,15 @@ impl Waiting {
                 format!("{to_come} If it needs no reply, call rest."),
             ),
         };
+        let sent = match sent {
+            [] => String::new(),
+            sent => format!(
+                " Earlier in this turn you already sent them {}. That still stands, and this line is only about what they have written since.",
+                crate::so_far::quoted(sent)
+            ),
+        };
         format!(
-            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}. It reaches them as soon as you've written it{then}]"
+            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}. It reaches them as soon as you've written it{then}{sent}]"
         )
     }
 
@@ -475,6 +509,7 @@ mod tests {
             streams: true,
             wrote: false,
             word_within: None,
+            word_late: None,
         }
     }
 

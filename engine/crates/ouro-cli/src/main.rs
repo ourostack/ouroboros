@@ -14,6 +14,10 @@ fn main() {
         return;
     }
     ouro_core::panics::end_process_on_panic();
+    if let Err(error) = ouro_cli::track_installation() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // launchd starts this, not a person, so no command list has it.
     #[cfg(unix)]

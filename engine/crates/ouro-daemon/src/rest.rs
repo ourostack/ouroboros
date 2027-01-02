@@ -1,5 +1,6 @@
 //! A per-turn tool: only the host can supply a tapback's chat, or the call to hang up.
 
+use crate::proprioception::room_left::CanWait;
 use crate::{
     Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
 };
@@ -11,6 +12,7 @@ use ouro_core::{
     CancelToken, Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
+use ouro_mind::now::{Piece, What};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS, Unanswered, split_headings};
 use ouro_sense_host::runner::ReplyTo;
@@ -369,6 +371,7 @@ impl Rest {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         daemon: &Daemon,
         store: Arc<ArcStore>,
@@ -377,6 +380,7 @@ impl Rest {
         history: &[Message],
         continuing: Option<usize>,
         evidence: &mut String,
+        can_wait: &mut CanWait,
     ) -> Self {
         let now = daemon.clock.now_ms();
         let mut owed = Vec::new();
@@ -390,7 +394,13 @@ impl Rest {
             }
             let (rhythm, questions) = recent_exchange::turn_taking(history, req, agent, now);
             if !rhythm.is_empty() {
-                push_line(evidence, &daemon.redactor.redact(&rhythm));
+                let line = daemon.redactor.redact(&rhythm);
+                // In a group it is part of how to talk there.
+                let line = match req.group {
+                    Some(_) => line.into(),
+                    None => Piece::waits(line, What::Alive, 1, "its own messages show it"),
+                };
+                can_wait.push(evidence, vec![line]);
             }
             owed = questions;
         }

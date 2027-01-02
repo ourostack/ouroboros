@@ -727,20 +727,26 @@ pub fn submit_update(
     bundle: &Path,
 ) -> Result<bool, String> {
     let plist = agents_dir.join(format!("{}.plist", label_for(agent)));
-    let args = run(
-        "plutil",
-        &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
-    )
-    .ok()
-    .and_then(|text| plist_arguments(&text))
-    .filter(|args| runs_this_agent(args, bundle))
-    .ok_or_else(|| {
-        format!(
-            "no LaunchAgent in {} runs `ouro-v2` for {}",
-            agents_dir.display(),
-            bundle.display()
-        )
-    })?;
+    // This is asked every minute, and starting a program is slow on a busy Mac.
+    let args = plist
+        .exists()
+        .then(|| {
+            run(
+                "plutil",
+                &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
+            )
+            .ok()
+        })
+        .flatten()
+        .and_then(|text| plist_arguments(&text))
+        .filter(|args| runs_this_agent(args, bundle))
+        .ok_or_else(|| {
+            format!(
+                "no LaunchAgent in {} runs `ouro-v2` for {}",
+                agents_dir.display(),
+                bundle.display()
+            )
+        })?;
     let root = bundle.to_string_lossy();
     let command = [&*args[0], "update", "--at-lull", "--bundle", &root];
     start_job(run, UPDATE_JOB, &update_log(bundle), &command)
@@ -891,11 +897,27 @@ mod tests {
         submit_restart(run, Path::new("/agents"), "slugger", bundle, 100)
     }
 
+    /// A folder with slugger's LaunchAgent, whose content the fake `plutil` gives.
+    fn agents_folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bot.ouro.v2.slugger.plist"), "").unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_agent_without_a_launch_agent_starts_no_program_to_learn_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |program: &str, _: &[&str]| -> Result<String, String> { panic!("ran {program}") };
+        let none = submit_update(&run, dir.path(), "slugger", Path::new(BUNDLE));
+        assert!(none.unwrap_err().contains("no LaunchAgent"));
+    }
+
     #[test]
     fn an_update_job_starts_once_with_the_agents_own_program() {
         let calls: RefCell<Vec<String>> = RefCell::default();
         let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
-        let agents = Path::new("/agents");
+        let folder = agents_folder();
+        let agents = folder.path();
         let submit = |fails: &[&str]| {
             calls.borrow_mut().clear();
             submit_update(
@@ -931,6 +953,7 @@ mod tests {
 
     #[test]
     fn restart_and_update_keep_either_native_program_and_its_bundle() {
+        let agents = agents_folder();
         for program in ["/x/ouro", "/x/ouro-v2"] {
             let calls = RefCell::default();
             let up = [program, "up", "--foreground", "--bundle", BUNDLE];
@@ -943,7 +966,7 @@ mod tests {
             );
             calls.borrow_mut().clear();
             assert_eq!(
-                submit_update(&run, Path::new("/agents"), "slugger", Path::new(BUNDLE)),
+                submit_update(&run, agents.path(), "slugger", Path::new(BUNDLE)),
                 Ok(true)
             );
             assert_eq!(
@@ -1057,10 +1080,11 @@ mod tests {
     fn a_job_someone_else_started_since_the_look_is_under_way() {
         let calls = RefCell::default();
         let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let agents = agents_folder();
         let start = |fails: &[&str]| {
             submit_update(
                 &mac(&plists, fails, &calls),
-                Path::new("/agents"),
+                agents.path(),
                 "slugger",
                 Path::new(BUNDLE),
             )

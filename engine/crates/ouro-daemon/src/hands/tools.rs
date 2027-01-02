@@ -30,16 +30,16 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{
-    Delivery, OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed,
-    sent_text,
+    Delivery, OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read,
+    report_a2a_submission, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, same_chat};
+use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, There, same_chat};
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
-use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
+use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
@@ -86,7 +86,9 @@ use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
-use ouro_sense_sdk::{ActionName, ActionResult, ActionStatus, code};
+use ouro_sense_sdk::{
+    A2aMessageState, A2aSubmission, ActionName, ActionResult, ActionStatus, code,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1276,6 +1278,24 @@ impl DaemonTools {
         ))
     }
 
+    /// What the machine `on` last told the others of its sessions.
+    fn peek_machine(&self, copies: &Copies, on: &str) -> Result<String, String> {
+        let there = copies.elsewhere();
+        let named = |t: &&There| t.machine == on || t.name.eq_ignore_ascii_case(on);
+        let told: Vec<Value> = there.iter().filter(named).map(told_by).collect();
+        if told.is_empty() {
+            let names: Vec<&str> = there.iter().map(|t| t.name.as_str()).collect();
+            return Err(format!(
+                "`{on}` is none of your other machines heard from lately; they are: {}",
+                names.join(", ")
+            ));
+        }
+        let covers = "Each machine's turns in flight and its newest words to each chat, cut short, \
+                      as it last told them. Add `session` to read one there.";
+        let out = json!({"covers": covers, "machines": told});
+        Ok(self.redactor.redact_json(&out))
+    }
+
     /// `peek_session`: what a session, or every session, was sent, received and rested on, over
     /// whatever window the call names, and whether a turn is running there now.
     fn peek_session(
@@ -1299,6 +1319,15 @@ impl DaemonTools {
         let running = self.running();
         let asked = input["session"].as_str().map(str::trim);
         let asked = asked.filter(|s| !s.is_empty());
+        if asked.is_none()
+            && blank_field(&input["message"])
+            && let Some(on) = input["on"].as_str().map(str::trim)
+            && !on.is_empty()
+            && let Some(copies) = self.copies.get()
+            && !copies.is_here(on)
+        {
+            return self.peek_machine(copies, on);
+        }
         let call = (call_id, input);
         let (mut session, mut others, mut out_of_date) = Default::default();
         let (mut last_active, mut also_on) = (None, Vec::new());
@@ -1489,7 +1518,7 @@ impl DaemonTools {
         if asked.is_none() && !elsewhere.is_empty() {
             let names: Vec<&str> = elsewhere.iter().map(|o| o.name.as_str()).collect();
             out["covers"] = json!(format!(
-                "This machine's sessions only. Name a session to read it on {}.",
+                "This machine's sessions only. Name a session to read it on {}, or give only `on` for that machine's list.",
                 names.join(" or ")
             ));
         }
@@ -1818,11 +1847,22 @@ impl DaemonTools {
                 .get(&call)
                 .is_none_or(|known| *known != [message_id.as_str()])
             {
+                let age = ago_ms / 1000;
+                let earlier = match A2aSubmission::from_receipt(&message_id)
+                    .filter(|_| sense == "a2a")
+                {
+                    Some((A2aSubmission::Relay, _)) => format!(
+                        "these exact words were queued by the relay {age}s ago (message {message_id}); that receipt does not say they arrived"
+                    ),
+                    Some((A2aSubmission::Receiver, _)) => format!(
+                        "the receiver accepted these exact words {age}s ago (message {message_id})"
+                    ),
+                    None => format!(
+                        "these exact words went to this chat {age}s ago (message {message_id}), so they have them"
+                    ),
+                };
                 let note = format!(
-                    "not sent yet: these exact words went to this chat {}s ago (message \
-                     {message_id}), so they have them. To send them again anyway, make the same \
-                     call again.",
-                    ago_ms / 1000
+                    "not sent yet: {earlier}. To send them again anyway, make the same call again."
                 );
                 told.insert(call, vec![message_id]);
                 return Err(note);
@@ -1985,13 +2025,21 @@ impl DaemonTools {
                                 turn: Some(turn),
                             },
                         ),
-                        None => host.send_proactive_with_receipt(
+                        None => host.send_proactive_with_receipt_in_chat(
                             sense,
                             conversation_id,
                             to.in_reply_to,
                             goes,
                             &attachments,
                             &idempotency_key,
+                            (sense == "a2a").then(|| {
+                                if made_here {
+                                    ctx.session_id.as_str()
+                                } else {
+                                    crate::heart::copies::from_abroad(&ctx.session_id)
+                                        .unwrap_or(&ctx.session_id)
+                                }
+                            }),
                         ),
                     }?;
                     Ok(Sent {
@@ -2040,7 +2088,12 @@ impl DaemonTools {
         if sent.confirmed
             && let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt)
         {
-            receipt["delivered_at"] = first["delivered_at"].clone();
+            let at = if receipt["submission"].is_string() {
+                "submitted_at"
+            } else {
+                "delivered_at"
+            };
+            receipt[at] = first["delivered_at"].clone();
         }
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
@@ -2052,6 +2105,88 @@ impl DaemonTools {
                 .collect();
         }
         Ok(send_receipt(receipt, unannounced))
+    }
+
+    pub(crate) fn sent_message_status(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> crate::Result<Value> {
+        let missing = "Use the `message_id` from an A2A `send_message` receipt in the chat that sent it. A message handed to a turn does not yet have a send receipt.";
+        let invalid = || crate::DaemonError::InvalidActionInput(missing.into());
+        let id = input["message_id"].as_str().ok_or_else(invalid)?;
+        let (submission, key) = A2aSubmission::from_receipt(id).ok_or_else(invalid)?;
+        let original_session = key
+            .strip_prefix("tool:send_message:")
+            .and_then(|k| k.rsplit_once(':')?.0.rsplit_once(':'))
+            .map(|(session, _)| session)
+            .ok_or_else(invalid)?;
+        let unknown = |why: String| {
+            crate::DaemonError::MessageStatusUnknown(format!(
+                "Receiver status unknown (submission: {}). {why}",
+                submission.as_str()
+            ))
+        };
+        let delegated = crate::heart::copies::from_abroad(original_session);
+        let session = ctx.session_id.as_str();
+        if session != original_session && Some(session) != delegated {
+            return Err(invalid());
+        }
+        use ouro_sense_host::host::A2aSentStatusError;
+        let host = self.host();
+        let store = self
+            .store
+            .as_deref()
+            .or_else(|| host.as_ref().map(Host::store))
+            .ok_or_else(invalid)?;
+        let legacy_sender = delegated.is_none().then_some(original_session);
+        let local = Host::a2a_sent_receipt(store, id, session, legacy_sender);
+        let status = match local {
+            Ok(params) => host
+                .ok_or_else(|| {
+                    unknown(
+                        "This machine's A2A sense is disconnected. Check again when it reconnects."
+                            .into(),
+                    )
+                })?
+                .a2a_sent_status(params)
+                .map_err(unknown)?,
+            Err(A2aSentStatusError::Unavailable(why)) => return Err(unknown(why)),
+            Err(A2aSentStatusError::MissingReceipt) => {
+                let recorded = store.a2a_sent_elsewhere(session, id)?.ok_or_else(invalid)?;
+                let copies = self.copies.get().ok_or_else(|| {
+                    unknown("The copy that sent this message cannot be reached.".into())
+                })?;
+                let answer = copies
+                    .sent_message_status(&recorded, session, ctx.trust, input, cancel)
+                    .map_err(unknown)?;
+                return serde_json::from_str(&answer).map_err(|e| {
+                    unknown(format!("The sending copy returned unreadable status: {e}"))
+                });
+            }
+        };
+        let Some(status) = status else {
+            return Err(unknown("The receiver has no matching record for this sender at this address. It may not have received the message yet, or its record may no longer be here. Check again later; don't resend on this evidence.".into()));
+        };
+        let note = match status.state {
+            A2aMessageState::Waiting => {
+                "The receiver has the message and is waiting to try it again or start its first attempt."
+            }
+            A2aMessageState::Running => "The receiver records an attempt in progress.",
+            A2aMessageState::Completed => {
+                "The receiver finished handling the message. This does not confirm a reply or the requested work."
+            }
+            A2aMessageState::Abandoned => "The receiver stopped trying to handle the message.",
+        };
+        Ok(json!({
+            "message_id": id,
+            "submission": submission.as_str(),
+            "state": status.state,
+            "attempts": status.attempts,
+            "elapsed_since_received_ms": status.elapsed_since_received_ms,
+            "note": note,
+        }))
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content
@@ -3142,7 +3277,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "sense_status",
-                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; guests get no paths, machines, lanes or counts.",
+                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. Live daemon state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; below Own trust, no paths, machines, lanes or counts.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -3188,7 +3323,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
+                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage. A2A `submission` is acceptance or relay queueing, not completion. Keep `message_id` for `sent_message_status`.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -3216,7 +3351,21 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Friend)
+            .needing_with("/attachments/0", Trust::Family)
             .in_chat(),
+            ToolDescriptor::new(
+                "sent_message_status",
+                "Ask the receiving agent about one A2A message you sent from this chat. Read its waiting, running, completed or abandoned state, attempt count, and milliseconds since the receiver took it, not time to completion. The lookup sends no message and starts no turn. A relay acceptance or an unavailable answer doesn't tell you what the receiver did.",
+                json!({
+                    "type": "object",
+                    "required": ["message_id"],
+                    "properties": {
+                        "message_id": {"type": "string", "description": "Copy this from the `send_message` A2A receipt."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone in your voice, from your own number. They hear `opening` after their hello. If your voice holds the call, `outcome` is `asks` (a `question`: answer at once with `call_id` and `answer`), `over` (all both sides said) or `on` (a message came for you; `call_id` alone returns to the call). Otherwise it says if they picked up (voicemail counts); the call is its own session. Another of your machines may phone (`via`). Somebody with a chat is rung from it; from elsewhere your reason goes there (`handed`). In a chat, ring only its person; `hand_off` the rest. Family, or a call put here.",
@@ -3234,7 +3383,8 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Write, false)
             .in_chat()
-            .checking_trust(),
+            .checking_trust()
+            .needing(Trust::Family),
             family_request::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
@@ -3252,6 +3402,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "set_time_zone",
@@ -3267,6 +3418,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing_for("anyone but the person in this 1:1 chat", Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "whereabouts",
@@ -3293,6 +3445,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "vouch_for",
@@ -3392,6 +3545,11 @@ impl ToolExecutor for DaemonTools {
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
+            "sent_message_status" => ctx.needs_friend("sent_message_status").and_then(|()| {
+                self.sent_message_status(&call.input, ctx, cancel)
+                    .map(|status| status.to_string())
+                    .map_err(|e| e.to_string())
+            }),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
@@ -3883,7 +4041,11 @@ pub(crate) fn sent_receipt(
 
 /// The receipt another copy gave, as said when it is found again.
 pub(crate) fn replayed_elsewhere(mut receipt: Value) -> String {
-    if receipt["delivered"] == true {
+    if let Some(fields) = receipt.as_object_mut() {
+        fields.remove("via_machine");
+    }
+    report_a2a_submission(&mut receipt);
+    if receipt["delivered"] == true || receipt["submission"].is_string() {
         receipt["replayed"] = json!(true);
     }
     receipt.to_string()
@@ -3980,6 +4142,7 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
         say_unconfirmed(&mut result);
     }
     report_text_only(&mut result);
+    report_a2a_submission(&mut result);
     result.to_string()
 }
 

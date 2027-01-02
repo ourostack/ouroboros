@@ -18,6 +18,7 @@ use crate::hands::outbound_record::{Sent, SessionRecord, peer_text, sent_text};
 use crate::heart::hand_off;
 use crate::proprioception::receipts;
 use crate::recent_exchange::calls_of;
+use crate::room::names;
 use crate::{Daemon, TurnRequest};
 use ouro_core::policy::ApprovalStore;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
@@ -613,28 +614,35 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn hears(&self, session: &str, text: &str, from: &BoundSender, at: Hears) {
         let me = &self.daemon.bundle().agent.name;
-        let Some(word) = wait_word(text, me) else {
-            return;
-        };
-        // An answer to what was asked says nothing about the jobs.
-        if at.answers && word == WaitWord::GoOn {
+        let word = wait_word(text, me);
+        // An answer to what was asked says nothing about the jobs, and a command says it all.
+        let silent = at.answers || text.trim_start().starts_with('/');
+        if at.answers && word == Some(WaitWord::GoOn) || silent && word.is_none() {
             return;
         }
+        let to_me = at.to_me
+            || match word {
+                Some(_) => wait_word(text, "").is_none(),
+                None => names(text, me),
+            };
         let asker = match at.in_group {
             false => None,
             // There, people also say it to each other, and about what one of them asked for.
-            true if !at.to_me && wait_word(text, "").is_some() => return,
+            true if !to_me => return,
             true => match from.friend_id.as_deref() {
                 Some(friend) => Some(friend),
                 None => return,
             },
         };
+        let session = self.daemon.canonical_session(session);
+        let chat = (&*session, from.effective);
+        let Some(word) = word else {
+            return self.daemon.weigh_wait(chat, asker, (text, at.seq));
+        };
         let Ok(arc) = self.daemon.arc_store() else {
             return;
         };
-        let session = self.daemon.canonical_session(session);
         let now_ms = self.daemon.clock().now_ms();
-        let chat = (&*session, from.effective);
         let jobs = hand_off::heard_word(&arc, chat, asker, (word, text, at.seq), now_ms);
         self.daemon.telemetry_sink().emit(
             TelemetryEvent::new("daemon", "jobs_told_to_wait_or_go_on", Level::Info, now_ms)
@@ -770,7 +778,9 @@ impl TurnRunner for DaemonTurnRunner {
         let words = crate::recent_exchange::their_words(&history, after);
         let who = sender.display_name.as_deref().map(str::trim);
         let who = who.filter(|w| !w.is_empty()).unwrap_or("the person here");
-        (!words.is_empty()).then(|| ouro_core::waiting::look_again(who, &words))
+        let unreported = crate::recent_exchange::unreported(&history, after);
+        (!words.is_empty())
+            .then(|| ouro_core::waiting::look_again(who, &words, unreported.as_deref()))
     }
 
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {
@@ -1924,6 +1934,7 @@ mod observation_tests {
             message_id: Some("two".into()),
             text: "hello".into(),
             at_ms: None,
+            submission: None,
         });
         assert!(observe_answer(&req, &report));
         for status in ["cancelled", "awaiting_approval", "timed_out"] {

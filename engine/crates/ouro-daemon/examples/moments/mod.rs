@@ -41,6 +41,9 @@ pub struct Flags {
     secrets: Option<String>,
     /// What this version does with the call a stand-in insists on: 1 when it goes through.
     pub insists: usize,
+    /// Plays only the moments in this place, in an example that has several.
+    #[allow(dead_code)]
+    pub only: Option<String>,
 }
 
 #[allow(dead_code)] // Not every example takes `--insists`.
@@ -59,6 +62,7 @@ pub fn flags_without_insists() -> Result<Flags, String> {
         rounds: 3,
         secrets: None,
         insists: 2,
+        only: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -69,6 +73,7 @@ pub fn flags_without_insists() -> Result<Flags, String> {
             "--rounds" => flags.rounds = number()?,
             "--secrets-file" => flags.secrets = Some(value),
             "--insists" => flags.insists = number()?,
+            "--only" => flags.only = Some(value),
             other => return Err(format!("unknown flag {other}")),
         }
     }

@@ -9,7 +9,7 @@ use crate::identity;
 use crate::runner::ApprovalPrompt;
 use ouro_arc::{ArcStore, SideEffectStatus};
 use ouro_core::exec::Trust;
-use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::policy::{ApprovalCheckpoint, answer_needs};
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 
@@ -385,13 +385,14 @@ impl Host {
         let sender = (self.inner.config.binding(sense))
             .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok());
         let trust = (sender.as_ref()).map_or(Trust::Stranger, |sender| sender.effective);
-        if trust < ask.min_trust {
+        let needed = answer_needs(approved, ask.min_trust, ask.asker_trust);
+        if trust < needed {
             return AskReading {
                 answers: None,
                 note: format!(
                     "[This didn't answer request {number} ({summary}), which still waits: only \
-                     someone with {:?} trust or higher can.]",
-                    ask.min_trust
+                     someone with {} can.]",
+                    needed.at_least()
                 ),
             };
         }

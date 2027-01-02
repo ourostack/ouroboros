@@ -75,6 +75,8 @@ const BROWSER: &str = "browser";
 const BROWSER_META: &str = "browser_meta";
 /// Both versions also list a destructive `do.thing`, which Ouro gives the same name as `do_thing`.
 const TWINS: &str = "twins";
+/// Every process adds `pay`, which is destructive and keeps calls with `refund` to Family trust.
+pub(crate) const PAYS: &str = "pays";
 
 fn deep_true_schema(depth: usize) -> Value {
     let mut schema = json!(true);
@@ -307,6 +309,12 @@ fn v2_tools(change: &str) -> Vec<Value> {
             }
         }
         WANTS_TURN => tools[2]["_meta"] = json!({"ouro.bot/wants-turn": true}),
+        PAYS => tools.push(json!({
+            "name": "pay",
+            "inputSchema": {"type": "object"},
+            "annotations": {"destructiveHint": true},
+            "_meta": {"ouro.bot/needs-family": ["refund"]},
+        })),
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
             tools[2]["annotations"] = json!({"idempotentHint": false, "destructiveHint": true});
@@ -453,6 +461,7 @@ fn mock_versioned_server() {
         BROWSER,
         BROWSER_META,
         TWINS,
+        PAYS,
     ];
     let mut tools = if version == 1 && !from_the_start.contains(&change.as_str()) {
         v1_tools()
@@ -564,11 +573,11 @@ fn starts(dir: &Path) -> usize {
 
 /// Every tool call the server logging to `dir` received: which start took it, the tool and
 /// its arguments.
-fn calls(dir: &Path) -> Vec<String> {
+pub(crate) fn calls(dir: &Path) -> Vec<String> {
     read_lines(&dir.join("calls.log"))
 }
 
-fn mock_entry(
+pub(crate) fn mock_entry(
     name: &str,
     dir: &Path,
     stop: &str,
@@ -896,7 +905,7 @@ fn http_tools(root: &Path, server: &MockHttpServer) -> McpClientTools {
 }
 
 /// Restarts 10ms apart, at most 3 a minute: the default cap, without slow tests.
-fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
+pub(crate) fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
     let redactor = Arc::new(SecretRedactor::new());
     let credentials = Arc::new(CredentialManager::new("mock", Arc::clone(&redactor)));
     McpClientTools::from_entries(root, entries, Vec::new(), credentials, redactor)
@@ -1539,6 +1548,20 @@ fn a_sign_in_page_points_a_family_turn_to_the_persons_browser_and_nobody_below_g
     let mcp = mcp_tools(dir.path(), vec![signed_out.clone(), desk]);
 
     let open = json!({"action": "open", "browser": "mine"});
+    for name in ["browser_context", "browser_command"] {
+        let name = format!("mcp__mine__{name}");
+        let listed = mcp
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap();
+        assert!(
+            listed.description.contains("Needs Family trust"),
+            "{}",
+            listed.description
+        );
+        assert_eq!(listed.needed_trust(&open).0, Some(Trust::Family));
+    }
     for trust in [
         Trust::Stranger,
         Trust::Acquaintance,
@@ -2401,6 +2424,19 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         refused("mcp__mock__onboard", seat.clone())
             .starts_with("`mcp__mock__onboard` with `trustLevel` needs Family trust")
     );
+    // Own trust would not do either, so a friend hears the level that would.
+    let friend = call_as(
+        Trust::Friend,
+        &mcp,
+        "mcp__mock__onboard",
+        seat.clone(),
+        false,
+    );
+    assert!(
+        friend.is_error && friend.content.contains("needs Family trust"),
+        "{}",
+        friend.content
+    );
     // A value Ouro doesn't know asks for more trust, never less.
     refused("mcp__mock__misspelled", json!({}));
     assert!(calls(dir.path()).is_empty());
@@ -2459,6 +2495,17 @@ fn restricted_browser_calls_need_family_before_dispatch_but_ordinary_calls_still
             let ordinary = format!("mcp__{server}__browser_navigate");
             assert!(tool_names(&mcp).contains(&restricted));
             let input = json!({"label": "synthetic"});
+            let listed = mcp
+                .descriptors()
+                .into_iter()
+                .find(|d| d.name == restricted)
+                .unwrap();
+            assert!(
+                listed.description.contains("Needs Family trust"),
+                "{}",
+                listed.description
+            );
+            assert_eq!(listed.needed_trust(&input).0, Some(Trust::Family));
 
             for args in [input.clone(), json!({})] {
                 let denied = call(&mcp, &restricted, args, true);

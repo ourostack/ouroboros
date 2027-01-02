@@ -33,7 +33,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::ActiveTurn;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -245,6 +245,51 @@ fn elsewhere(there: &There, now_ms: u64) -> Elsewhere {
             .collect(),
         ..Elsewhere::default()
     }
+}
+
+/// All that another machine last told of its sessions, for `peek_session`.
+pub(crate) fn told_by(there: &There) -> Value {
+    let at = crate::format_utc_iso8601;
+    let Lately { running, chats } = &there.lately;
+    let running = running.iter().map(|r| {
+        json!({"session": r.chat.id, "chat": r.chat.name, "from": r.who, "received": r.what,
+            "started": at(r.started_ms)})
+    });
+    let mut chats: Vec<&Spoke> = chats.iter().collect();
+    let newest = |c: &&Spoke| {
+        let quiet = c.rested.iter().chain(&c.turned_away);
+        quiet.copied().chain(c.newest.iter().map(|s| s.at_ms)).max()
+    };
+    chats.sort_by_key(|c| std::cmp::Reverse(newest(c)));
+    let chats = chats.into_iter().map(|c| {
+        let mut chat = json!({"session": c.chat.id, "chat": c.chat.name});
+        if let Some(said) = &c.newest {
+            chat["sent"] = json!({"at": at(said.at_ms), "by": said.by.to_string(),
+                "text": said.text, "earlier": c.earlier.len()});
+            if said.over {
+                chat["call_is_over"] = json!(true);
+            }
+            if said.unsure {
+                chat["sent"]["unconfirmed"] = json!(true);
+            }
+        }
+        for (key, times) in [
+            ("rested", &c.rested),
+            ("wrote_and_got_no_turn", &c.turned_away),
+        ] {
+            if !times.is_empty() {
+                chat[key] = times.iter().map(|ms| at(*ms)).collect();
+            }
+        }
+        chat
+    });
+    let state = match (there.stopped, there.alive) {
+        (true, _) => "stopped",
+        (_, false) => "quiet, so this may be over",
+        _ => "up",
+    };
+    json!({"on": there.name, "heard": at(there.heard_ms), "state": state,
+        "running": running.collect::<Vec<_>>(), "chats": chats.collect::<Vec<_>>()})
 }
 
 /// A moment on the machine `on`, as a session here keeps in mind that it has read it.
@@ -1298,6 +1343,27 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn another_machines_list_says_that_a_call_is_over() {
+        let chat = json!({"id": "voice_pstn:1", "name": null});
+        let said = |over| {
+            json!({"chats": [{"chat": chat, "newest": {"key": "k", "by": chat, "text": "At 5.",
+                "at_ms": 1, "over": over}}], "running": []})
+        };
+        for over in [true, false] {
+            let there = There {
+                machine: "m".into(),
+                name: "mini".into(),
+                heard_ms: 1,
+                stopped: false,
+                alive: true,
+                lately: serde_json::from_value(said(over)).unwrap(),
+            };
+            let told = told_by(&there);
+            assert_eq!(told["chats"][0]["call_is_over"] == true, over, "{told}");
+        }
+    }
+
+    #[test]
     fn reporting_a_problem_says_who_accepted_and_the_board_agrees() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("agent.json"), "{}").unwrap();
@@ -1444,14 +1510,14 @@ mod tests {
         assert_eq!(local["ownership"], "unclaimed");
         assert!(local["offer"].is_null());
         assert!(local["receipt"].as_str().unwrap().contains("locally"));
-        assert!(board("cli:worker", true).contains("3 problem reports, 1 accepted"));
+        assert!(board("cli:worker", true).contains("2 problem reports ("));
         let second = call("cli:reporter", Trust::Family, printer);
         let text = board("cli:worker", true);
         println!("Unrelated report: {second}\nWorker board: {text}");
         // The printer, and the one meant for the public.
-        assert!(text.contains("3 problem reports, 1 accepted by this session"));
+        assert!(text.contains("2 problem reports ("));
         assert!(!text.contains("printer-9") && !text.contains("Printer"));
-        assert!(text.contains("1 accepted by this session"));
+        assert!(text.contains("1 problem report accepted by this session"));
         crate::nerves::friction::link_issue(
             root.path(),
             &second,
