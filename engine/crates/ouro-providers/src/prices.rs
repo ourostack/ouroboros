@@ -4,6 +4,8 @@
 //! - Anthropic: <https://platform.claude.com/docs/en/about-claude/pricing>
 //! - OpenAI: <https://developers.openai.com/api/docs/pricing>, standard speed
 //! - GitHub Copilot: <https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing>
+//! - MiniMax: <https://platform.minimax.io/docs/guides/pricing-paygo>, standard tier, from
+//!   `api.minimax.io`, the only address asked here. Its US address and priority tier cost more.
 //!
 //! Two sellers can ask different prices for one model, so each has its own list. A model that
 //! isn't on its seller's list has no known price, which is never the same as costing nothing.
@@ -94,12 +96,33 @@ fn openai(model: &str) -> Option<Price> {
 }
 
 fn copilot(model: &str) -> Option<Price> {
+    // These have no price of their own for writing to the cache, so that is input like any other.
+    let plain = |input, cached, output| price(input, cached, input, output);
     Some(match model {
+        "gemini-4-carbon" => plain(4.0, 0.20, 20.0),
+        "gemini-4-neon" => plain(3.0, 0.15, 15.0),
+        "gemini-4-hydrogen" | "gemini-helium" => plain(1.5, 0.075, 7.5),
+        // GitHub says both double on 2027-05-17.
+        "mai-code-2" => plain(0.50, 0.025, 2.5),
+        "mai-code-2-flash" => plain(0.05, 0.005, 0.25),
+        "kimi-k3-1-pro" => plain(2.0, 0.20, 10.0),
         "gpt-5-6-sol" => over(272_000, price(4.0, 0.40, 5.0, 20.0), 1.5),
         "gpt-5-6-luna" => over(200_000, price(0.20, 0.02, 0.25, 1.20), 1.5),
         "gpt-5-3-codex" => price(1.75, 0.175, 1.75, 14.0),
         "grok-4-7" | "grok-4-5" => over(200_000, price(2.0, 0.50, 2.0, 6.0), 2.0),
         _ => return claude(model).or_else(|| gpt(model)),
+    })
+}
+
+/// MiniMax names no price for writing to its cache, so that is input like any other.
+fn minimax(model: &str) -> Option<Price> {
+    let price = |input, cached, output| price(input, cached, input, output);
+    Some(match model {
+        "minimax-m4" => price(0.80, 0.05, 3.10),
+        "minimax-m4-highspeed" => price(1.60, 0.10, 6.20),
+        "minimax-m3-1-flash" => price(0.15, 0.015, 0.60),
+        "minimax-m3" => over(512_000, price(0.30, 0.06, 1.20), 2.0),
+        _ => return None,
     })
 }
 
@@ -125,6 +148,7 @@ pub fn list_price(account: &str, model: &str, usage: &Usage) -> Option<f64> {
         "anthropic" => claude(&model),
         "openai" | "openai-codex" => openai(&model),
         "copilot" | "github-copilot" | "github-copilot-second" => copilot(&model),
+        "minimax" => minimax(&model),
         _ => None,
     }?;
     let prompt = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
@@ -177,8 +201,13 @@ mod tests {
             asks("github-copilot", "gpt-5.6-sol", 0, 0, MILLION),
             Some(20.0)
         );
+        assert_eq!(
+            asks("github-copilot", "kimi-k3.1-pro", MILLION, MILLION, MILLION),
+            Some(12.2)
+        );
         // Another seller, or a faster way to ask, has a price nobody here knows.
-        assert_eq!(asks("minimax", "MiniMax-M3", MILLION, 0, MILLION), None);
+        assert_eq!(asks("minimax", "MiniMax-M2.5", MILLION, 0, MILLION), None);
+        assert_eq!(asks("openai-compat", "MiniMax-M3", MILLION, 0, 0), None);
         assert_eq!(
             asks("github-copilot", "gpt-5.6-sol-fast", MILLION, 0, 0),
             None
@@ -191,5 +220,8 @@ mod tests {
         let sol = |cached| asks("openai", "gpt-6.2-sol-2026-11-20", 2_000, cached, 1_000);
         assert_eq!(sol(270_000), Some(0.041));
         assert_eq!(sol(280_000), Some(0.079));
+        let m3 = |cached| asks("minimax", "MiniMax-M3", 12_000, cached, 10_000);
+        assert_eq!(m3(500_000), Some(0.0456));
+        assert_eq!(m3(500_001), Some(0.0912));
     }
 }
