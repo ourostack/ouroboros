@@ -22,7 +22,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
+        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, unanswered-day, wait]
         default: moments
       release:
         description: "follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
@@ -44,6 +44,7 @@ on:
       - engine/crates/ouro-daemon/src/proprioception/moments.rs
       - engine/crates/ouro-daemon/examples/shown_lessons.rs
       - engine/crates/ouro-daemon/examples/heard_once.rs
+      - engine/crates/ouro-daemon/examples/unanswered_day.rs
       - engine/crates/ouro-daemon/src/proprioception/applies.rs
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
@@ -69,6 +70,46 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  unanswered-day:
+    if: github.event_name == 'pull_request' || inputs.play == 'unanswered-day'
+    name: "Trial: the same day with and without the number"
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+    # #6459's worker, 2 January 2027: cold build and 48 live requests per model at three
+    # rounds. Forty minutes is an unmeasured execution budget, not an acceptance threshold.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the fictional accounting and build the trial
+        working-directory: engine
+        run: |
+          cargo test --locked -p ouro-daemon --example unanswered_day
+          cargo build --locked -p ouro-daemon --example unanswered_day
+          echo "Engine: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Play the same day with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          umask 077
+          file="$RUNNER_TEMP/unanswered-day-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          set -o pipefail
+          engine/target/debug/examples/unanswered_day --rounds "$ROUNDS" --secrets-file "$file" |
+            tee "$RUNNER_TEMP/unanswered-day.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the synthetic decisions
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unanswered-day
+          path: ${{ runner.temp }}/unanswered-day.txt
+
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
