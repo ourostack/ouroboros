@@ -1,1 +1,1 @@
-An ouro-v2 agent reads less before anyone's first word. What an A2A receipt means is now said in the receipt, and a job that tries to hand off another is told what to do in the refusal.
+An ouro-v2 agent reads less before anyone's first word. What an A2A receipt means is now said in the receipt, and a job that tries to hand off another is told what to do in the refusal. `hand_off` describes giving a job to a coding tool only where one is set up.
