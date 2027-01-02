@@ -409,6 +409,19 @@ pub fn connect(
     caps: Capabilities,
 ) -> (SenseClient, Arc<Recorder>) {
     let handler = Arc::new(Recorder::default());
+    (
+        connect_to(host, sense, token, caps, handler.clone()),
+        handler,
+    )
+}
+
+pub fn connect_to(
+    host: &Host,
+    sense: &str,
+    token: &str,
+    caps: Capabilities,
+    handler: Arc<dyn SenseHandler>,
+) -> SenseClient {
     let h = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -421,13 +434,12 @@ pub fn connect(
         base: Duration::from_millis(10),
         max: Duration::from_millis(40),
     };
-    let client = SenseClient::start(
+    SenseClient::start(
         cfg,
         Arc::new(connector),
-        handler.clone(),
+        handler,
         Arc::new(MemorySink::default()),
-    );
-    (client, handler)
+    )
 }
 
 pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str) -> InboundParams {

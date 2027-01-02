@@ -2986,7 +2986,8 @@ impl ArcStore {
     /// recovery detects a digest mismatch between `side_effect_journal` and its stored
     /// payload) so subsequent restarts never schedule a same-key retry for it.
     pub fn quarantine_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
-        self.quarantine_attempt(key, None, now_ms, None).map(|_| ())
+        self.quarantine_attempt(key, None, now_ms, None, false)
+            .map(|_| ())
     }
 
     /// Keep the reason beside the attempt, never in `receipt`: even a partial
@@ -2998,14 +2999,33 @@ impl ArcStore {
         partial: bool,
         now_ms: u64,
     ) -> Result<()> {
-        self.quarantine_attempt(key, None, now_ms, Some((detail, partial)))
+        self.quarantine_attempt(key, None, now_ms, Some((detail, partial)), false)
             .map(|_| ())
+    }
+
+    /// [`Self::unconfirmed_send`] of one whose target says that no attempt at it ever showed
+    /// anybody any of it, so the same words may go out again. It isn't `cleared`: recovery and
+    /// older versions take a `cleared` reply for an answer.
+    /// `false` when it is no longer at `attempt`, if that is given.
+    pub fn never_went(
+        &self,
+        key: &str,
+        attempt: Option<u32>,
+        detail: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        self.quarantine_attempt(key, attempt, now_ms, Some((detail, false)), true)
+    }
+
+    /// Whether [`Self::never_went`] is how `key` ended.
+    pub fn is_never_went(&self, key: &str) -> Result<bool> {
+        self.flag(&format!("never-went:{key}"))
     }
 
     /// The waiter may have read an earlier attempt on another connection. Only
     /// expire that attempt; a newer one must get its own chance to settle.
     pub fn expire_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
-        self.quarantine_attempt(key, Some(attempt), now_ms, None)
+        self.quarantine_attempt(key, Some(attempt), now_ms, None, false)
     }
 
     /// Park only the attempt recovery inspected, and leave its warning in the same commit.
@@ -3021,6 +3041,7 @@ impl ArcStore {
             Some(attempt),
             now_ms,
             Some(detail.unwrap_or((INTERRUPTED_IMESSAGE, false))),
+            false,
         )
     }
 
@@ -3030,6 +3051,7 @@ impl ArcStore {
         attempt: Option<u32>,
         now_ms: u64,
         detail: Option<(&str, bool)>,
+        never_went: bool,
     ) -> Result<bool> {
         let _guard = self
             .receipt_gate
@@ -3063,6 +3085,16 @@ impl ArcStore {
                         "only `attempted` records can be quarantined",
                     ));
                 }
+            }
+            if never_went {
+                set_flag(tx, &format!("never-went:{key}"), true, now_ms)?;
+                // Another try at an owed message goes by its turn having failed.
+                tx.conn().execute(
+                    "UPDATE turn_attempts SET last_error = ?2 \
+                     WHERE inbound_key > 'owed:' AND inbound_key < 'owed;' \
+                     AND instr(?1, 'out:' || inbound_key || ':') = 1",
+                    params![key, detail.map(|(why, _)| why)],
+                )?;
             }
             if let Some((detail, partial)) = detail {
                 note_send_check(tx, key, detail, partial)?;

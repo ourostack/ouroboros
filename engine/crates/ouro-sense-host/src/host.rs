@@ -6996,7 +6996,7 @@ impl Host {
                 }
                 Err(error) => {
                     stream.failed = true;
-                    if !error.imessage_refused() {
+                    if !error.refused_whole() {
                         shown.uncertain.push(answer);
                     }
                     self.alert("outbound_uncertain", &ctx.job.key, &error.to_string());
@@ -10404,6 +10404,8 @@ impl Host {
         // An attempt from before this call may have got some of a streamed answer there. A sense
         // that refuses every try as too late never looked.
         let mut earlier_unknown = retry.is_some() && params.kind == OutboundKind::StreamFinal;
+        // Whether no attempt at it showed anybody any of it.
+        let mut never_went = retry.is_none();
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => {
@@ -10429,6 +10431,21 @@ impl Host {
             };
             let retryable = refused.is_some_and(RpcError::is_retryable);
             earlier_unknown &= refused.is_none_or(RpcError::is_too_late);
+            never_went = match refused {
+                // The sense never looked at it, which says nothing of earlier attempts, nor of the
+                // start of a streamed answer.
+                Some(e) if e.is_too_late() || e.is_paused() => {
+                    never_went && params.kind == OutboundKind::Message
+                }
+                // A sense speaks for every attempt ([`RpcError::nothing_sent`]), unless one here
+                // got part of it there. `not_sent` on older senses describes just the last post.
+                Some(e) => {
+                    stopped_partway.is_none()
+                        && error.refused_whole()
+                        && e.data.as_ref().is_none_or(|data| data["not_sent"] != true)
+                }
+                None => false,
+            };
             if let Some(e) = refused.filter(|_| error.partial().is_some()) {
                 stopped_partway = Some(e.clone());
             }
@@ -10441,7 +10458,7 @@ impl Host {
                     && approval.is_none()
             });
             if let Some(attempt) = recovering_message
-                && error.imessage_refused()
+                && error.refused_whole()
                 // A refused reply stays unconfirmed, which keeps its question owed: recovery and
                 // older versions take a `cleared` reply for an answer.
                 && !key.starts_with("out:")
@@ -10545,6 +10562,18 @@ impl Host {
                     let detail = failure_detail(&self.inner.config.redactor, &e.message);
                     // Refused outright, none of it may have arrived: only doubt can count as out.
                     let partial = error.partial().is_some() || e.code != code::UNCONFIRMED;
+                    if never_went && key.starts_with("out:") {
+                        let store = &self.inner.store;
+                        return match store.never_went(key, retry, &detail, self.now()) {
+                            Ok(true) => self.give_up(link, params, e),
+                            Ok(false) => false,
+                            Err(error) => {
+                                let error = error.to_string();
+                                self.alert("outbound_uncertainty_not_saved", key, &error);
+                                false
+                            }
+                        };
+                    }
                     if let Some(attempt) = recovering_message {
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
@@ -10822,7 +10851,17 @@ impl Host {
             let sure = refusal.code != code::UNCONFIRMED;
             self.tell_how_far(params, &refusal.message, partial, sure);
         }
+        if self.inner.store.is_never_went(key).unwrap_or(false) {
+            self.answer_never_went(key, &link.sense_id);
+        }
         true
+    }
+
+    /// Has the message that `key` answers tried again, as when its turn fails.
+    fn answer_never_went(&self, key: &str, sense_id: &str) {
+        if let Some((turn, _)) = answered_by(key) {
+            self.note_tried(turn, sense_id, true);
+        }
     }
 
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
@@ -11720,7 +11759,7 @@ impl Host {
                                     replayed: true,
                                 });
                             }
-                            Err(e) if e.imessage_refused() => {
+                            Err(e) if e.refused_whole() => {
                                 store
                                     .refuse_unconfirmed(idempotency_key, self.now())
                                     .map_err(|e| e.to_string())?;
@@ -11953,7 +11992,7 @@ impl Host {
                 }
                 if attempt == 1
                     && (e == LinkError::BeforeWrite
-                        || (imessage && e.imessage_refused())
+                        || (imessage && e.refused_whole())
                         || (!imessage && !e.delivery_unconfirmed()))
                 {
                     match store.record_failed_send(idempotency_key, Some(attempt), &detail, self.now()) {
@@ -12691,9 +12730,14 @@ impl Host {
                     changed = true;
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
-                // A reply stays unconfirmed, so its question is still owed.
-                Err(error) if imessage && error.imessage_refused() && !key.starts_with("out:") => {
-                    store.refuse_unconfirmed(key, self.now())?;
+                Err(error) if imessage && error.refused_whole() => {
+                    if key.starts_with("out:") {
+                        let why = failure_detail(&self.inner.config.redactor, &error.to_string());
+                        store.never_went(key, None, &why, self.now())?;
+                        self.answer_never_went(key, sense);
+                    } else {
+                        store.refuse_unconfirmed(key, self.now())?;
+                    }
                     changed = true;
                 }
                 Err(error) => {
