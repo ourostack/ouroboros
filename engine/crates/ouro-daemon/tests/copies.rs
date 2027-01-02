@@ -77,6 +77,7 @@ type BreaksOff = (String, Arc<AtomicBool>);
 struct Model {
     machine: &'static str,
     asked: Mutex<Vec<ModelCall>>,
+    words: AtomicUsize,
     trace_turns: std::sync::OnceLock<ArcStore>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -150,9 +151,10 @@ impl ModelExecutor for Model {
     ) -> Result<ModelStream, ModelError> {
         // A first-word request leaves the busy turn and its scripted next step alone.
         if request.beside_another && !self.refused.load(SeqCst) {
+            self.words.fetch_add(1, SeqCst);
             return Ok(Box::new(
                 [
-                    Ok(ModelEvent::TextDelta("NO_REPLY".into())),
+                    Ok(ModelEvent::TextDelta(ouro_core::waiting::MORE.into())),
                     Ok(ModelEvent::Stop(StopReason::EndTurn)),
                 ]
                 .into_iter(),
@@ -548,6 +550,7 @@ impl World {
         let model = Arc::new(Model {
             machine,
             asked: Mutex::default(),
+            words: AtomicUsize::new(0),
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             hung: Mutex::default(),
@@ -12159,9 +12162,14 @@ fn a_message_dropped_elsewhere_is_told_to_its_writer_on_its_own_machine() {
     hi.trust = Trust::Family;
     let daemon = &second.daemon;
     daemon.run_turn_arc(&hi, second.model.clone()).unwrap();
+    let words = first.model.words.load(SeqCst);
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
     until("the turn never began", &|| first.asked("question one") > 0);
+    w.pass(15 * SECOND, &up);
+    until("no first-word request", &|| {
+        first.model.words.load(SeqCst) > words
+    });
     let send = sending_to(&second, "a:chat", "bring the ladder", "call-1");
     let said = until_sent(&w, &up, send).unwrap();
     assert!(said.contains("handed"), "{said}");
