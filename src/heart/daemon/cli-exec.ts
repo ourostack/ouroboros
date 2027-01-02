@@ -1280,6 +1280,9 @@ function isUnknownAgent(agent: string, deps: OuroCliDeps): boolean {
 /** `clone` names the agent it brings. The rest answer for a missing agent themselves: `vault item get` must deny before it says who exists, `logs prune` cleans up after an agent that is gone, and a hook never fails the coding tool that calls it. */
 const CHECKS_ITS_OWN_AGENT = new Set<OuroCliCommand["kind"]>(["clone", "daemon.up", "daemon.stop", "doctor", "daemon.logs.prune", "vault.item.get", "hook"])
 
+/** These find an ouro-v2 agent whatever case its name is typed in, also on a disk that tells cases apart. */
+const TAKES_ANY_CASE = new Set<OuroCliCommand["kind"]>(["message.send", "provider.status", "repair"])
+
 /** Refuses a name no agent here has, before a command answers for it as if it were empty or makes it a folder. */
 function refuseUnknownAgent(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
   if (CHECKS_ITS_OWN_AGENT.has(command.kind) || (command.kind === "migrate-to-desk" && command.root)) return
@@ -1292,8 +1295,7 @@ function refuseUnknownAgent(command: ResolvedOuroCliCommand, deps: OuroCliDeps):
     .map((entry) => entry.slice(0, -".ouro".length))
     .filter((agent) => hasAgentConfig(agent, deps))
     .sort((left, right) => left.localeCompare(right)) : []
-  // `msg` finds an ouro-v2 agent whatever case its name is typed in, also on a disk that tells cases apart.
-  if (command.kind === "message.send" && here.some((agent) => agent.toLowerCase() === named.toLowerCase() && runsOnV2(agent, deps))) return
+  if (TAKES_ANY_CASE.has(command.kind) && here.some((agent) => agent.toLowerCase() === named.toLowerCase() && runsOnV2(agent, deps))) return
   throw noSuchAgent(named, here)
 }
 

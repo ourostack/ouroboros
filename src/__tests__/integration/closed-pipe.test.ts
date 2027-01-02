@@ -49,6 +49,9 @@ describe("ouro with a reader that has gone, as in `ouro help | head -1`", () => 
   it("stops following", async () => {
     const home = fs.mkdtempSync(path.resolve(os.tmpdir(), "ouro-closed-pipe-"))
     roots.push(home)
+    const bundle = path.join(home, "AgentBundles", "pipe-standin.ouro")
+    fs.mkdirSync(bundle, { recursive: true })
+    fs.writeFileSync(path.join(bundle, "agent.json"), JSON.stringify({ version: 2, enabled: true }))
     const child = spawn(process.execPath, [ENTRY, "thoughts", "--agent", "pipe-standin", "--follow"], {
       cwd: home,
       env: { ...process.env, HOME: home, TMPDIR: home },
