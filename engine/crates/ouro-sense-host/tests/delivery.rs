@@ -4327,7 +4327,9 @@ fn a_threaded_send_that_waits_goes_out_once_its_sense_is_back() {
 
 #[test]
 fn a_final_reply_lookup_reports_definite_loss_without_retiring_the_question() {
-    struct Lookup;
+    struct Lookup {
+        too_late: bool,
+    }
     impl SenseHandler for Lookup {
         fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             panic!("a receipt lookup cannot send");
@@ -4339,37 +4341,50 @@ fn a_final_reply_lookup_reports_definite_loss_without_retiring_the_question() {
             ))
         }
         fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if self.too_late {
+                return Err(RpcError::too_late());
+            }
             Err(RpcError::new(code::TERMINAL, "synthetic whole refusal").nothing_sent())
         }
     }
-    let runner = FnRunner::new(|_, _| TurnReply::Silent);
-    let rig = rig_with(runner.clone(), imessage);
-    let key = "out:imessage:imessage:fictional:1";
-    stuck_on(
-        &rig,
-        "imessage",
-        key,
-        ouro_core::Clock::now_ms(&ouro_core::SystemClock),
-    );
-    let client = connect_as(&rig, "imessage", Arc::new(Lookup));
-    assert!(rig.host.wait_idle(T));
-    runner.not_sent.lock().unwrap().clear();
-    rig.store
-        .unconfirmed_send(
+    for too_late in [false, true] {
+        let runner = FnRunner::new(|_, _| TurnReply::Silent);
+        let rig = rig_with(runner.clone(), imessage);
+        let key = "out:imessage:imessage:fictional:1";
+        stuck_on(
+            &rig,
+            "imessage",
             key,
-            "synthetic unknown delivery",
-            false,
             ouro_core::Clock::now_ms(&ouro_core::SystemClock),
-        )
-        .unwrap();
-    rig.host.check_sends("imessage:c1").unwrap();
-    assert_eq!(*runner.not_sent.lock().unwrap(), [key]);
-    assert_eq!(
-        rig.store.get_side_effect(key).unwrap().unwrap().status,
-        SideEffectStatus::Unknown
-    );
-    client.shutdown();
-    rig.host.shutdown();
+        );
+        let client = connect_as(&rig, "imessage", Arc::new(Lookup { too_late }));
+        assert!(rig.host.wait_idle(T));
+        runner.not_sent.lock().unwrap().clear();
+        rig.store
+            .unconfirmed_send(
+                key,
+                "synthetic unknown delivery",
+                false,
+                ouro_core::Clock::now_ms(&ouro_core::SystemClock),
+            )
+            .unwrap();
+        rig.host.check_sends("imessage:c1").unwrap();
+        assert_eq!(
+            runner
+                .not_sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|lost| lost == key),
+            !too_late,
+        );
+        assert_eq!(
+            rig.store.get_side_effect(key).unwrap().unwrap().status,
+            SideEffectStatus::Unknown
+        );
+        client.shutdown();
+        rig.host.shutdown();
+    }
 }
 
 #[test]
@@ -4438,6 +4453,7 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
     struct Refused {
         code: i64,
         first_part_only: bool,
+        too_late: bool,
         lookups: AtomicUsize,
     }
     impl SenseHandler for Refused {
@@ -4451,6 +4467,9 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
         }
         fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.too_late {
+                return Err(RpcError::too_late());
+            }
             let mut error = RpcError::new(self.code, "refused");
             error.data =
                 Some(serde_json::json!({"nothing_sent":true, "not_sent": self.first_part_only}));
@@ -4458,12 +4477,13 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
         }
     }
     let tool = "tool:send_message:trip:original:d";
-    for (code, first_part_only, key) in [
-        (code::TERMINAL, false, tool),
-        (code::RETRYABLE, false, tool),
-        (code::TERMINAL, true, tool),
+    for (code, first_part_only, too_late, key) in [
+        (code::TERMINAL, false, false, tool),
+        (code::RETRYABLE, false, false, tool),
+        (code::TERMINAL, true, false, tool),
         // A cleared reply would read as an answer, so a refused one stays unconfirmed.
-        (code::TERMINAL, false, "out:imessage:imessage:ask:1"),
+        (code::TERMINAL, false, false, "out:imessage:imessage:ask:1"),
+        (code::RETRYABLE, false, true, "out:imessage:imessage:ask:1"),
     ] {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
         let runner = FnRunner::new(|_, _| TurnReply::Silent);
@@ -4475,6 +4495,7 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
         let phone = Arc::new(Refused {
             code,
             first_part_only,
+            too_late,
             lookups: AtomicUsize::new(0),
         });
         let client = connect_as(&rig, "imessage", phone.clone());
@@ -4487,7 +4508,7 @@ fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
                 .unwrap()
                 .iter()
                 .any(|lost| lost == key),
-            !first_part_only && key.starts_with("out:"),
+            !first_part_only && !too_late && key.starts_with("out:"),
         );
         // BlueBubbles may only be restarting, so a retryable refusal gets the usual wait.
         let lookups = if code == code::RETRYABLE { 2 } else { 1 };

@@ -10614,7 +10614,8 @@ impl Host {
                         };
                     }
                     if let Some(attempt) = recovering_message {
-                        if whole_reply_refused(&params.transport, e)
+                        if never_went
+                            && whole_reply_refused(&params.transport, e)
                             && let Err(error) = self.inner.runner.reply_not_sent(key)
                         {
                             self.alert("backup_model_delivery_unsaved", key, &error);
@@ -12811,6 +12812,8 @@ impl Host {
                 // The sense gives this verdict once, then forgets the parts that failed.
                 Err(error) if imessage && error.refused_whole() => {
                     if let LinkError::Rejected(ref refusal) = error
+                        && !refusal.is_too_late()
+                        && !refusal.is_paused()
                         && whole_reply_refused(&params.transport, refusal)
                     {
                         self.inner.runner.reply_not_sent(key).map_err(|detail| {
