@@ -224,6 +224,7 @@ pub(crate) fn updates(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
 
 /// A name that isn't among `valid`.
 fn unknown(
+    action: &str,
     code: &str,
     (kind, asked): (&str, &str),
     problem: String,
@@ -236,7 +237,7 @@ fn unknown(
         None => format!("use one of {}; `{list}` says more", valid.join(", ")),
     };
     OutcomeBuilder::failed(
-        CALL,
+        action,
         AxErrorShape {
             code: code.into(),
             exit: EXIT_ERROR,
@@ -346,46 +347,76 @@ fn caller_trust(turn: Option<&str>, now_ms: u64) -> Result<Trust, (String, Strin
     })
 }
 
+/// One tool to run for the command `action`, and who else its answer or work can reach.
+pub(crate) struct Ask<'a> {
+    pub action: &'a str,
+    pub effect: AxEffect,
+    pub server: &'a str,
+    pub tool: &'a str,
+    pub input: Value,
+}
+
+pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
+    let input = match call_input(p) {
+        Ok(input) => input,
+        Err(problem) => {
+            return finish(
+                OutcomeBuilder::failed(
+                    CALL,
+                    AxErrorShape {
+                        code: "mcp_arguments_invalid".into(),
+                        exit: EXIT_USAGE,
+                        thing: CALL.into(),
+                        problem,
+                        fix: Some(
+                            r#"pass one JSON object, such as --args '{"query":"coffee"}'"#.into(),
+                        ),
+                        actor: Some("agent-runnable".into()),
+                        valid: None,
+                        detail: None,
+                    },
+                ),
+                "",
+                &daemon.redactor(),
+            );
+        }
+    };
+    let ask = Ask {
+        action: CALL,
+        // What a tool reaches is its own business; it may well be other people.
+        effect: AxEffect::Others,
+        server: arg(p, "server").unwrap_or_default(),
+        tool: arg(p, "tool").unwrap_or_default(),
+        input,
+    };
+    run(ask, daemon)
+}
+
 /// Runs one tool with the trust [`caller_trust`] gives. A tool that needs the person's approval is
 /// refused: only a conversation can ask for it.
-pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
+pub(crate) fn run(ask: Ask<'_>, daemon: &Daemon) -> ExecResult {
+    let Ask {
+        action,
+        effect,
+        server,
+        tool,
+        input,
+    } = ask;
     let redactor = daemon.redactor();
-    let server = arg(p, "server").unwrap_or_default();
-    let tool = arg(p, "tool").unwrap_or_default();
     let list = format!("ouro mcp list{}", on_agent(daemon));
     let no = |out: OutcomeBuilder| finish(out, "", &redactor);
     let turn = std::env::var_os(Trust::SHELL_ENV);
     let turn = turn.as_ref().map(|turn| turn.to_string_lossy());
     let trust = match caller_trust(turn.as_deref(), daemon.clock().now_ms()) {
         Ok(trust) => trust,
-        Err((problem, fix)) => return no(failure(CALL, "trust_needed", problem, fix)),
+        Err((problem, fix)) => return no(failure(action, "trust_needed", problem, fix)),
     };
 
-    let input = match call_input(p) {
-        Ok(input) => input,
-        Err(problem) => {
-            return no(OutcomeBuilder::failed(
-                CALL,
-                AxErrorShape {
-                    code: "mcp_arguments_invalid".into(),
-                    exit: EXIT_USAGE,
-                    thing: CALL.into(),
-                    problem,
-                    fix: Some(
-                        r#"pass one JSON object, such as --args '{"query":"coffee"}'"#.into(),
-                    ),
-                    actor: Some("agent-runnable".into()),
-                    valid: None,
-                    detail: None,
-                },
-            ));
-        }
-    };
     let (entries, diagnostics) = daemon.mcp_entries();
     let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
     let Some(entry) = entries.into_iter().find(|entry| entry.name == server) else {
         if let Some((why, fix)) = no_desk(daemon).filter(|_| server == "desk") {
-            return no(failure(CALL, "mcp_server_failed", why, fix));
+            return no(failure(action, "mcp_server_failed", why, fix));
         }
         let named = format!("`{server}`");
         let problem = diagnostics
@@ -395,6 +426,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
             .unwrap_or_else(|| format!("the agent has no MCP server called {named}"));
         let valid: Vec<&str> = names.iter().map(String::as_str).collect();
         return no(unknown(
+            action,
             "mcp_server_unknown",
             ("server", server),
             problem,
@@ -407,12 +439,13 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
     if let Some((_, why)) = down(&tools).into_iter().next() {
         let fix = format!("clear what it names, then run `{list}` to see it start");
         let problem = format!("the `{server}` MCP server did not start: {why}");
-        return no(failure(CALL, "mcp_server_failed", problem, fix));
+        return no(failure(action, "mcp_server_failed", problem, fix));
     }
     let Some(found) = listed.iter().find(|offered| offered.name == tool) else {
         let valid: Vec<&str> = listed.iter().map(|offered| offered.name.as_str()).collect();
         let problem = format!("the `{server}` MCP server has no tool called `{tool}`");
         return no(unknown(
+            action,
             "mcp_tool_unknown",
             ("tool", tool),
             problem,
@@ -427,14 +460,14 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
             twin.name
         );
         let fix = format!("have the `{server}` server rename one of them, then retry");
-        return no(failure(CALL, "mcp_call_failed", problem, fix));
+        return no(failure(action, "mcp_call_failed", problem, fix));
     }
     let hooks = match daemon.hooks() {
         Ok(hooks) => hooks,
         Err(why) => {
             let fix = "repair the hooks file, then retry".to_string();
             let problem = format!("the agent's hooks can't be read, so nothing ran: {why}");
-            return no(failure(CALL, "mcp_call_failed", problem, fix));
+            return no(failure(action, "mcp_call_failed", problem, fix));
         }
     };
     if found.needs_approval {
@@ -445,7 +478,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
             "ask the agent for it with `ouro chat {}`, where the person can approve it",
             agent_name(daemon)
         );
-        return no(failure(CALL, "approval_needed", problem, fix));
+        return no(failure(action, "approval_needed", problem, fix));
     }
     let request = ToolCall {
         id: CLI_SESSION.into(),
@@ -477,12 +510,11 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
             let fix = format!(
                 "do what it says, then retry; `{list}` shows the arguments each tool takes"
             );
-            return no(failure(CALL, "mcp_call_failed", problem, fix));
+            return no(failure(action, "mcp_call_failed", problem, fix));
         }
     };
-    let mut out = OutcomeBuilder::done(CALL, format!("ran `{tool}` on `{server}`"));
-    // What a tool reaches is its own business; it may well be other people.
-    out.effect = AxEffect::Others;
+    let mut out = OutcomeBuilder::done(action, format!("ran `{tool}` on `{server}`"));
+    out.effect = effect;
     out.target = Some(AxRef {
         kind: "mcp-tool".into(),
         id: format!("{server}/{tool}"),

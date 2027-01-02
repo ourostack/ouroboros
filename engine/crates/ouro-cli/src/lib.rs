@@ -21,6 +21,8 @@ mod cancel_cli;
 pub mod chat;
 mod clone_cli;
 mod copilot_sign_in;
+mod desk_admin;
+mod desk_cli;
 mod doctor_bluebubbles;
 mod doctor_build;
 mod doctor_custody;
@@ -287,6 +289,38 @@ const SERVE_MCP_FLAGS: &[Flag] = &[
 ];
 
 const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, AGENT, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
+
+const DESK: Flag = Flag::str_opt(
+    "desk",
+    "Another desk the agent's agent.json names under `desks` (default: the agent's own)",
+);
+const DESK_REFUSALS: &[&str] = &[
+    "agent_not_found",
+    "bundle_unreadable",
+    "trust_needed",
+    "mcp_server_unknown",
+    "mcp_server_failed",
+    "mcp_tool_unknown",
+    "approval_needed",
+    "mcp_call_failed",
+];
+const GATEWAY: Flag = Flag::str_opt(
+    "gateway",
+    "Another Hosted Desk's address (default: https://desk.ouro.bot)",
+)
+.shown_as("url");
+const TRUST_GATEWAY: Flag = Flag::bool_opt(
+    "trust-gateway",
+    "That other Hosted Desk is one we run, so it may have an admin's sign-in",
+);
+const HOSTED_DESK_REFUSALS: &[&str] = &[
+    "gateway_refused",
+    "invite_file_failed",
+    "sign_in_failed",
+    "hosted_desk_unreachable",
+    "hosted_desk_refused",
+    "hosted_desk_unexpected",
+];
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -1302,6 +1336,291 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 mcp call desk desk_status --agent me",
     },
     Command {
+        name: "desk task list",
+        aliases: &[],
+        summary: "List the tasks on the agent's desk, each with its track and status",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT, DESK, Flag::str_opt("track", "Only this track's tasks"), Flag::str_opt("status", "Only tasks with this status, such as processing")],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk task list --status processing --agent me",
+    },
+    Command {
+        name: "desk task new",
+        aliases: &[],
+        summary: "Open a new task in one of the desk's tracks",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "task",
+            description: "The new task as <track>/<slug>, or its slug with --track",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK, Flag::str_opt("track", "The track, when it isn't part of the task's name"), Flag::str_opt("title", "What the task is called (default: its slug)")],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk task new garden/fix-tap --title \"Fix the tap\" --agent me",
+    },
+    Command {
+        name: "desk task done",
+        aliases: &[],
+        summary: "Record that a task's outcome was delivered, with its proof: --pr or --commit",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "task",
+            description: "The task as <track>/<slug>",
+            required: true,
+            rest: false,
+            listed_by: Some("desk task list"),
+        }],
+        flags: &[BUNDLE, AGENT, DESK, Flag::str_opt("pr", "The pull request's URL"), Flag::str_opt("commit", "The pushed commit's SHA")],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk task done garden/fix-tap --commit 1a2b3c4 --agent me",
+    },
+    Command {
+        name: "desk task archive",
+        aliases: &[],
+        summary: "Move a finished task off the desk and keep its record",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "task",
+            description: "The task as <track>/<slug>",
+            required: true,
+            rest: false,
+            listed_by: Some("desk task list"),
+        }],
+        flags: &[BUNDLE, AGENT, DESK, Flag::bool_opt("cancelled", "The task was dropped, not done")],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk task archive garden/fix-tap --agent me",
+    },
+    Command {
+        name: "desk task show",
+        aliases: &[],
+        summary: "Show one task's card: its outcome, status, next step and what blocks it",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "task",
+            description: "The task as <track>/<slug>",
+            required: true,
+            rest: false,
+            listed_by: Some("desk task list"),
+        }],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk task show garden/fix-tap --agent me",
+    },
+    Command {
+        name: "desk track new",
+        aliases: &[],
+        summary: "Start a new track, a long-running area that tasks go in",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "slug",
+            description: "The track's short name",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK, Flag::str_req("title", "What the track is called"), Flag::str_req("scope", "What belongs in it, and what doesn't")],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk track new garden --title Garden --scope \"beds and watering; not the house\" --agent me",
+    },
+    Command {
+        name: "desk track show",
+        aliases: &[],
+        summary: "List one track's tasks with their status",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "slug",
+            description: "The track's short name; `ouro-v2 desk task list` shows each task's",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk track show garden --agent me",
+    },
+    Command {
+        name: "desk friction add",
+        aliases: &[],
+        summary: "Note something about the tools that got in the way, in Desk's own log; `friction add` counts a fault in the agent instead",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "note",
+            description: "What got in the way; every word after the flags is part of it",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk friction add --agent me the search missed a card I had just made",
+    },
+    Command {
+        name: "desk lesson add",
+        aliases: &[],
+        summary: "Keep something learned as a rule that later work is shown",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "lesson",
+            description: "The rule; every word after the flags is part of it",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK, Flag {
+                required: true,
+                ..Flag::enum_opt("scope", &["personal", "desk", "team"], "Whose rule it is: personal, desk or team")
+            }, Flag::str_req("topic", "A short name for what it is about")],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk lesson add --scope personal --topic watering --agent me water before nine",
+    },
+    Command {
+        name: "desk search",
+        aliases: &[],
+        summary: "Find desk records that have these words: tasks, tracks, notes and lessons",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "query",
+            description: "The words to search for",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk search leaking tap --agent me",
+    },
+    Command {
+        name: "desk recall",
+        aliases: &[],
+        summary: "Gather what the desk knows about a topic, closest in meaning first",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "topic",
+            description: "The topic",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk recall watering --agent me",
+    },
+    Command {
+        name: "desk status",
+        aliases: &[],
+        summary: "Say whether the desk is ready, and what to fix when it isn't",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk status --agent me",
+    },
+    Command {
+        name: "desk doctor",
+        aliases: &[],
+        summary: "Say whether the Desk server started well, and how to fix it when it didn't",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk doctor --agent me",
+    },
+    Command {
+        name: "desk reindex",
+        aliases: &[],
+        summary: "Read the whole desk into its search again, for when search misses records that are there",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT, DESK],
+        refusals: DESK_REFUSALS,
+        example: "ouro-v2 desk reindex --agent me",
+    },
+    Command {
+        name: "desk invite",
+        aliases: &[],
+        summary: "As a Hosted Desk admin, make an account for somebody and get their sign-up link, after signing in in the browser; needs no agent",
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[Flag::str_opt("name", "The new person's name"), Flag::str_opt("account", "Invite this account again; its first invite wasn't used"), Flag::str_opt("out", "Write the link to this new file, which only you can read, instead of the screen").shown_as("path"), GATEWAY, TRUST_GATEWAY],
+        refusals: HOSTED_DESK_REFUSALS,
+        example: "ouro-v2 desk invite --name Ada --out ada-invite.txt",
+    },
+    Command {
+        name: "desk access",
+        aliases: &[],
+        summary: "As a Hosted Desk admin, let an account in or lock it out, after signing in in the browser; needs no agent",
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "account",
+            description: "The id Hosted Desk gave the account",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }, Arg {
+            name: "state",
+            description: "on or off",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[GATEWAY, TRUST_GATEWAY],
+        refusals: HOSTED_DESK_REFUSALS,
+        example: "ouro-v2 desk access acct-1 off",
+    },
+    Command {
+        name: "desk delete-account",
+        aliases: &[],
+        summary: "As a Hosted Desk admin, delete an account and its sign-ins for good, after signing in in the browser; needs no agent and can't be undone",
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "account",
+            description: "The id Hosted Desk gave the account",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[Flag::bool_opt("yes", "Needed: the person has agreed, and it can't be undone"), GATEWAY, TRUST_GATEWAY],
+        refusals: HOSTED_DESK_REFUSALS,
+        example: "ouro-v2 desk delete-account acct-1 --yes",
+    },
+    Command {
         name: "friction add",
         aliases: &[],
         summary: "Record friction locally in desk/_friction/ as the agent's report_friction tool does. A maintainer is not guaranteed to receive it; the receipt says whether a worker accepted it.",
@@ -1559,7 +1878,7 @@ fn commands_under(name: &str) -> Vec<&'static Command> {
 fn command_list<'a>(commands: impl IntoIterator<Item = &'a Command>) -> String {
     commands
         .into_iter()
-        .map(|c| format!("{:<18}{}", c.name, c.summary))
+        .map(|c| format!("{:<21}{}", c.name, c.summary))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1608,7 +1927,12 @@ fn help(topic: Option<&str>) -> std::result::Result<ExecResult, Usage> {
             json: command_manifest(command),
         });
     }
-    let under = commands_under(words.first().unwrap_or(&""));
+    // `desk task` has commands of its own; `friction nonsense` lists those of `friction`.
+    let under = commands_under(&words.join(" "));
+    let under = match under.is_empty() {
+        true => commands_under(words.first().unwrap_or(&"")),
+        false => under,
+    };
     if under.is_empty() {
         return Err(unknown_command(&words));
     }
@@ -1744,20 +2068,14 @@ fn all_command_names() -> Vec<&'static str> {
 }
 
 fn lookup(words: &[&str]) -> Option<(&'static Command, usize)> {
-    if words.len() >= 2 {
-        let two = format!("{} {}", words[0], words[1]);
-        if let Some(c) = COMMANDS
+    // The longest name first, so `desk task list` isn't read as a shorter one.
+    (1..=words.len().min(3)).rev().find_map(|n| {
+        let name = words[..n].join(" ");
+        COMMANDS
             .iter()
-            .find(|c| c.name == two || c.aliases.contains(&two.as_str()))
-        {
-            return Some((c, 2));
-        }
-    }
-    let first = *words.first()?;
-    COMMANDS
-        .iter()
-        .find(|c| c.name == first || c.aliases.contains(&first))
-        .map(|c| (c, 1))
+            .find(|c| c.name == name || c.aliases.contains(&name.as_str()))
+            .map(|c| (c, n))
+    })
 }
 
 fn unknown_command(words: &[&str]) -> Usage {
@@ -6080,6 +6398,13 @@ fn execute(
         return Ok(auth_can_keep(&ouro_daemon::OsKeychain));
     }
 
+    if matches!(
+        p.command.as_str(),
+        "desk invite" | "desk access" | "desk delete-account"
+    ) {
+        return desk_admin::run(p, stdout);
+    }
+
     let bundle_dir = match resolve_bundle_dir(p) {
         Ok(dir) => dir,
         Err(Ok(o)) => {
@@ -7992,6 +8317,7 @@ fn execute_for_bundle(
         "mcp list" => mcp_cli::list(&daemon, &agent),
         "mcp updates" => mcp_cli::updates(p, &daemon, &agent),
         "mcp call" => mcp_cli::call(p, &daemon),
+        desk if desk.starts_with("desk ") => desk_cli::desk(p, &daemon)?,
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),

@@ -21,6 +21,9 @@ Each command is in one row, and the row says one of these:
 | `auth`, `models`, `senses`, `connect-messages`, `flight`, `peer-board` | In ouro-v2 | |
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
+| `desk task list`, `desk task new`, `desk task done`, `desk task archive`, `desk task show`, `desk track new`, `desk track show` | In ouro-v2 | |
+| `desk friction add`, `desk lesson add`, `desk search`, `desk recall`, `desk status`, `desk doctor`, `desk reindex` | In ouro-v2 | `desk friction add` writes a note in Desk's log. `friction add` is another list: the faults the agent counts and closes. |
+| `desk invite`, `desk access`, `desk delete-account` | In ouro-v2 | Run by whoever looks after Hosted Desk. They need no agent. |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
 | `help` | In ouro-v2 | Each program lists its own commands. The Node program's list goes with it. |
 | `approve`, `promises` | In ouro-v2 | Other words for `approvals` and `obligations`. |
@@ -40,6 +43,7 @@ Each command is in one row, and the row says one of these:
 | `a2a serve`, `voice status` | Becomes `senses` | ouro-v2 runs a program of its own for each sense. |
 | `poke` | Becomes `run-turn` | ouro-v2 runs its own habits, so nothing outside wakes one. Send the agent a message instead. |
 | `ax`, `bundle`, `db`, `friction`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
+| `desk`, `desk task`, `desk track`, `desk friction`, `desk lesson` | Becomes `help` | As above. |
 
 ## Still to build in the Rust program
 
@@ -61,9 +65,6 @@ Each command is in one row, and the row says one of these:
 | `git`, `git status`, `git install` | To build | `ouro-v2 clone` needs git, and sends people on Linux to `ouro git install` when it is missing. |
 | `sync` | To build | The agent syncs its own bundle as it runs. This does it at once, on request. |
 | `a2a`, `a2a message`, `a2a card`, `a2a identity`, `a2a onboard`, `a2a outbox`, `a2a outbox list`, `a2a outbox ack`, `a2a outbox resolve`, `a2a relay`, `a2a relay join`, `a2a relay leave` | To build | |
-| `desk`, `desk task`, `desk task list`, `desk task new`, `desk task done`, `desk task archive`, `desk task show`, `desk track`, `desk track new`, `desk track show` | To build | `ouro` already sends these to the Desk server of an agent on ouro-v2. |
-| `desk friction`, `desk friction add`, `desk lesson`, `desk lesson add`, `desk search`, `desk recall`, `desk status`, `desk doctor`, `desk reindex` | To build | As above. |
-| `desk invite`, `desk access`, `desk delete-account` | To build | Run by whoever looks after Hosted Desk. They need no agent. |
 
 ## Goes with v1
 

@@ -1,0 +1,1 @@
+`ouro-v2` has the `desk` commands: an agent's tasks, tracks, friction notes, lessons, search, recall, status, doctor and reindex, each with `--desk` for another of its desks. `desk invite`, `desk access` and `desk delete-account` are there too, for whoever looks after Hosted Desk. They need no agent, and `desk delete-account` still wants `--yes`.
