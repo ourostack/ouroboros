@@ -2678,6 +2678,9 @@ fn fill_unread(status: &mut Value, here: &Value) {
                 if let Some(read) = here.get(key) {
                     status[key] = read.clone();
                 }
+                if key == "last_inbound_ms" && here["last_inbound_error"].is_string() {
+                    status["last_inbound_error"] = here["last_inbound_error"].clone();
+                }
             }
             _ => {
                 if let Some(kind) = key.strip_prefix("records.")

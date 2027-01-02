@@ -1334,8 +1334,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn status_that_was_only_partly_read_gives_no_zero_nobody_counted() {
+    fn partial_status_fixture<T>(read: impl FnOnce(&V1Link, &str) -> T) -> T {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1347,7 +1346,7 @@ mod tests {
             &root,
             &DaemonDescriptor {
                 pid: 1,
-                addr,
+                addr: addr.clone(),
                 token: "t".into(),
                 agent: "keeper".into(),
                 started_at_ms: 1,
@@ -1396,10 +1395,51 @@ mod tests {
                 }
             }
         });
-        let status = link.status().text;
-        let catchup = link.catchup(&|| true);
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&link, &addr)));
         finished.store(true, Ordering::SeqCst);
-        server.join().unwrap();
+        let joined = server.join();
+        match reply {
+            Ok(out) => {
+                joined.unwrap();
+                out
+            }
+            Err(error) => {
+                if let Err(worker_error) = joined {
+                    eprintln!("synthetic v1 status worker also panicked: {worker_error:?}");
+                }
+                std::panic::resume_unwind(error)
+            }
+        }
+    }
+
+    #[test]
+    fn a_v1_partial_status_listener_closes_when_its_call_unwinds() {
+        let at = std::cell::RefCell::new(None);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            partial_status_fixture(|_, addr| {
+                *at.borrow_mut() = Some(addr.parse().unwrap());
+                panic!("synthetic v1 partial-status caller panic");
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failed.downcast_ref::<&str>(),
+            Some(&"synthetic v1 partial-status caller panic")
+        );
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                at.borrow().as_ref().unwrap(),
+                Duration::from_secs(1)
+            )
+            .is_err(),
+            "synthetic v1 partial-status listener survived unwinding"
+        );
+    }
+
+    #[test]
+    fn status_that_was_only_partly_read_gives_no_zero_nobody_counted() {
+        let (status, catchup) =
+            partial_status_fixture(|link, _| (link.status().text, link.catchup(&|| true)));
         assert!(
             status.contains(
                 "unknown turn(s) running, unknown approval(s) waiting, unknown job(s) running"

@@ -190,6 +190,18 @@ fn ask_partial_with(
     before: impl FnOnce(&ouro_daemon::Daemon),
     edit: impl FnOnce(&mut Value),
 ) -> (i32, Value, Value) {
+    ask_partial_with_call(command, also, before, edit, |args| {
+        run(args, &mut Cursor::new(Vec::new()))
+    })
+}
+
+fn ask_partial_with_call(
+    command: &str,
+    also: Option<&str>,
+    before: impl FnOnce(&ouro_daemon::Daemon),
+    edit: impl FnOnce(&mut Value),
+    read: impl FnOnce(&[String]) -> ouro_cli::Output,
+) -> (i32, Value, Value) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_in(dir.path());
     with_mail(&root);
@@ -258,15 +270,84 @@ fn ask_partial_with(
         }
     });
     let args = [command, "--bundle", bundle, "--json"].map(String::from);
-    let out = run(&args, &mut Cursor::new(Vec::new()));
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&args)));
     finished.store(true, Ordering::Release);
-    server.join().unwrap();
+    let joined = server.join();
+    let out = match reply {
+        Ok(out) => {
+            joined.unwrap();
+            out
+        }
+        Err(error) => {
+            if let Err(worker_error) = joined {
+                eprintln!("synthetic partial-status worker also panicked: {worker_error:?}");
+            }
+            std::panic::resume_unwind(error)
+        }
+    };
     assert!(
         TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(),
         "synthetic partial-status listener stayed open after its call"
     );
     let v = serde_json::from_str(&format!("{}{}", out.stdout, out.stderr)).unwrap();
     (out.exit, v, full)
+}
+
+#[test]
+fn a_partial_status_listener_closes_when_its_call_unwinds() {
+    let at = std::cell::RefCell::new(None);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ask_partial_with_call(
+            "status",
+            None,
+            |_| (),
+            |_| (),
+            |args| {
+                let descriptor = read_descriptor(Path::new(&args[2])).unwrap();
+                *at.borrow_mut() = Some(descriptor.addr.parse().unwrap());
+                panic!("synthetic partial-status caller panic");
+            },
+        )
+    }))
+    .unwrap_err();
+    assert_eq!(
+        failed.downcast_ref::<&str>(),
+        Some(&"synthetic partial-status caller panic")
+    );
+    assert!(
+        TcpStream::connect_timeout(at.borrow().as_ref().unwrap(), Duration::from_secs(1)).is_err(),
+        "synthetic partial-status listener survived unwinding"
+    );
+}
+
+#[test]
+fn a_local_retry_keeps_a_genuine_last_inbound_error_beside_measured_status() {
+    let db = std::cell::RefCell::new(None);
+    let (exit, answer, before) = ask_partial_with(
+        "status",
+        None,
+        |daemon| *db.borrow_mut() = Some(ouro_arc::bundle_db_path(daemon.bundle().root())),
+        |_| {
+            rusqlite::Connection::open(db.borrow().as_ref().unwrap())
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE inbound_journal RENAME COLUMN seq TO synthetic_unread_seq",
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(exit, 0, "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["ready"], true, "{answer}");
+    assert_eq!(
+        data["state"]["records"], before["state"]["records"],
+        "{answer}"
+    );
+    assert!(data.get("last_inbound_ms").is_none(), "{answer}");
+    assert!(
+        data["last_inbound_error"].as_str().unwrap().contains("seq"),
+        "{answer}"
+    );
 }
 
 #[test]

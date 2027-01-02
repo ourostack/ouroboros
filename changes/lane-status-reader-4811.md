@@ -15,3 +15,5 @@ The status action keeps the same partial observation and uncertain outcome when 
 The final doctor projection and CLI self-healing reads also retain a partial canonical answer when a later read fails, so the headline, measured values, view and action outcome agree. Doctor names unread habits instead of treating them as checked.
 
 Genuine late SQL failures keep their established CLI readiness and exit behavior, while a failed last-inbound-time read is named in both JSON and text. MCP rejects a combined status reply that has no composed tree.
+
+A local retry keeps that named last-inbound error beside measured values. Synthetic partial-status listeners also stop and join their workers when the calling read unwinds.
