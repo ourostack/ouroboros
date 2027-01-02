@@ -3570,7 +3570,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Report a problem with component, severity and symptom. Repeats count again or reopen it. A new one's receipt shows what is `already_open` for the same product. If yours is one of those in other words, send `fingerprint` with `same_as`. A top-level Family-only session also offers it on the private now board. To file publicly with the broken product's team, add both public_title and public_body. Only those words go to the issue. The receipt distinguishes the repository claim from local acceptance. Send just `check` with the offer id to check both, or just `accept` to take it locally. Close with resolve_friction.",
+                "Report a problem with component, severity and symptom. Repeats count again or reopen it. A new one's receipt lists what is `already_open` for its product. If yours is there in other words, send `fingerprint` with `same_as`. A top-level Family-only session also offers it on the private now board. To file publicly with the broken product's team, add both public_title and public_body. Only those words go to the issue. The receipt distinguishes the repository claim from local acceptance. Send just `check` with the offer id to check both, or `accept` to take it locally. Close with resolve_friction.",
                 json!({
                     "type": "object",
                     "properties": {

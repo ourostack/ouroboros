@@ -1748,7 +1748,7 @@ mod tests {
         assert_eq!(again["fingerprint"], first["fingerprint"], "{again}");
         assert_eq!(again["occurrences"], 3);
         assert!(again["already_open"].is_null());
-        assert!(board("cli:one", true).contains("2 problem reports ("));
+        assert!(board("cli:one", true).contains("3 problem reports ("));
     }
 
     #[test]

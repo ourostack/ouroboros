@@ -579,12 +579,13 @@ pub(crate) fn others_open(
     let more = others.len().saturating_sub(SHOWN);
     let shown: Vec<Value> = others
         .iter()
+        // told: `not_shown` counts the rest
         .take(SHOWN)
         .map(|e| {
             let mut one = json!({
                 "fingerprint": e["fingerprint"],
                 // told: the mark, and `read_rest` beside the list
-                "symptom": ouro_core::cut(e["symptom"].as_str().unwrap_or_default(), SHOWN_CHARS),
+                "symptom": ouro_core::cut::cut(e["symptom"].as_str().unwrap_or_default(), SHOWN_CHARS),
                 "occurrences": e["occurrences"],
             });
             if let Some(issue) = issue_of(e).or_else(|| e["same_fault_as"].as_str()) {
@@ -699,7 +700,13 @@ pub(crate) fn join(
             evidence.push(one);
         }
     }
-    evidence.drain(..evidence.len().saturating_sub(MAX_EVIDENCE));
+    let dropped = evidence.len().saturating_sub(MAX_EVIDENCE);
+    if dropped > 0 {
+        // told: the count beside the list, in the record
+        evidence.drain(..dropped);
+        let before = old["older_evidence_dropped"].as_u64().unwrap_or(0);
+        old["older_evidence_dropped"] = json!(before + dropped as u64);
+    }
     old["evidence"] = json!(evidence);
     if old["suggested_fix"].is_null() {
         old["suggested_fix"] = new["suggested_fix"].clone();
