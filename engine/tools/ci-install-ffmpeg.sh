@@ -5,9 +5,10 @@
 set -euo pipefail
 
 # 90 s: an agent 2026-12-28, #4359, about four times the slowest usual install; measured on 13 runs.
-download_seconds=90
-
-for attempt in 1 2 3; do
+# 45 s for the first try: Claude 2027-01-02, #6620, 63 of 65 whole installs took 40 s or less, and the other 2 used up all 90; measured.
+attempt=0
+for download_seconds in 45 90 90; do
+  attempt=$((attempt + 1))
   # Only the download is cut short: stopping dpkg partway would leave packages half installed.
   if sudo timeout --kill-after=5 "$download_seconds" sh -c \
     'apt-get update -qq && apt-get install -y -qq --download-only --no-install-recommends ffmpeg'; then
