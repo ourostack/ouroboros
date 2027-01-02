@@ -556,7 +556,7 @@ impl BlueBubblesApi {
         };
         let verdict = verdict_of(&row);
         if let Some(guid) = row["guid"].as_str()
-            && (verdict.is_some() || has_delivery_evidence(&row))
+            && (verdict.as_ref().is_some_and(Result::is_err) || has_delivery_evidence(&row))
         {
             self.send_health.record_found(send, guid, verdict.as_ref());
         }

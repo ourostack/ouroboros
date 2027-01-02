@@ -1828,7 +1828,7 @@ fn a_slow_send_of_files_and_text_together_is_found_by_all_it_held() {
         |name: &str, inside: &str| json!({"guid": inside, "transferName": name, "totalBytes": 7});
     let row = |text: &str, files: Value| {
         json!({"guid": "row-trip", "isFromMe": true, "text": text, "attachments": files,
-            "error": 0, "isSent": true, "dateCreated": now, "dateDelivered": now})
+            "error": 0, "isDelivered": true, "dateCreated": now, "dateDelivered": now})
     };
     let words = "\u{fffc}\u{fffc}Here are both maps";
     let both = json!([file("b.png", "south"), file("a.png", "north")]);
@@ -1860,19 +1860,57 @@ fn a_slow_send_of_files_and_text_together_is_found_by_all_it_held() {
 
 #[test]
 fn a_slow_send_in_the_chat_is_settled_only_once_messages_says_it_was_delivered() {
-    let health = Arc::new(sense_imessage::SendHealth::new());
-    let (handler, rows) = unanswered_sends(Arc::clone(&health));
-    let row = send_unanswered(&handler, "slow", "Dinner is at seven");
-    rows.lock().unwrap().push(row);
-    let began = ouro_sense_sdk::now_ms();
-    handler.tick(began + 61_000);
-    assert_eq!(health.snapshot().unanswered_sends, 1, "still on its way");
+    for evidence in ["dateDelivered", "isDelivered"] {
+        let health = Arc::new(sense_imessage::SendHealth::new());
+        let (handler, rows) = unanswered_sends(Arc::clone(&health));
+        let row = send_unanswered(&handler, "slow", "Dinner is at seven");
+        assert!(row.get("isSent").is_none());
+        let began = ouro_sense_sdk::now_ms();
+        for (field, value) in [
+            ("dateDelivered", Value::Null),
+            ("dateDelivered", json!(0)),
+            ("dateDelivered", json!(-1)),
+            ("dateDelivered", json!("invalid")),
+            ("isDelivered", json!("true")),
+            ("error", Value::Null),
+            ("error", json!("0")),
+        ] {
+            let mut uncertain = row.clone();
+            uncertain[field] = value;
+            *rows.lock().unwrap() = vec![uncertain.clone()];
+            health.record_verdict("row-slow", &Ok(began));
+            handler.tick(began + 61_000);
+            assert_eq!(
+                health.snapshot().unanswered_sends,
+                1,
+                "no delivery evidence: {uncertain}"
+            );
+        }
 
-    // Delivered, with no time given.
-    rows.lock().unwrap()[0]["isDelivered"] = json!(true);
-    health.record_verdict("row-slow", &Ok(began));
-    handler.tick(began + 62_000);
-    assert_eq!(health.snapshot().unanswered_sends, 0);
+        let mut delivered = row;
+        delivered[evidence] = if evidence == "isDelivered" {
+            json!(true)
+        } else {
+            json!(began)
+        };
+        for error in [Value::Null, json!("0"), json!(22)] {
+            let mut uncertain = delivered.clone();
+            uncertain["error"] = error;
+            *rows.lock().unwrap() = vec![uncertain.clone()];
+            health.record_verdict("row-slow", &Ok(began));
+            handler.tick(began + 62_000);
+            assert_eq!(
+                health.snapshot().unanswered_sends,
+                1,
+                "delivery without a clear zero error: {uncertain}"
+            );
+        }
+
+        *rows.lock().unwrap() = vec![delivered];
+        health.record_verdict("row-slow", &Ok(began));
+        handler.tick(began + 63_000);
+        assert_eq!(health.snapshot().unanswered_sends, 0, "{evidence}");
+    }
 }
 
 #[test]
