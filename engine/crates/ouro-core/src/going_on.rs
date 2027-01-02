@@ -7,7 +7,7 @@ use crate::exec::{
 };
 use crate::message::ContentBlock;
 use crate::telemetry::Turn;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, Scope};
@@ -102,12 +102,14 @@ pub(crate) enum Heard {
 
 impl Running {
     /// Asks `request` under `cancel`, which is its own, and [hears](Self::hear) it `until` then.
+    /// `text_goes_out` says whether they get what it writes without a call.
     pub(crate) fn ask<'scope>(
         scope: &'scope Scope<'scope, '_>,
         model: &'scope dyn ModelExecutor,
         request: &ModelRequest,
         cancel: CancelToken,
         until: Instant,
+        text_goes_out: bool,
     ) -> Heard {
         let (out, events) = channel();
         let (mut asks, token) = (request.clone(), cancel.clone());
@@ -124,7 +126,7 @@ impl Running {
             let _turn = Turn::enter(turn);
             // What it says once it is given up on isn't how it ended.
             let wanted = || !token.is_cancelled();
-            let (wrote, called) = (Cell::new(false), Cell::new(false));
+            let (wrote, called) = (RefCell::new(String::new()), Cell::new(false));
             let send = |event: Event| {
                 let began = event.as_ref().is_ok_and(begins);
                 // The word beside it is let go at once, not when the turn next looks here.
@@ -135,11 +137,13 @@ impl Running {
                     knows.note("first_request_answered");
                 }
                 match &event {
-                    Ok(ModelEvent::TextDelta(_)) => wrote.set(true),
+                    Ok(ModelEvent::TextDelta(text)) => wrote.borrow_mut().push_str(text),
                     Ok(ModelEvent::Block(ContentBlock::ToolUse { .. })) => called.set(true),
                     // Some providers end a reply with calls in it this way too.
-                    Ok(ModelEvent::Stop(StopReason::EndTurn)) if wrote.get() && !called.get() => {
-                        token.answered();
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)) if text_goes_out && !called.get() => {
+                        if !crate::is_silent_reply(crate::copied_label::without(&wrote.borrow())) {
+                            token.answered();
+                        }
                     }
                     _ => {}
                 }

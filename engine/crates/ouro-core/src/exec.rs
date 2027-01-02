@@ -832,7 +832,7 @@ const ASKED_TWICE: u8 = 4;
 const FIRST_ENDED: u8 = 8;
 /// The word goes on even once the first request begins.
 const WORD_STAYS: u8 = 16;
-/// The first request wrote the whole answer, so nobody needs the word.
+/// The first request wrote a whole answer that goes out, so nobody needs the word.
 const FIRST_ANSWERED: u8 = 32;
 
 impl Beside {
@@ -1248,7 +1248,7 @@ impl CancelToken {
         })
     }
 
-    /// Says that this first request wrote the whole answer, and no call.
+    /// Says that this first request wrote a whole answer that goes out, and no call.
     pub fn answered(&self) {
         if let Some(beside) = self.beside() {
             beside.mark(FIRST_ANSWERED, 0);
