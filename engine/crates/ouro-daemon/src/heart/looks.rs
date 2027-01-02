@@ -327,6 +327,12 @@ impl Looks {
                                 "the tool hit a bug and stopped{checks}: {said}"
                             ))
                         });
+                if changes {
+                    if out.success && !out.activity_tracked {
+                        own.acted();
+                    }
+                    out.activity_tracked = true;
+                }
                 // No turn is there to say it once the look was let go.
                 if out.words.is_unsaid()
                     && let Some(from) = outside
@@ -416,7 +422,10 @@ impl Looks {
                              know or that you're looking.",
                         );
                     }
-                    return ToolOutcome::ok(said).with_words(Words::Own);
+                    return ToolOutcome {
+                        activity_tracked: true,
+                        ..ToolOutcome::ok(said).with_words(Words::Own)
+                    };
                 }
                 until = Some(Instant::now() + self.soon);
             }
