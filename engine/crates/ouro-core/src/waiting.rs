@@ -284,7 +284,7 @@ impl Waiting {
         // Without a request beside this one, the word already leaves the answer for later.
         let places = match wait.joined && (goes_on || !news) {
             true => format!(
-                " If messages with different reply_to addresses wait on you, write only the {MORE} line, even if you have both answers: each then goes to its own address."
+                " If messages with different reply_to addresses wait on you, write only the {MORE} line or that warning, even if you have both answers: each then goes to its own address."
             ),
             false => String::new(),
         };

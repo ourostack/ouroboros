@@ -2460,6 +2460,30 @@ fn a_promised_answer_that_is_blank_is_asked_for_again() {
     }
 }
 
+/// No request is beside the word, or what they write meanwhile lets it go.
+#[test]
+fn an_answer_promised_with_no_request_writing_it_is_asked_for_again_when_it_is_blank() {
+    for streams in [false, true] {
+        for blank in [stops(), rest()] {
+            for alone in [true, false] {
+                let more = words_with_more(streams).remove(0);
+                let (within, word, first) = match alone {
+                    true => (Duration::ZERO, Says(more), None),
+                    false => (SOON, SaysAsTheyWrite(more), Some(Silence)),
+                };
+                let answer = match streams {
+                    true => vec![Says(says("At 4."))],
+                    false => vec![Says(tells(false)), Says(rest())],
+                };
+                let blank = [Says(blank.clone())];
+                let steps = first.into_iter().chain(blank).chain(answer).collect();
+                let ran = speak(ari(streams), within, vec![word], steps);
+                assert_eq!(reached(&ran).len(), 2, "{streams} {alone}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_second_word_beside_its_work_is_not_sent() {
     let word = Says(words_with_more(false).remove(0));

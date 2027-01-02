@@ -6606,7 +6606,8 @@ fn drive_on<'scope>(
     let mut gave_up: u32 = 0;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
-    // Whether they were told of an answer whose request was let go for what there is to read first.
+    // Whether they were told of an answer that no request is writing: there was none beside the
+    // word, or it was let go for what there is to read first.
     let mut still_owed = false;
     // Since when what it has to say is held up like that, and how many times it was asked.
     let mut held_up: Option<(u64, u32)> = None;
@@ -6670,6 +6671,7 @@ fn drive_on<'scope>(
         {
             // It was asked before they wrote this, or before there was this news.
             first.let_go("first_request_let_go_more_to_read");
+            still_owed |= first.promised;
         }
         sent_len = history.len();
         deps.cancel.beat();
@@ -7430,6 +7432,7 @@ fn drive_on<'scope>(
                 let line = step_line(fallback.as_ref().map(|(to, _)| to), cfg, &mut labelled_step);
                 dctx.observer.step_end(true, line);
                 kept = first.filter(|_| more).map(Running::promise);
+                still_owed = more && kept.is_none();
                 continue;
             }
         }
@@ -7701,6 +7704,7 @@ fn drive_on<'scope>(
         if sent {
             first_word.record(deps, cfg, reached);
             kept = kept.map(Running::promise);
+            still_owed |= more && kept.is_none();
         }
         answer_ended(if sent {
             crate::Reached::Message
