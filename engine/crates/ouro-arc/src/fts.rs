@@ -1972,10 +1972,10 @@ fn worded_recall(
             });
         }
     }
-    let mut shown_words = query_words(query);
-    for offered in also {
-        shown_words.extend(extract_alnum_tokens(&offered.to_lowercase()));
-    }
+    let sought = query_words(query);
+    let offered: Vec<String> = (also.iter())
+        .flat_map(|offered| extract_alnum_tokens(&offered.to_lowercase()))
+        .collect();
 
     let hit_of = |found: &Match, found_as: FoundAs| -> Result<Option<MemoryHit>> {
         let (Some(line), Some(text)) = (
@@ -2006,7 +2006,8 @@ fn worded_recall(
         hit.snippet = alarm
             .and_then(|alarm| lines::position(&whole, alarm))
             .map(|at| around(&whole, at))
-            .or_else(|| around_match(&whole, &shown_words))
+            .or_else(|| around_match(&whole, &sought))
+            .or_else(|| around_match(&whole, &offered))
             .unwrap_or_else(|| clean_snippet(&whole, "", &text.title));
         if let Some(above) = found.above.and_then(|at| lines.get(at)) {
             let above = whole_words(above.text, MAX_ABOVE_CHARS);

@@ -590,15 +590,22 @@ impl MemoryTools {
         public: &kept_words::Public,
         cancel: &CancelToken,
     ) -> Result<Result<Picked, String>, String> {
-        let mut found = self
-            .store
-            .recall_candidates(query, also, options, keep)
-            .map_err(|e| e.to_string())?;
-        public.join(&mut found);
         let message = self.steering.as_ref().and_then(|s| s.asked());
         // A picture may come without words.
         let message = message.filter(|said| !said.trim().is_empty());
-        let message = message.map(|said| last(&self.redactor.redact(&said), MESSAGE));
+        // A secret is hidden however it was wrapped, and before the cut, which could leave half.
+        let message = message.map(|said| match self.redactor.masked(&said, false) {
+            Some(masked) => self.redactor.marked(&last(&masked, MESSAGE)),
+            None => last(&said, MESSAGE),
+        });
+        // The message often names what the search doesn't, and a note nobody finds can't be picked.
+        let mut words = also.to_vec();
+        words.extend(message.clone());
+        let mut found = self
+            .store
+            .recall_candidates(query, &words, options, keep)
+            .map_err(|e| e.to_string())?;
+        public.join(&mut found);
         Ok(reader.pick(
             &Asked {
                 query: &self.redactor.redact(query),
