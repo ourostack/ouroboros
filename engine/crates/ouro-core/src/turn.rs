@@ -123,6 +123,8 @@ pub struct TurnConfig {
     pub trust: Trust,
     /// Who approved the call this turn resumes with. Only that call runs with their trust.
     pub approver: Option<Trust>,
+    /// Whether that answer came before its approval ran out, however late this turn is.
+    pub answered_in_time: bool,
     /// The turn whose approval this one answers, when it goes on with that turn's work.
     pub goes_on: Option<crate::effort::GoesOn>,
     pub approval_ttl_ms: u64,
@@ -242,6 +244,7 @@ impl TurnConfig {
             effort: None,
             trust: Trust::Friend,
             approver: None,
+            answered_in_time: false,
             goes_on: None,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
@@ -1251,7 +1254,9 @@ pub fn resume_turn_durable_with_liveness(
     };
     let now_ms = deps.clock.now_ms();
     if checkpoint.stage.is_expiring()
-        || (checkpoint.stage.is_pending() && now_ms >= checkpoint.expires_at_ms)
+        || (checkpoint.stage.is_pending()
+            && !cfg.answered_in_time
+            && now_ms >= checkpoint.expires_at_ms)
     {
         if checkpoint.session_id != cfg.session_id {
             return ResumeReport::failed(

@@ -5,3 +5,4 @@
 - A job whose request couldn't be confirmed as delivered used to sit for up to a minute after you answered it. It now goes on right away.
 - What you write after your yes counts too, while the job can't go on yet. "Wait, don't" used to be missed when the job was busy or its model was down.
 - A job's approved step doesn't run when something sent in the chat since isn't all in front of the agent, such as words it couldn't be shown or a document or video, in any of the chat's threads and wherever the yes was given.
+- A yes given in time to a job's request now counts however long the agent takes to read what was said since, or the job takes to go on. If the agent never gets to read it, the step doesn't run, the chat hears that, and the job can ask again.

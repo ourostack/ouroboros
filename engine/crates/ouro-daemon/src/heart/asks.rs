@@ -382,11 +382,11 @@ pub(super) fn ran_out(
 fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
     let approved = match &cp.stage {
         ApprovalStage::Executing { approved: true, .. } => return WaitsFor::Call,
-        ApprovalStage::Pending if cp.expires_at_ms > now => {
-            let answer = answer_in(arc, &cp.id).unwrap_or_default();
+        ApprovalStage::Pending => match answer_in(arc, &cp.id).unwrap_or_default() {
             // One its chat has yet to let run may not run at all.
-            answer.map(|a| a.approved && a.held_for(arc, &cp.id).is_ok_and(|held| held.is_none()))
-        }
+            Some(a) => Some(a.approved && a.held_for(arc, &cp.id).is_ok_and(|held| held.is_none())),
+            None => (cp.expires_at_ms <= now).then_some(false),
+        },
         _ => Some(false),
     };
     match approved {
@@ -624,10 +624,17 @@ fn never_ran(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
     ))
 }
 
-/// Whether an answer that came in time found its call dropped before it ran.
-fn found_dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
-    let how = arc.approval_disposition(checkpoint_id);
-    Ok(how.map_err(|e| e.to_string())? == Some(ApprovalDisposition::Cancelled))
+/// Whether the turn that was to say if a yes still goes came to an end of its own. `None` while it
+/// can still say.
+fn looked(arc: &ArcStore, turn: &str) -> Result<Option<bool>, String> {
+    use ouro_arc::TurnStatus::{Completed, Pending, Running};
+    let at = arc.turn_attempt(turn).map_err(|e| e.to_string())?;
+    let refused = arc.turn_refused(turn).map_err(|e| e.to_string())?;
+    Ok(match at {
+        Some(at) if matches!(at.status, Pending | Running) => None,
+        Some(at) => Some(at.status == Completed && at.last_error.is_none() && !refused),
+        None => Some(false),
+    })
 }
 
 /// Puts `text` in a chat for the turn there, which decides what to say. `false` with nobody there
@@ -735,7 +742,8 @@ pub(crate) fn ask_for_yes(
             "no job waits for a yes on `{id}` in this chat; use the `request` you were given here"
         ));
     };
-    if !cp.stage.is_pending() || cp.expires_at_ms <= now || cancelled(arc, &cp.session_id) {
+    let ran_out = cp.expires_at_ms <= now && !is_answered(arc, id);
+    if !cp.stage.is_pending() || ran_out || cancelled(arc, &cp.session_id) {
         return Err("that job no longer waits for it, so there is nothing to ask".into());
     }
     let is_all_here = |yes: Option<&str>| -> Result<bool, String> {
@@ -911,6 +919,8 @@ fn step(
         Due::Waiting(cp) => cp,
         Due::Owed(id) | Due::Untold(id) => return go_on(daemon, arc, lanes, &host, id),
     };
+    // Before the answer is read, so that none can still come once it has run out.
+    let now = daemon.clock().now_ms();
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
     // What it did is recorded, so a call cut short after its yes needs no more of it.
@@ -929,10 +939,20 @@ fn step(
         }
         return dropped(arc, &cp.id);
     }
+    let given_up = now >= cp.expires_at_ms.saturating_add(STILL_WANTED_MS);
+    if pending && answer.is_none() && cp.expires_at_ms <= now && !given_up {
+        // The daemon may have stopped before it kept an answer, which the message's turn brings back.
+        if let Some(ask) = host.asked(&cp.id)? {
+            let (transport, chat) = host.goes_to(&ask.sense, &ask.conversation);
+            let owed = arc.unsettled_turns_noting(&transport, &chat, "$.ask.answers[0]");
+            if (owed.map_err(|e| e.to_string())?.iter()).any(|(_, id)| *id == cp.id) {
+                return Ok(());
+            }
+        }
+    }
     let mut unasked = false;
     if pending && answer.is_none() {
         let (title, sense, chat) = question_chat(arc, Some(&host), cp).ok_or("its job is gone")?;
-        let now = daemon.clock().now_ms();
         let asked = host.asked(&cp.id)?;
         unasked = cp.expires_at_ms > now
             && match &asked {
@@ -969,17 +989,21 @@ fn step(
     }
     // More was said since they were asked, so the chat's turn says whether it still goes.
     let held = match &answer {
-        Some(answer) if pending && cp.expires_at_ms > daemon.clock().now_ms() => {
-            answer.held_for(arc, &cp.id)?
-        }
+        Some(answer) if pending => answer.held_for(arc, &cp.id)?,
         _ => None,
     };
     if let Some(turn) = held {
         let ask = host.asked(&cp.id)?.ok_or("its request is gone")?;
-        let over = host.turn_is_over(turn).map_err(|e| e.to_string())?;
-        if over != Some(true)
-            || !chat_rests(daemon, arc, &host, (&ask.sense, &ask.conversation), cp)?
-        {
+        let at = (&*ask.sense, &*ask.conversation);
+        // A chat whose sense is gone never looks, so only a turn that runs is waited for by then.
+        let over = match given_up {
+            true => {
+                let (transport, chat) = host.goes_to(at.0, at.1);
+                !daemon.is_session_taken(&format!("{transport}:{chat}"))
+            }
+            false => looked(arc, turn)?.is_some() && chat_rests(daemon, arc, &host, at, cp)?,
+        };
+        if !over {
             return Ok(());
         }
     }
@@ -1002,7 +1026,7 @@ fn step(
             Some(_) => ApprovalDisposition::Cancelled,
             None => ApprovalDisposition::Expired,
         };
-        return match retire(arc, &cp.id, how)? {
+        return match retire(daemon, arc, &cp.id, how)? {
             true => go_on(daemon, arc, lanes, &host, &cp.id),
             false => Err("its approval was just used".into()),
         };
@@ -1022,7 +1046,7 @@ fn step(
         // Another turn ran in its session since it asked, so the call can't run however often this
         // is tried.
         Err(DaemonError::Turn(TurnError::NotResumable(why))) if pending => {
-            if !retire(arc, &cp.id, ApprovalDisposition::Cancelled)? {
+            if !retire(daemon, arc, &cp.id, ApprovalDisposition::Cancelled)? {
                 return Err(Again::Slower(daemon.redactor().redact(&why)));
             }
             return go_on(daemon, arc, lanes, &host, &cp.id);
@@ -1087,8 +1111,19 @@ fn tell_if_refused(
     Ok(())
 }
 
-/// Ends the approval `checkpoint_id` as `how`. `false` when it was used or held first.
-fn retire(arc: &ArcStore, checkpoint_id: &str, how: ApprovalDisposition) -> Result<bool, String> {
+/// Whether the job behind `checkpoint_id` is owed a turn about what came of its request.
+pub(crate) fn is_owed(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, String> {
+    marked(arc, &format!("{OWED}{checkpoint_id}"))
+}
+
+/// Ends the approval `checkpoint_id` as `how`, once its session has what else its step did, which
+/// only the approval holds. `false` when it was used or held first.
+fn retire(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    checkpoint_id: &str,
+    how: ApprovalDisposition,
+) -> Result<bool, String> {
     let now = arc.get_approval_with_generation(checkpoint_id);
     let open = now
         .map_err(|e| e.to_string())?
@@ -1096,6 +1131,15 @@ fn retire(arc: &ArcStore, checkpoint_id: &str, how: ApprovalDisposition) -> Resu
     let Some(now) = open else {
         return Ok(false);
     };
+    let cp = &now.checkpoint;
+    if !cp.completed.is_empty() {
+        let saved = daemon.load_history_with_generation(&cp.session_id);
+        let saved = saved.map_err(|e| e.to_string())?;
+        let whole = resume::with_cut_step(&saved.messages, cp);
+        daemon
+            .save_history_cas(&cp.session_id, &whole, saved.generation, None)
+            .map_err(|e| e.to_string())?;
+    }
     arc.retire_approval_if_generation_with_disposition(checkpoint_id, now.generation, how)
         .map_err(|e| e.to_string())
 }
@@ -1168,34 +1212,52 @@ fn go_on(
                  again if it ran or may have."
             )
         }
-        Some(answer) if found_dropped(arc, checkpoint_id)? => match answer.approved {
-            true if answer.held_for(arc, checkpoint_id)?.is_some() => format!(
+        Some(answer) => match answer.held_for(arc, checkpoint_id)? {
+            Some(turn) if looked(arc, turn)? != Some(true) => {
+                let text = format!(
+                    "They approved {what} in time, but the turn that was to read what was said \
+                     here since never came to an answer, so it didn't run. Tell them. The job \
+                     that asked hears it too, and can ask them again."
+                );
+                let place = (&*ask.sense, &*ask.conversation);
+                let from = (&*ask.session, ask.asker_trust);
+                let key = (&*format!("ask_unchecked:{checkpoint_id}"), false);
+                if !tell_chat(daemon, host, place, from, key, &text).map_err(Again::Slower)? {
+                    emit(daemon, "ask_untold", checkpoint_id, "nobody is known there");
+                }
+                format!(
+                    "[A person approved {what} in time, but more was said in their chat since, and \
+                     the chat you work for couldn't check whether it still goes, so it didn't \
+                     run.]\nGo on with the job from there. If it still needs that, ask for it \
+                     again."
+                )
+            }
+            Some(_) => format!(
                 "[A person approved {what} as it was put to them, but more was said in their chat \
                  since, and the chat you work for held it back, so it didn't run.]\nIf you were told what \
                  changed, go on from that, and ask again for what is wanted now. Otherwise finish \
                  the job without it. {} what is left undone.",
                 tell(arc, job),
             ),
-            true => format!(
+            None if answer.approved => format!(
                 "[A person approved {what}, but it didn't run: this session had moved on by \
                  then.]\nGo on with the job from there. If it still needs that, ask for it again."
             ),
-            false => format!(
+            None => format!(
                 "[A person denied {what}, so it didn't run.]\nFinish the job without it. Don't ask \
                  for it again."
             ),
         },
-        answer => {
-            let why = match (answer, ask.is_out(arc)?) {
-                (Some(_), _) => "The answer came too late to use",
-                (None, true) => "Nobody answered in time",
-                (None, false) if ask.text.is_empty() || !ask.unasked && ask.is_lost(arc)? => {
+        None => {
+            let why = match ask.is_out(arc)? {
+                true => "Nobody answered in time",
+                false if ask.text.is_empty() || !ask.unasked && ask.is_lost(arc)? => {
                     "The request couldn't be shown whole in the chat"
                 }
-                (None, false) if host.is_heard(&facts_key(checkpoint_id)).unwrap_or(false) => {
+                false if host.is_heard(&facts_key(checkpoint_id)).unwrap_or(false) => {
                     "The chat you work for ended its turn without asking anybody"
                 }
-                (None, false) => "Nobody was asked in time",
+                false => "Nobody was asked in time",
             };
             format!(
                 "[{why}, so {what} didn't run.]\nFinish the job without it. Don't ask for it again \

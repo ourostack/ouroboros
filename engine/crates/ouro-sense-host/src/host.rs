@@ -3183,7 +3183,7 @@ impl Host {
     }
 
     /// Whether the turn `key` is over, refused or not. `None` when there is none.
-    pub fn turn_is_over(&self, key: &str) -> ouro_arc::Result<Option<bool>> {
+    fn turn_is_over(&self, key: &str) -> ouro_arc::Result<Option<bool>> {
         let Some(turn) = self.inner.store.turn_attempt(key)? else {
             return Ok(None);
         };

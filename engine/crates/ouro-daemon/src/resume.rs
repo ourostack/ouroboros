@@ -642,20 +642,21 @@ pub(crate) fn asked_at(history: &[Message], waiting: &ApprovalCheckpoint) -> Opt
 /// its history. So the step that asked moves there once it is answered, behind a note that opens
 /// its turn again, and the turn reads what was said meanwhile. Only the copy in memory changes:
 /// the turn saves it when it takes the answer up, and a crash before that starts over from here.
-/// `trust` is for a turn whose opening is no longer on record. `unsaved` gives what was said in the
-/// chat meanwhile that its history couldn't take yet.
+/// `trust` is for a turn whose opening is no longer on record. `ran_out` says that the time to answer
+/// passed without one. `unsaved` gives what was said in the chat meanwhile that its history couldn't
+/// take yet.
 pub(crate) fn bring_back(
     history: &mut Vec<Message>,
     waiting: &ApprovalCheckpoint,
     trust: Trust,
-    now_ms: u64,
+    ran_out: bool,
     unsaved: impl FnOnce(&[Message]) -> Result<Vec<Message>, String>,
 ) -> Result<(), String> {
     let expires = matches!(
         waiting.stage,
         ApprovalStage::Pending | ApprovalStage::Expiring { .. }
     );
-    if expires && now_ms >= waiting.expires_at_ms {
+    if expires && ran_out {
         // An expired call is settled where it is.
         return Ok(());
     }
@@ -1340,7 +1341,8 @@ mod tests {
     }
 
     fn back(history: &mut Vec<Message>, waiting: &ApprovalCheckpoint, trust: Trust, now: u64) {
-        bring_back(history, waiting, trust, now, |_| Ok(Vec::new())).unwrap();
+        let ran_out = now >= waiting.expires_at_ms;
+        bring_back(history, waiting, trust, ran_out, |_| Ok(Vec::new())).unwrap();
     }
 
     #[test]

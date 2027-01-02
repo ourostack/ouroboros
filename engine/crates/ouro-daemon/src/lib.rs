@@ -11015,6 +11015,18 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
+        // A chat's answer is only kept while it can be given, so the clock no longer ends its call.
+        // Another answer, or a yes its chat still has to check, was not given in time by that.
+        let id = &answer.checkpoint_id;
+        let in_time = match ouro_sense_host::host::answer_in(&shared.arc, id).and_then(|kept| {
+            let same = kept.filter(|kept| kept.approved == answer.approved);
+            same.map_or(Ok(false), |kept| {
+                Ok(kept.held_for(&shared.arc, id)?.is_none())
+            })
+        }) {
+            Ok(in_time) => in_time,
+            Err(error) => return early_err(DaemonError::ControlApi(error)),
+        };
         // Whoever approved the call, the turn is still the asker's and sees what they may.
         let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
         let req = &TurnRequest {
@@ -11037,8 +11049,23 @@ impl Daemon {
                 brought = !since.is_empty();
                 Ok(since)
             };
-            let now = self.clock.now_ms();
-            if let Err(e) = resume::bring_back(&mut history, waiting, req.trust, now, unsaved) {
+            let ran_out = !in_time && self.clock.now_ms() >= waiting.expires_at_ms;
+            // Only the scheduler ends a job's request, which it first notes as owed to the job: its
+            // chat may still have an answer given in time.
+            if ran_out && waiting.stage.is_pending() {
+                let asked = ouro_sense_host::host::asked_in(&shared.arc, id);
+                match asked
+                    .and_then(|ask| Ok(ask.is_some() && !heart::asks::is_owed(&shared.arc, id)?))
+                {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return early_err(TurnError::Approval(ApprovalError::Expired).into());
+                    }
+                    Err(error) => return early_err(DaemonError::ControlApi(error)),
+                }
+            }
+            let trust = req.trust;
+            if let Err(e) = resume::bring_back(&mut history, waiting, trust, ran_out, unsaved) {
                 return early_err(TurnError::HistoryPersist(e).into());
             }
         }
@@ -11115,6 +11142,7 @@ impl Daemon {
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
+        cfg.answered_in_time = in_time;
         // Who else is in a group is known only when the approval came from it.
         let applies = (!first_look && (!group || req.group.is_some()))
             .then(|| self.applies(req, view.whole, friend.as_deref(), &shared.arc))

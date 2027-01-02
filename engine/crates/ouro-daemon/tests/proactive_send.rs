@@ -205,6 +205,9 @@ const BROKEN: &str = "Only if they have a terrace.";
 /// How a turn is shown what it would have missed.
 const MEANWHILE: &str = "wrote this in the chat meanwhile";
 
+/// How a turn that looks at a yes is told to let it run.
+const STILL_GOES: &str = "call `ask_for_yes` with `still_goes` true and `request` \"";
+
 /// What a chat's turn does with a request for a yes that is brought to it.
 #[derive(Clone, Copy)]
 enum Brought {
@@ -218,6 +221,10 @@ enum Brought {
     Refuses,
     /// Asks for it, and holds it back once more was said.
     HoldsBack,
+    /// Asks for it, and once more was said, takes until [`SeeingModel::release`] to let it run.
+    LooksLong,
+    /// Asks for it, and once more was said, never comes to an answer about it.
+    NeverLooks,
 }
 
 /// The synthetic model, keeping every request it is sent.
@@ -283,10 +290,12 @@ impl ModelExecutor for SeeingModel {
         if let Some(model) = self.after_hold.lock().unwrap().as_ref() {
             return model.complete(request, cancel);
         }
-        let held = request
-            .messages
-            .last()
-            .is_some_and(|m| m.role == Role::User && said(&m.text()).contains(HOLD));
+        let brought = *self.brought.lock().unwrap();
+        let looks_long = matches!(brought, Some(Brought::LooksLong));
+        let held = request.messages.last().is_some_and(|m| {
+            m.role == Role::User
+                && (said(&m.text()).contains(HOLD) || looks_long && m.text().contains(STILL_GOES))
+        });
         if held {
             let mut hold = self.hold.lock().unwrap();
             hold.waiting = true;
@@ -324,7 +333,6 @@ impl ModelExecutor for SeeingModel {
             let stop = ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn);
             return Ok(Box::new([Ok(says), Ok(stop)].into_iter()));
         }
-        let brought = self.brought.lock().unwrap();
         let brought = brought.unwrap_or(Brought::Asks("NO_REPLY"));
         if let Some(events) = answers_brought(request, brought)? {
             return Ok(Box::new(events.into_iter().map(Ok)));
@@ -380,8 +388,10 @@ fn answers_brought(
     let text = last.text();
     let ids = text.split("call `ask_for_yes` with `request` \"").skip(1);
     let ids: Vec<_> = ids.filter_map(|rest| rest.split('"').next()).collect();
-    let goes = "call `ask_for_yes` with `still_goes` true and `request` \"";
-    if let Some(rest) = text.split(goes).nth(1) {
+    if let Some(rest) = text.split(STILL_GOES).nth(1) {
+        if matches!(brought, Brought::NeverLooks) {
+            return Err(ModelError::Invalid("no answer today".into()));
+        }
         if matches!(brought, Brought::HoldsBack) {
             return says("Not at that price.");
         }
@@ -392,7 +402,7 @@ fn answers_brought(
         ]));
     }
     let brought = match brought {
-        Brought::HoldsBack => Brought::Asks("NO_REPLY"),
+        Brought::HoldsBack | Brought::LooksLong | Brought::NeverLooks => Brought::Asks("NO_REPLY"),
         other => other,
     };
     match brought {
@@ -453,10 +463,14 @@ impl ToolExecutor for Book {
             ToolDescriptor::new("book", "Book a table.", json!({"type": "object"}))
                 .with_effect(Effect::Consequential, true)
                 .in_chat(),
+            ToolDescriptor::new("menu", "Read the menu.", json!({"type": "object"})),
         ]
     }
 
-    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        if call.name == "menu" {
+            return ToolOutcome::ok("soup and bread");
+        }
         assert!(ctx.approved);
         ToolOutcome::ok("booked")
     }
@@ -3724,8 +3738,9 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
 }
 
 /// Runs a job that books a table, and answers with what came of the call, but first fails that
-/// answer as often as it is told to. The job `last` first cancels its own later runs, and the job
-/// `party` books with more words than one message shows.
+/// answer as often as it is told to. The job `last` first cancels its own later runs, the job
+/// `party` books with more words than one message shows, and `supper` reads the menu in the same
+/// step.
 struct Booker(Arc<AtomicUsize>);
 
 impl ModelExecutor for Booker {
@@ -3776,6 +3791,15 @@ impl ModelExecutor for Booker {
                 .is_ok()
         {
             return Err(ModelError::Invalid("no answer today".into()));
+        }
+        let reads = (request.messages.iter()).any(|m| m.text().contains("Book supper"));
+        if reads && results == 0 && !came_of_it {
+            let events = [
+                ModelEvent::Block(Block::tool_use("menu-1", "menu", json!({}))),
+                ModelEvent::Block(Block::tool_use("book-1", "book", what)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
         }
         let events = match came_of_it {
             false if ends_itself && results == 0 => [
@@ -3943,6 +3967,13 @@ impl World {
         history.into_iter().map(|(_, text)| text + "\n").collect()
     }
 
+    /// How often the call the job `id` asked about ran.
+    fn ran(&self, id: &str) -> usize {
+        let store = self.daemon.arc_store().unwrap();
+        let kept = store.session_history_blob(&format!("scheduled:{id}"));
+        kept.unwrap().unwrap().matches("\"booked\"").count()
+    }
+
     fn in_store(&self, sql: &str) {
         let store = rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root)).unwrap();
         store.execute_batch(sql).unwrap();
@@ -4000,7 +4031,7 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
 }
 
 /// Whoever gave the answer hears once, in that chat, that the job stopped, and whether the call ran:
-/// after a yes, a no and an answer that came too late.
+/// after a yes, a no and a yes its job could only use once the request had run out.
 #[test]
 fn a_job_refused_after_its_answer_is_told_of_where_it_was_answered() {
     let ran = "Finished in that turn: `book` (1)";
@@ -4008,7 +4039,7 @@ fn a_job_refused_after_its_answer_is_told_of_where_it_was_answered() {
     for (answer, late, did) in [
         ("approve", false, ran),
         ("deny", false, none),
-        ("approve", true, none),
+        ("approve", true, ran),
     ] {
         let (world, clock, scheduler) = waiting_jobs(&["the refused table"]);
         world.ari_says(answer);
@@ -4345,9 +4376,213 @@ fn a_yes_after_more_talk_waits_for_the_turn_that_reads_it() {
     );
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
-    assert_eq!(world.waiting(), 0);
+    assert_eq!(
+        world.waiting(),
+        1,
+        "its turn hasn't said, however late it is"
+    );
+}
+
+/// The yes came in time, so how long the chat takes to look at it doesn't lose it.
+#[test]
+fn a_yes_given_in_time_outlasts_the_request_while_its_chat_looks() {
+    for objects in [false, true] {
+        let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+        world.ari_says("Nice weather.");
+        *world.model.brought.lock().unwrap() = Some(Brought::LooksLong);
+        clock.advance(14 * 60 * 1000);
+        assert!(world.deliver_from(FAMILY_PHONE, "ari", &world.numbered("approve 101")));
+        world.model.wait_until_held();
+        clock.advance(2 * 60 * 1000);
+        scheduler.tick();
+        assert_eq!(world.waiting(), 1, "the chat still looks");
+        if objects {
+            assert!(world.deliver_from(FAMILY_PHONE, "ari", "Stop, they have closed."));
+        }
+        world.model.release();
+        world.idle();
+        // As after a restart: only what is saved says how far it came.
+        for _ in 0..3 {
+            world.goes_on();
+        }
+        let job = world.job_said("dinner");
+        assert_eq!(world.ran("dinner"), usize::from(!objects), "{job}");
+        assert_eq!(job.contains("held it back"), objects, "{job}");
+        assert_eq!(world.waiting(), 0);
+    }
+}
+
+/// A look that never comes to an answer runs nothing, and both hear why.
+#[test]
+fn a_yes_nobody_could_look_at_runs_nothing_and_is_asked_for_afresh() {
+    for late in [false, true] {
+        let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+        world.ari_says("Hold on.");
+        *world.model.brought.lock().unwrap() = Some(Brought::NeverLooks);
+        assert!(world.deliver_from(FAMILY_PHONE, "ari", &world.numbered("approve 101")));
+        world.idle();
+        if late {
+            clock.advance(16 * 60 * 1000);
+        }
+        *world.model.brought.lock().unwrap() = None;
+        for _ in 0..3 {
+            scheduler.tick();
+            world.idle();
+        }
+        let job = world.job_said("dinner");
+        assert_eq!(world.ran("dinner"), 0, "{job}");
+        assert!(job.contains("approved the request"), "{job}");
+        assert!(job.contains("in time"), "{job}");
+        assert!(job.contains("ask for it again"), "{job}");
+        assert!(!job.contains("held it back"), "{job}");
+        assert_eq!(world.waiting(), 0);
+        let requests = world.model.requests.lock().unwrap();
+        let told = (requests.iter())
+            .filter(|r| {
+                r.messages
+                    .last()
+                    .is_some_and(|m| m.text().contains("so it didn't run"))
+            })
+            .filter(|r| r.messages.iter().any(|m| m.text().contains("Hold on.")))
+            .count();
+        assert_eq!(told, 1, "their chat hears it once");
+    }
+}
+
+/// Only the answer that came in time outlasts the request, and only once its chat lets it.
+#[test]
+fn a_late_approval_from_elsewhere_rides_on_no_answer_given_in_time() {
+    for answer in ["approve 101", "deny 101"] {
+        let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+        world.ari_says("Hold on.");
+        *world.model.brought.lock().unwrap() = Some(Brought::NeverLooks);
+        assert!(world.deliver_from(FAMILY_PHONE, "ari", &world.numbered(answer)));
+        world.idle();
+        clock.advance(16 * 60 * 1000);
+        let store = world.daemon.arc_store().unwrap();
+        let cp = store.list_approvals(None).unwrap().remove(0);
+        let late = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: cp.id,
+            digest: cp.digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let model: Arc<dyn ModelExecutor> = world.model.clone();
+        let ran = (world.daemon).decide_approval_arc(&late, None, LaneName::Inner, model);
+        assert!(ran.is_err(), "{answer}");
+        *world.model.brought.lock().unwrap() = None;
+        for _ in 0..3 {
+            scheduler.tick();
+            world.idle();
+        }
+        let job = world.job_said("dinner");
+        assert_eq!(world.ran("dinner"), 0, "{answer}: {job}");
+        let heard = match answer {
+            "deny 101" => "denied by the approver",
+            _ => "couldn't check",
+        };
+        let kept = store.session_history_blob("scheduled:dinner").unwrap();
+        assert!(kept.unwrap().contains(heard), "{answer}: {job}");
+    }
+}
+
+/// Only the request holds what its step had done by then, so that is saved before it ends.
+#[test]
+fn a_job_keeps_what_else_its_step_did_when_its_call_never_runs() {
+    for (does, ends) in [
+        (Brought::Asks("NO_REPLY"), "Nobody answered in time"),
+        (Brought::Says("NO_REPLY"), "without asking anybody"),
+        (Brought::HoldsBack, "held it back"),
+    ] {
+        let (world, clock) = World::at_send_time();
+        let held = matches!(does, Brought::HoldsBack);
+        *world.model.brought.lock().unwrap() = Some(does);
+        let scheduler = jobs_made_in("imessage:ari", &["supper"], &world, &clock, Arc::default());
+        if held {
+            world.outbox.wait_for(1);
+            world.ari_says("Hold on.");
+            world.ari_says("approve 101");
+        }
+        if ends == "Nobody answered in time" {
+            clock.advance(16 * 60 * 1000);
+        }
+        for _ in 0..3 {
+            scheduler.tick();
+            world.idle();
+        }
+        let job = world.job_said("supper");
+        assert!(job.contains(ends), "{ends}: {job}");
+        let store = world.daemon.arc_store().unwrap();
+        let kept = store.session_history_blob("scheduled:supper").unwrap();
+        let kept = kept.unwrap();
+        assert_eq!(kept.matches("soup and bread").count(), 1, "{ends}: {kept}");
+        assert_eq!(world.ran("supper"), 0, "{ends}");
+    }
+}
+
+/// The daemon stopped with the yes in the journal and before it was kept as the answer.
+#[test]
+fn a_yes_only_the_journal_has_still_came_in_time() {
+    let (mut world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    world.in_store(
+        "CREATE TRIGGER cut BEFORE INSERT ON side_effect_payloads \
+         WHEN NEW.idempotency_key LIKE '%answer%' BEGIN SELECT RAISE(ABORT, 'cut off'); END",
+    );
+    world.ari_says("approve 101");
+    world.in_store(
+        "DROP TRIGGER cut; UPDATE turn_attempts SET status = 'pending' WHERE inbound_key = \
+         (SELECT idempotency_key FROM inbound_journal \
+          WHERE json_extract(payload, '$.ask.answers[0]') IS NOT NULL)",
+    );
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("came too late to use"), "{job}");
+    assert!(!job.contains("didn't run"), "{job}");
+    world.plugin.take().unwrap().shutdown();
+    let host = world.daemon.sense_host().unwrap();
+    while host.is_connected("imessage") {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, token) = ensure_sense_token(&world.root, "imessage").unwrap();
+    world.plugin = Some(connect(&host, "imessage", &token, world.outbox.clone()));
+    for _ in 0..3 {
+        world.idle();
+        scheduler.tick();
+    }
+    assert_eq!(world.ran("dinner"), 1, "{}", world.job_said("dinner"));
+}
+
+/// A look its chat can't take for a day is given up like a request nobody could be asked.
+#[test]
+fn a_yes_whose_chat_went_away_for_good_is_given_up() {
+    for left in ["pending", "running"] {
+        let (mut world, clock, scheduler) = waiting_jobs(&["dinner"]);
+        world.ari_says("Hold on.");
+        *world.model.brought.lock().unwrap() = Some(Brought::NeverLooks);
+        assert!(world.deliver_from(FAMILY_PHONE, "ari", &world.numbered("approve 101")));
+        world.idle();
+        world.plugin.take().unwrap().shutdown();
+        let host = world.daemon.sense_host().unwrap();
+        while host.is_connected("imessage") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        world.in_store(&format!(
+            "UPDATE turn_attempts SET status = '{left}', last_error = 'its sense is gone' \
+             WHERE inbound_key = (SELECT json_extract(payload, '$.turn') FROM side_effect_payloads \
+              WHERE idempotency_key LIKE 'decisions:ask_answer:%')",
+        ));
+        clock.advance(60 * 60 * 1000);
+        scheduler.tick();
+        let job = world.job_said("dinner");
+        assert!(!job.contains("didn't run"), "the chat may come back: {job}");
+        clock.advance(24 * 60 * 60 * 1000);
+        for _ in 0..3 {
+            scheduler.tick();
+        }
+        let job = world.job_said("dinner");
+        assert_eq!(world.ran("dinner"), 0);
+        assert!(job.contains("couldn't check"), "{job}");
+    }
 }
 
 /// A yes that comes while a turn runs gets one of its own, which is told who objected.
@@ -4516,18 +4751,28 @@ fn who_asked_can_deny_a_numbered_request_they_may_not_approve() {
     assert!(shown.contains("[This denied the request"), "{shown}");
 }
 
+/// The scheduler can only get to it after the request would have run out.
 #[test]
-fn an_answer_too_late_to_use_is_not_taken_for_a_call_that_ran() {
+fn a_yes_given_in_time_runs_however_late_the_job_goes_on() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
     world.ari_says("approve 101");
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
+    scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(
-        job.contains("The answer came too late to use, so the request"),
-        "{job}"
-    );
-    assert!(!job.contains("A person approved"), "{job}");
+    assert_eq!(world.ran("dinner"), 1, "{job}");
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_yes_given_after_the_request_ran_out_approves_nothing() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    clock.advance(16 * 60 * 1000);
+    world.ari_says("approve 101");
+    scheduler.tick();
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody answered in time"), "{job}");
+    assert_eq!(world.ran("dinner"), 0, "{job}");
 }
 
 #[test]
@@ -5379,7 +5624,7 @@ impl HandedOff {
 
     /// How often the call it asked about ran.
     fn ran(&self) -> usize {
-        self.kept().matches("\"booked\"").count()
+        self.world.ran(&self.id)
     }
 }
 
@@ -6592,11 +6837,9 @@ impl ModelExecutor for Recorder {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         use ouro_core::{ContentBlock as Block, ModelEvent, StopReason, Usage};
         if crate::boot::is_still_asked(request) {
-            let runs = [
-                ModelEvent::Block(Block::text("RUN")),
-                ModelEvent::Stop(StopReason::EndTurn),
-            ];
-            return Ok(Box::new(runs.into_iter().map(Ok)));
+            let goes = ModelEvent::Block(Block::text("RUN"));
+            let events = [goes, ModelEvent::Stop(StopReason::EndTurn)];
+            return Ok(Box::new(events.into_iter().map(Ok)));
         }
         let nth = {
             let mut asked = self.asked.lock().unwrap();
@@ -6691,7 +6934,10 @@ impl World {
             .collect();
         let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root)).unwrap();
         let mut rows = db
-            .prepare("SELECT payload FROM inbound_journal WHERE idempotency_key LIKE '%:refused:%'")
+            .prepare(
+                "SELECT payload FROM inbound_journal WHERE idempotency_key LIKE '%:refused:%' \
+                      OR idempotency_key LIKE '%ask_stopped:%'",
+            )
             .unwrap();
         let refused = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
         notices.extend(refused.map(|row| row.unwrap()));
@@ -6830,7 +7076,7 @@ fn a_job_refused_after_an_earlier_yes_says_that_call_may_have_run() {
         scheduler.tick();
         scheduler.tick();
         assert_eq!(world.waiting(), 1, "it asked for a second table");
-        world.outbox.wait_for(3);
+        world.idle();
         world.answers(&clock, last);
         scheduler.tick();
         let told = world.told_it_stopped();
@@ -7042,8 +7288,8 @@ fn a_stopped_job_whose_chat_cant_be_told_yet_keeps_no_history() {
     let (world, clock, scheduler) = World::with_dinner(&model);
     world.answers(&clock, Some("approve 101"));
     world.sql(
-        "CREATE TRIGGER unsent BEFORE INSERT ON side_effect_journal \
-         WHEN NEW.idempotency_key LIKE 'ask_stopped:%' \
+        "CREATE TRIGGER unsent BEFORE INSERT ON inbound_journal \
+         WHEN NEW.idempotency_key LIKE '%ask_stopped:%' \
          BEGIN SELECT RAISE(ABORT, 'the sense is off'); END",
     );
     for _ in 0..14 {
