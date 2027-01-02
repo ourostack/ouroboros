@@ -1306,6 +1306,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
+            .for_nothing()
             .with_outside("a file"),
             changes_files(ToolDescriptor::new(
                 "write_file",
@@ -1355,6 +1356,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
+            .for_nothing()
             .with_outside("file names"),
             ToolDescriptor::new(
                 "grep",
@@ -1373,6 +1375,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
+            .for_nothing()
             .with_outside("files"),
         ]
     }

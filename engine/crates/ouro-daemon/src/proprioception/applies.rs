@@ -512,8 +512,9 @@ impl Applies {
     }
 }
 
-impl Remind for Applies {
-    fn before(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Option<String> {
+impl Applies {
+    /// The remarks about `call` that `seen` lacks.
+    fn unseen(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Vec<Kept> {
         let mut kept = self.kept();
         // Its words narrow it: a remark about one use of a shell isn't about them all.
         let input = words_in(&call.input).to_lowercase();
@@ -523,6 +524,17 @@ impl Remind for Applies {
                 && (words.is_empty() || words.iter().any(|w| turned_up(&input, w).is_some()))
                 && !shown(seen, &k.mark())
         });
+        kept
+    }
+}
+
+impl Remind for Applies {
+    fn applies(&self, call: &ToolCall, seen: &[&ContentBlock]) -> bool {
+        !self.unseen(call, seen).is_empty()
+    }
+
+    fn before(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Option<String> {
+        let kept = self.unseen(call, seen);
         if kept.is_empty() {
             return None;
         }

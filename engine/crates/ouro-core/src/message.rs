@@ -1049,6 +1049,12 @@ pub struct ToolDescriptor {
     /// request itself leaves the machine, so it needs Friend trust.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looks_up_web: bool,
+    /// A call that nobody ends up needing does no harm: it only looks, and it is quick or stops
+    /// once cancelled, since the turn can't end before it. The turn may start one before it knows
+    /// whether it goes on ([`crate::turn`]).
+    /// An MCP server doesn't say, so none of its tools are marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_nothing: bool,
 }
 
 /// Keep installed tools at their original names, including on portable wires.
@@ -1137,7 +1143,14 @@ impl ToolDescriptor {
             checks_trust: false,
             outside: None,
             looks_up_web: false,
+            for_nothing: false,
         }
+    }
+
+    /// Marks a tool whose call may be made [for nothing](Self::for_nothing).
+    pub fn for_nothing(mut self) -> Self {
+        self.for_nothing = true;
+        self
     }
 
     /// Lets a call of this tool say it is [`REPEATABLE`].

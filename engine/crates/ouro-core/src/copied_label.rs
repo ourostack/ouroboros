@@ -67,6 +67,11 @@ fn sure(text: &str) -> usize {
     0
 }
 
+/// The part of `text` that can be shown while it is still being written.
+pub(crate) fn shown(text: &str) -> &str {
+    &text[..sure(text)]
+}
+
 /// What a model writes, without labels at the end of any stretch of its text.
 pub(crate) fn dropped_from(stream: ModelStream) -> ModelStream {
     Box::new(Dropped {
