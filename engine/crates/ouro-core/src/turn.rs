@@ -289,7 +289,8 @@ pub struct TurnObserver<'a> {
     /// Receives the result of a call that has ended while later calls of its step still have to
     /// run. The history gets a step's results together, once the last one has ended, so a host
     /// that keeps these knows more after a crash in the middle. Calls that run once an approval
-    /// is answered aren't told: their results are kept with that approval, all together.
+    /// is answered aren't told: their results are kept with that approval, all together. With
+    /// [`TurnConfig::brings`] the last call's is told too, since that may hold the step up.
     pub on_call_end: Option<OnCallEnd<'a>>,
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
@@ -6361,6 +6362,8 @@ fn drive_on<'scope>(
     let opened_unasked = deps.cancel.is_unasked();
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
+    // Whether they were told of an answer whose request was let go for what there is to read first.
+    let mut owed = false;
     // Since when what it has to say is held up like that, and how many times it was asked.
     let mut held_up: Option<(u64, u32)> = None;
     // A resumed reply is streamed again from its start.
@@ -6864,8 +6867,9 @@ fn drive_on<'scope>(
         if let Some(became) = became.filter(|_| rests(&response) && !says_or_does(&response)) {
             became.rested();
         }
-        // It didn't know of the word, so its silence doesn't say that nothing is to come.
-        if promised
+        // It didn't know of the word, so its silence doesn't say that nothing is to come. One asked
+        // anew after the word is asked once more too: they still wait for what it promised.
+        if (promised || std::mem::take(&mut owed))
             && !says_or_does(&response)
             && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
         {
@@ -7325,6 +7329,7 @@ fn drive_on<'scope>(
         {
             // It was asked before there was this to read.
             first.let_go("first_request_let_go_more_to_read");
+            owed = true;
         }
         match ran {
             Step::Rested(results) => {
@@ -8794,8 +8799,9 @@ fn process_calls(
                 forced_disposition,
             };
         }
-        // After the last call its step is saved at once, with all of them.
-        if i < calls.len()
+        // After the last call its step is saved at once, with all of them, unless there may be more
+        // to read with it, which takes a while.
+        if (i < calls.len() || cfg.brings.is_some())
             && let Some(observer) = observer.as_deref_mut()
         {
             observer.calls_ended(&results[before..]);
