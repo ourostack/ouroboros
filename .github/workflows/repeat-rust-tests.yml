@@ -46,9 +46,11 @@ jobs:
       - name: Install ffmpeg
         run: engine/tools/ci-install-ffmpeg.sh
 
+      # 96: Claude 2027-01-02, #5727. Of 24, 48 and 96 on this machine, only 96 caught three of five old tests known to fail by
+      # chance and had time for all 300 runs of the slowest; measured.
       - name: Run them
         id: repeat
-        run: python3 -u engine/tools/repeat_tests.py --base HEAD^1
+        run: python3 -u engine/tools/repeat_tests.py --base HEAD^1 --crowd 96
 
   # On its own, so that the pull request's code never runs with leave to write. A fork's run can't get that leave.
   tell:
