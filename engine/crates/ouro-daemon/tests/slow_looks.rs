@@ -9,7 +9,7 @@ use ouro_core::outside::{mark, unmarked};
 use ouro_core::telemetry::Turn;
 use ouro_core::{
     Alive, CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ModelRequest, ModelStream, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, TurnReport, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
@@ -43,6 +43,8 @@ struct Tide {
     chat: Mutex<Option<Arc<str>>>,
     /// Goes on though it was stopped, as a tool that is slow to notice does.
     deaf: AtomicBool,
+    fail: AtomicBool,
+    write_to: Mutex<Option<PathBuf>>,
 }
 
 impl Tide {
@@ -93,6 +95,12 @@ impl ToolExecutor for Tide {
             }
             let check = Duration::from_millis(20);
             open = self.opened.wait_timeout(open, check).unwrap().0;
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return ToolOutcome::error("the fictional write failed without changing anything");
+        }
+        if let Some(path) = &*self.write_to.lock().unwrap() {
+            std::fs::write(path, "fictional tide saved").unwrap();
         }
         ToolOutcome::ok(format!(
             "High at nine on {}.",
@@ -745,6 +753,7 @@ fn a_hung_call_that_changes_something_is_neither_stopped_nor_made_again() {
                     2 if stop => held.1.cancel(),
                     _ => {}
                 }
+
                 drop(held);
                 sends_the_code(request)
             },
@@ -771,6 +780,85 @@ fn a_hung_call_that_changes_something_is_neither_stopped_nor_made_again() {
         let said = json!(mark("a tide table", "High at nine on Sunday."));
         assert!(sent[2].contains(&said.to_string()), "{}", sent[2]);
         assert_eq!((sent.len(), w.tide.calls()), (3, 1));
+    }
+}
+
+#[test]
+fn a_detached_write_counts_its_result_not_its_pending_receipt() {
+    struct Captured {
+        model: Arc<ScriptedModel>,
+        cancel: Mutex<Option<CancelToken>>,
+    }
+
+    impl ModelExecutor for Captured {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            self.cancel
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| cancel.clone());
+            self.model.complete(request, cancel)
+        }
+    }
+
+    for fails in [true, false] {
+        let w = world_with(
+            |daemon| daemon.with_stuck_steps_waited_for(HUNG),
+            |request| match &results(request)[..] {
+                [] => tide_on("Sunday"),
+                [receipt] => {
+                    assert!(receipt.starts_with("Still running."), "{receipt}");
+                    Ok(say("NO_REPLY"))
+                }
+                more => panic!("{more:?}"),
+            },
+        );
+        w.tide.served.store(true, Ordering::SeqCst);
+        w.tide.changes.store(true, Ordering::SeqCst);
+        w.tide.fail.store(fails, Ordering::SeqCst);
+        let effect = w.root.join("state/fictional-tide.txt");
+        *w.tide.write_to.lock().unwrap() = Some(effect.clone());
+        let model = Arc::new(Captured {
+            model: w.model.clone(),
+            cancel: Mutex::default(),
+        });
+        let mut request = World::asks(Trust::Family, "check the fictional tide");
+        request.inbound_key = Some("fictional-detached-write".into());
+        std::thread::scope(|scope| {
+            let turn = scope.spawn(|| w.daemon.run_turn_arc(&request, model.clone()));
+            until("the gated fictional write", || w.tide.calls() == 1);
+            let cancel = model.cancel.lock().unwrap().clone().unwrap();
+            cancel.steer_news("another fictional session brought news", vec![]);
+            turn.join().unwrap().unwrap();
+        });
+        let store = w.daemon.arc_store().unwrap();
+        let outcome = || {
+            store
+                .query_readonly(
+                    "SELECT outcome FROM turn_attempts \
+                     WHERE inbound_key='fictional-detached-write'",
+                    Default::default(),
+                )
+                .unwrap()
+                .rows[0]["outcome"]
+                .clone()
+        };
+        assert!(!effect.exists());
+        let pending = outcome();
+        w.tide.open();
+        until("the detached write's actual result", || {
+            w.looks().iter().any(|look| !look["found"].is_null())
+        });
+        assert_eq!(pending, "rested", "a pending receipt claimed an effect");
+        assert_eq!(effect.exists(), !fails);
+        assert_eq!(outcome(), if fails { "rested" } else { "acted" });
+        assert!(
+            w.sent().is_empty(),
+            "the synthetic root should not write to anyone"
+        );
     }
 }
 
