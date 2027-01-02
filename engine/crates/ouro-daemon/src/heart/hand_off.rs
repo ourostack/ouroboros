@@ -3832,6 +3832,42 @@ pub(crate) fn at_work(
     .collect()
 }
 
+/// The unfinished jobs on this machine that go by `name`, as the one who claimed an issue signs it:
+/// theirs is the first `Ref` the job's words give, or they begin with the name. Another job can
+/// mention that name as well, and a guest's isn't told of the agent's own work.
+pub(crate) fn known_as(arc: &ArcStore, name: &str) -> Vec<String> {
+    let goes_by = |job: &str| {
+        let mut words = job.split_whitespace();
+        let first = words.clone().next();
+        let named = words.find(|word| *word == "Ref").and(words.next());
+        [first, named]
+            .into_iter()
+            .flatten()
+            .any(|word| word.trim_end_matches(['.', ',', ':', ';']) == name)
+    };
+    let elsewhere = arc.elsewhere();
+    let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
+    jobs.filter(|rec| {
+        let job = serde_json::from_value::<HandOff>(rec.body.clone());
+        let Ok(job) = job
+            .as_ref()
+            .map(|job| (job.done, job.tool.is_some(), &job.job))
+        else {
+            return false;
+        };
+        // One that waits for a watch has ended its last turn, and still has the work.
+        let works = |task: ScheduledTask| {
+            matches!(task.status.as_str(), "active" | "running" | "watching")
+                && resolve_task_trust(&task) == Trust::Family
+                && !elsewhere(task.machine_id.as_deref())
+        };
+        let task = || arc.get_scheduled_task(&rec.id).ok().flatten();
+        !job.0 && !job.1 && goes_by(job.2) && task().is_some_and(|task| works(task.body))
+    })
+    .map(|rec| rec.id)
+    .collect()
+}
+
 fn calls_of(arc: &ArcStore, id: &str) -> Vec<UnderWay> {
     let pauses = pauses_of(arc, &format!("scheduled:{id}"));
     pauses.iter().flat_map(|pause| pause.under_way()).collect()

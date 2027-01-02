@@ -202,7 +202,7 @@ pub(super) fn file_due(daemon: &Daemon) {
     }
 }
 
-pub(super) fn check(home: Option<&Path>, url: &str) -> Value {
+pub(crate) fn check(home: Option<&Path>, url: &str) -> Value {
     home.and_then(desk::pinned_root)
         .ok_or_else(|| "Desk is unavailable.".to_string())
         .and_then(|root| run(&root, json!({"check":url})))

@@ -3163,11 +3163,13 @@ impl BackgroundScheduler {
             && scheduler_lane(&self.daemon) == LaneName::Inner
         {
             self.habit_stage(&rec.id, "the previous heartbeat's followup to finish");
+            let desk = (self.daemon.desk_home()).filter(|_| self.daemon.bundle().agent.desk);
             match crate::proprioception::inner::fix::dispatch(
                 &self.daemon,
                 arc,
                 self.lanes.executor(LaneName::Inner),
                 || admit_habit_run(remaining),
+                &|issue| crate::hands::friction_issue::check(desk.as_deref(), issue),
             ) {
                 Ok(true) => return 2,
                 Ok(false) => {}
