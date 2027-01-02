@@ -1,0 +1,1 @@
+When somebody wants an agent of their own on a computer whose login several people share, your agent now says, before anybody makes an account or pays, that the new agent could open everything that login can and that whoever uses the login can reach the new agent's key. Whoever has to agree chooses between that login and a separate one.
