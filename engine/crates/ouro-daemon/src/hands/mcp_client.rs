@@ -4149,6 +4149,18 @@ impl McpClientTools {
                 ));
             }
         };
+        if cancel.is_cancelled() {
+            return self.failure(&format!(
+                "`{}` did not run, because the turn was stopped first.",
+                call.name
+            ));
+        }
+        if let Some(limit) = within.spent().map(human_duration) {
+            return self.failure(&format!(
+                "`{}` did not run, because its {limit} were over before the `{server}` MCP server was ready.",
+                call.name
+            ));
+        }
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
         let contract = match first.recheck(&args, cleared, cancel.is_look()) {
@@ -4158,7 +4170,10 @@ impl McpClientTools {
                     &call.name,
                     &server,
                     revival,
-                    first.restarted_because.as_deref(),
+                    first
+                        .restarted_because
+                        .as_deref()
+                        .filter(|why| *why != SESSION_ENDED),
                     &breach,
                 ));
             }
@@ -4484,12 +4499,14 @@ impl McpClientTools {
         loop {
             let cut_now = lost.is_some() && cut.is_some() && sessions_ended == 0;
             let live = match first.take() {
-                Some(first) => self
-                    .live_now(*server_idx, &tool, None, cancel, within)
-                    .map(|mut live| {
-                        live.restarted_because = live.restarted_because.or(first.restarted_because);
-                        live
-                    }),
+                Some(first) => {
+                    self.live_now(*server_idx, &tool, None, cancel, within)
+                        .map(|mut live| {
+                            live.restarted_because =
+                                live.restarted_because.or(first.restarted_because);
+                            live
+                        })
+                }
                 None => self.live_now(*server_idx, &tool, lost.take(), cancel, within),
             };
             if let Some(cut) = cut.as_mut().filter(|_| cut_now) {
