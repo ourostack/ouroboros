@@ -399,6 +399,10 @@ fn in_tacit(root: &Path) -> Vec<Lesson> {
 
 /// The corrections that still hold, as [`super::moments::record`] saved them.
 fn said(root: &Path, now_ms: u64) -> Vec<Lesson> {
+    remarks(root, now_ms, true)
+}
+
+fn remarks(root: &Path, now_ms: u64, active_only: bool) -> Vec<Lesson> {
     #[derive(Deserialize)]
     struct Remark {
         about: String,
@@ -418,8 +422,8 @@ fn said(root: &Path, now_ms: u64) -> Vec<Lesson> {
             let id = path.file_name()?.to_str()?.strip_suffix(".json")?;
             let remark: Remark = read(&path)?;
             let holds = remark.kind != "praise"
-                && remark.lasts != "once"
-                && remark.until_ms.is_none_or(|end| now_ms < end);
+                && (!active_only
+                    || (remark.lasts != "once" && remark.until_ms.is_none_or(|end| now_ms < end)));
             holds.then(|| Lesson {
                 id: id.to_owned(),
                 from: From::Said,
@@ -625,7 +629,9 @@ struct Writing {
 }
 
 fn written(root: &Path, now_ms: u64) -> Result<BTreeMap<String, Writing>, String> {
-    let lessons = said(root, now_ms).into_iter().chain(in_tacit(root));
+    let lessons = remarks(root, now_ms, false)
+        .into_iter()
+        .chain(in_tacit(root));
     let mut all: BTreeMap<_, _> = lessons
         .map(|l| {
             let at_ms = if l.written_ms == 0 {
@@ -667,14 +673,19 @@ fn written(root: &Path, now_ms: u64) -> Result<BTreeMap<String, Writing>, String
             .lines()
             .map(str::trim)
             .filter(|l| !l.starts_with(['#', '|']) && lessons::corrects(l) && !l.contains(MARK));
+        let mut occurrences = BTreeMap::new();
         all.extend(lines.map(|line| {
             let exact = line
                 .split_whitespace()
                 .find_map(|word| parse_iso8601_utc_ms(word).ok());
             let first_ms = exact.unwrap_or(day_ms);
             let last_ms = exact.unwrap_or(day_ms.saturating_add(DAY_MS - 1));
+            let hash = id_of(line);
+            let occurrence = occurrences.entry(hash.clone()).or_insert(0usize);
+            let id = format!("diary {day} {hash}:{occurrence}");
+            *occurrence += 1;
             (
-                format!("diary {day} {}", id_of(line)),
+                id,
                 Writing {
                     from: From::Tacit,
                     text: line.to_owned(),
@@ -1220,18 +1231,22 @@ fn forget_ruling(root: &Path, record: &Record) -> Result<(), String> {
         .map_err(|e| format!("Could not read the moved ruling: {e}"))?;
     let text = record.text.trim_start_matches(['-', '*', '+', ' ']);
     let line = format!("- {}, from TACIT.md: {text}", day_from_ms(record.at_ms));
-    let found = note.lines().any(|entry| entry == line);
-    if !found {
+    let normalized = note.replace("\r\n", "\n");
+    let at = normalized.match_indices(&line).find_map(|(at, _)| {
+        let before = &normalized[..at];
+        let after = &normalized[at + line.len()..];
+        (before.is_empty() || before.ends_with('\n'))
+            .then_some(())
+            .and_then(|()| (after.is_empty() || after.starts_with('\n')).then_some(at))
+    });
+    let Some(at) = at else {
         return Err("The moved ruling has changed. Correct it in the person's note.".into());
-    }
+    };
     let end = if note.contains("\r\n") { "\r\n" } else { "\n" };
-    let note = note
-        .lines()
-        .filter(|entry| *entry != line)
-        .collect::<Vec<_>>()
-        .join(end);
-    write(&path, &format!("{note}{end}"))
-        .map_err(|e| format!("Could not remove the moved ruling: {e}"))
+    let after = &normalized[at + line.len()..];
+    let after = after.strip_prefix('\n').unwrap_or(after);
+    let note = format!("{}{}", &normalized[..at], after).replace('\n', end);
+    write(&path, &note).map_err(|e| format!("Could not remove the moved ruling: {e}"))
 }
 
 pub(crate) fn descriptor() -> ToolDescriptor {
