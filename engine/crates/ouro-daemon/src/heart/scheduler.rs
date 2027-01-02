@@ -3058,7 +3058,7 @@ impl BackgroundScheduler {
                 }
             }
         }
-        let open = ended.is_none() && waiting_on.is_none() && retry_at_ms.is_none();
+        let open = held_ended.is_none() && waiting_on.is_none() && retry_at_ms.is_none();
         if open && claimed.task.id.starts_with(MOVED_ON) {
             let why = format!("{outcome_str}: {summary}");
             let said = held::report_open(root, &claimed.task.id, &run_session, &why, finished_ms);
@@ -4325,6 +4325,13 @@ mod tests {
             .unwrap();
         assert_eq!(ended["outcome"], "dropped");
         assert_eq!(ended["by"], "cli");
+        let reports = root.join("desk/_friction");
+        if reports.exists() {
+            for report in fs::read_dir(reports).unwrap() {
+                let report = fs::read_to_string(report.unwrap().path()).unwrap();
+                assert!(!report.contains("no turn could judge it"), "{report}");
+            }
+        }
         assert!(scheduler.tick().tasks_ran.is_empty());
         assert_eq!(model.0.load(Ordering::SeqCst), 1);
     }
