@@ -12,6 +12,7 @@ use ouro_core::{
     ModelRequest, Role, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
+use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{
     BackgroundScheduler, Daemon, LaneExecutorRegistry, SchedulerConfig, SyntheticModel, TurnRequest,
@@ -6854,8 +6855,13 @@ fn a_first_look_is_offered_only_to_work_that_has_none() {
     chat.trust = Trust::Family;
     chat.transport = Some("teams".into());
     w.daemon.run_turn_arc(&chat, w.model.clone()).unwrap();
+    for transport in ["teams", "voice_pstn"] {
+        let mut guest = text_from_nora(transport, Trust::Acquaintance, "How long is the ferry?");
+        guest.friend_id = Some("friend-nora".into());
+        w.daemon.run_turn_arc(&guest, w.model.clone()).unwrap();
+    }
     let requests = w.model.requests();
-    assert!(requests.len() >= 4, "job, look, wake and chat");
+    assert!(requests.len() >= 6, "job, look, wake, chats and call");
     for request in requests {
         let told = format!("{request:?}");
         assert!(!told.contains("first_look"), "{told}");
@@ -6866,4 +6872,48 @@ fn a_first_look_is_offered_only_to_work_that_has_none() {
     let newest = w.model.requests().pop().unwrap();
     let tool = newest.tools.iter().find(|t| t.name == "first_look");
     assert!(tool.is_some_and(|t| !t.defer_loading), "loaded, not hidden");
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_a_turn_stops_the_first_look_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (starting, finished) = (dir.path().join("starting"), dir.path().join("finished"));
+    let command = format!(
+        "touch '{}'; sleep 60; touch '{}'",
+        starting.display(),
+        finished.display()
+    );
+    let w = world(model(move |prompt, _| {
+        Ok(if prompt.starts_with("Somebody asked for something") {
+            call("use", "shell", json!({"command": command}))
+        } else {
+            call("look", "first_look", json!({"words": TRIP, "open": [LIST]}))
+        })
+    }));
+    let cancel = ouro_core::CancelToken::new();
+    let turn = cancel.clone();
+    let stops = std::thread::spawn(move || {
+        let begun = (0..1_500).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            starting.exists()
+        });
+        turn.cancel();
+        begun
+    });
+    let mut req = TurnRequest::new("cli", "Make the ferry packing list.");
+    req.trust = Trust::Family;
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    let ended = w.daemon.run_turn_unjournaled_arc(&req, model, cancel);
+    let ended = ended.map_err(|e| e.to_string());
+    assert!(stops.join().unwrap(), "the look never began: {ended:?}");
+    let looks = || w.arc().list_records(SUBAGENT_ARC_KIND).unwrap();
+    let stopped = (0..600).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        looks()
+            .iter()
+            .any(|look| look.body["result"]["status"] == "cancelled")
+    });
+    assert!(stopped, "{:?}", looks());
+    assert!(!finished.exists());
 }

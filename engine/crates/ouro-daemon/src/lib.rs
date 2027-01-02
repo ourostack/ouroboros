@@ -8168,17 +8168,21 @@ impl Daemon {
         cfg
     }
 
-    /// What `first_look` runs with in the turn for `req`, or `None` where it isn't offered. Like a
-    /// handed-off job's look, it is shown no board and no card.
+    /// What `first_look` runs with in the turn for `req`, or `None` where it isn't offered: in a chat
+    /// or a call, somebody would wait for it. Like a handed-off job's look, it is shown no board and
+    /// no card.
     fn first_look_config(
         &self,
         req: &TurnRequest,
         turn: &TurnConfig,
         now_ms: u64,
     ) -> Option<TurnConfig> {
+        let sense = turn_sense(req);
         let offered = heart::fresh_look::offered_in(&req.session)
-            && !hands_off(req)
-            && req.transport.as_deref() != Some("subagent");
+            && req.trust > Trust::Stranger
+            && !HANDS_OFF_IN.contains(&sense)
+            && !sense.starts_with("voice")
+            && sense != "subagent";
         offered.then(|| {
             let mut bare = TurnRequest::new(&req.session, "");
             (bare.trust, bare.lane) = (req.trust, req.lane);
@@ -10270,11 +10274,7 @@ impl Daemon {
         };
         let tools = starts(cfg_preview);
         match look {
-            Some(look) => Arc::new(heart::fresh_look::FirstLook::new(
-                tools,
-                starts(look),
-                &base,
-            )),
+            Some(look) => Arc::new(heart::fresh_look::FirstLook::new(tools, starts(look), base)),
             None => tools,
         }
     }

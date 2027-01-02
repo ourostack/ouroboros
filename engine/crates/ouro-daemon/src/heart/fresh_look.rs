@@ -171,22 +171,17 @@ pub(crate) struct FirstLook {
     inner: Arc<dyn ToolExecutor>,
     /// Starts sub-agents that are shown none of the agent's own evidence, and waits for them.
     looks: Arc<dyn ToolExecutor>,
-    opens: Vec<String>,
+    /// What both hold besides their sub-agents.
+    base: Arc<dyn ToolExecutor>,
 }
 
 impl FirstLook {
-    /// `base` is what both hold besides their sub-agents.
     pub(crate) fn new(
         inner: Arc<dyn ToolExecutor>,
         looks: Arc<dyn ToolExecutor>,
-        base: &Arc<dyn ToolExecutor>,
+        base: Arc<dyn ToolExecutor>,
     ) -> Self {
-        let opens = tools(Arc::clone(base)).descriptors();
-        Self {
-            inner,
-            looks,
-            opens: opens.into_iter().map(|d| d.name).collect(),
-        }
+        Self { inner, looks, base }
     }
 
     fn look(&self, call: &ToolCall, ctx: &ToolContext, cancel: &CancelToken) -> ToolOutcome {
@@ -210,9 +205,12 @@ impl FirstLook {
             };
             self.looks.execute_cancellable(&call, ctx, cancel)
         };
+        // Listed now: a server may have taken a tool away since the turn began.
+        let opens = tools(Arc::clone(&self.base)).descriptors();
+        let opens: Vec<String> = opens.into_iter().map(|d| d.name).collect();
         let begun = ask(
             "subagent_spawn",
-            json!({"task": task, "allowed_tools": self.opens}),
+            json!({"task": task, "allowed_tools": opens}),
         );
         let id = match read(&begun) {
             Some(begun) if !begun["id"].is_null() => begun["id"].clone(),
@@ -222,6 +220,10 @@ impl FirstLook {
             "subagent_wait",
             json!({"id": id, "timeout_ms": MAX_SUBAGENT_WAIT_MS}),
         );
+        if cancel.is_cancelled() {
+            // Nobody is left to read it.
+            ask("subagent_cancel", json!({"id": id}));
+        }
         let result = read(&ended).unwrap_or_default();
         let said = result["summary"].as_str().unwrap_or_default();
         ToolOutcome::ok(match result["status"].as_str() {

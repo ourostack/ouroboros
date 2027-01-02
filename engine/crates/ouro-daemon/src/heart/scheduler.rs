@@ -827,14 +827,17 @@ fn build_habit_prompt(
         ));
     }
     cadence_line.push_str(&blocked_before(arc, habit_id));
+    let look_first = match trust {
+        Trust::Stranger => String::new(),
+        _ => format!("{}\n\n", fresh_look::LOOK_FIRST),
+    };
     let prompt = format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
          Triggered at (UTC): {}\n\n\
-         {}\n\n{}\n\n{TOOL_GAP_BRIEF}",
+         {}\n\n{look_first}{TOOL_GAP_BRIEF}",
         format_iso8601_utc(now_ms),
-        body.trim(),
-        fresh_look::LOOK_FIRST
+        body.trim()
     );
     let mut req = TurnRequest::new(&format!("habit:{habit_id}"), &prompt);
     req.trust = trust;
