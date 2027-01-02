@@ -167,7 +167,11 @@ impl DaemonTools {
                     };
                     let mut row = json!({"id": r.id, "left": left, "state": state});
                     if let Some(reason) = &r.waiting {
-                        row["reason"] = json!(reason);
+                        row["reason"] = json!(if in_the_room && r.owner_asked {
+                            WITH_THE_OWNER
+                        } else {
+                            reason
+                        });
                     }
                     row
                 })
@@ -284,7 +288,8 @@ impl DaemonTools {
                 }
                 if let Some(reason) = &review.waiting {
                     receipt["waiting"] = match review.owner_asked_at_ms {
-                        _ if family => json!(reason),
+                        // What the owner was asked in their own chat stays out of this one.
+                        _ if family && !in_the_room => json!(reason),
                         Some(_) => json!(WITH_THE_OWNER),
                         None if acquaintance => json!("It's still being checked."),
                         None => json!(reason),
