@@ -1091,7 +1091,7 @@ mod tests {
             ];
             let whole = with_cut_step(&history, &waiting);
             assert_eq!(whole.len(), history.len() + 1, "{later}");
-            assert_eq!(whole[2].content, [menu.clone()], "{later}");
+            assert_eq!(whole[2].content, std::slice::from_ref(&menu), "{later}");
             assert_eq!(with_cut_step(&whole, &waiting), whole, "only once");
         }
     }
