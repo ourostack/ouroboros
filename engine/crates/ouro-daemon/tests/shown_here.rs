@@ -962,6 +962,11 @@ fn the_owners_copy_of_their_chats_is_not_read_while_one_of_them_is_held() {
         let read = answer(&home, "Pia", "read_chat", input);
         assert!(read.contains("isn't read for this chat"), "{read}");
     }
+    for (who, friend) in [("Kit", "Kit"), ("pat", "owner")] {
+        let session = format!("imessage:chat-{who}");
+        let read = called(&home, &session, friend, "read_chat", json!({}));
+        assert!(!read.contains("isn't read for this chat"), "{who}: {read}");
+    }
 }
 
 #[test]

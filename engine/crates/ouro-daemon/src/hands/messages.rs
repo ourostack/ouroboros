@@ -1186,7 +1186,7 @@ impl ToolExecutor for MessagesTools {
             let shown = Shown::to_call(arc, &self.bundle_root, steering, ctx, now_ms);
             if shown.holds_in(&transport_in(&self.bundle_root, "imessage")) {
                 return ToolOutcome::error(
-                    "Your person's own copy of their chats isn't read for this chat: some of what is in iMessage isn't for everybody who reads here, and the copy doesn't say which. What you may use here of what was said to you is in `look_up`.",
+                    "Your person's own copy of their chats isn't read for this chat. What you may use here of what was said to you is in `look_up`.",
                 );
             }
         }
