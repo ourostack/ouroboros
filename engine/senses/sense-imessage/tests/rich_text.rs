@@ -270,6 +270,7 @@ fn bluebubbles(services: Value, formatted_status: u16) -> (IMessageHandler, Call
 
 fn message(chat: &str, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

@@ -13,7 +13,7 @@ use crate::runner::ApprovalPrompt;
 use ouro_arc::{ArcStore, Result, StoredSideEffectPayload};
 use ouro_core::exec::Trust;
 use ouro_core::turn::ApprovalDisposition;
-use ouro_sense_sdk::{ComposedUi, OutboundParams};
+use ouro_sense_sdk::{AskedBy, ComposedUi, OutboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Display;
@@ -172,6 +172,9 @@ pub(super) struct ApprovalOrigin {
     pub place: Option<Place>,
     pub friend_id: Option<String>,
     pub trust: Trust,
+    /// Whose ask it was, when another agent passed it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<AskedBy>,
 }
 
 /// What a turn decided when it answered a card, recorded before the card is let go.
@@ -595,6 +598,7 @@ mod tests {
                 place: None,
                 friend_id: None,
                 trust,
+                asked_by: None,
             });
             assert_eq!(card.trust(Trust::Family), trust);
             assert_eq!(card.trust(Trust::Stranger), Trust::Stranger);

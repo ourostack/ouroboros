@@ -403,6 +403,7 @@ impl DaemonTurnRunner {
         turn.answers = req.answers.clone();
         turn.askers.clone_from(&req.askers);
         turn.inbound_key = req.inbound_key.clone();
+        turn.asked_by = req.sender.asked_by.clone();
         turn
     }
 
@@ -1012,17 +1013,13 @@ impl TurnRunner for DaemonTurnRunner {
         handed: &Handed<'_>,
     ) -> Result<(), String> {
         let recorder = self.daemon.outbound_recorder("send_message");
+        let to = handed.to(sense, conversation_id);
         if sense == "a2a" {
-            let delivery = host.send_peer_message(
-                conversation_id,
-                handed.in_reply_to,
-                handed.text,
-                handed.key,
-                Some(ouro_sense_host::host::PeerSender {
-                    session: handed.from,
-                    turn: None,
-                }),
-            )?;
+            let sender = ouro_sense_host::host::PeerSender {
+                session: handed.from,
+                turn: None,
+            };
+            let delivery = host.send_peer_to(&to, handed.text, handed.key, Some(sender), None)?;
             return match recorder.record_peer(
                 host,
                 delivery,
@@ -1037,14 +1034,8 @@ impl TurnRunner for DaemonTurnRunner {
             };
         }
         let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
-            let (message_id, replayed) = host.send_proactive_with_receipt(
-                sense,
-                conversation_id,
-                handed.in_reply_to,
-                handed.text,
-                &[],
-                handed.key,
-            )?;
+            let (message_id, replayed) =
+                host.send_proactive_to(&to, handed.text, &[], handed.key, None)?;
             Ok(Sent {
                 message_id,
                 replayed,

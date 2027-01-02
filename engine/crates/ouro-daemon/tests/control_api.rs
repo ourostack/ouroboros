@@ -753,6 +753,7 @@ fn sense_runner_runs_unified_turn_without_double_journaling_and_mcp_driver_searc
             session_id: "teams:thread-1".into(),
             text: "ping from sense".into(),
             sender: BoundSender {
+                asked_by: None,
                 transport: "teams".into(),
                 external_id: "user-1".into(),
                 friend_id: Some("f-1".into()),

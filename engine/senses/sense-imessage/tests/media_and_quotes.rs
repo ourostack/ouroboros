@@ -365,6 +365,7 @@ impl BlueBubbles {
 
 fn message_with(key: &str, text: &str, files: &[(&str, &Path)]) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

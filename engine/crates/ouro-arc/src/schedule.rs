@@ -977,6 +977,38 @@ pub struct ScheduledTask {
     /// turn is shown what other copies sent from there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_off_sessions: Vec<String>,
+    /// Who the turn that made it ran for, when it knew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_for: Option<MadeFor>,
+}
+
+/// Who a turn runs for, kept with the tasks it makes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeFor {
+    /// What is known of who asked, as a message to another agent says it (`AskedBy`).
+    pub asked: serde_json::Value,
+    /// The conversation of the agent that passed it on; `None` when they asked here themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// What tells them from others who ask in the same chat.
+    pub whose: String,
+    /// The session they asked in.
+    pub chat: String,
+    /// The `send_message` arguments that reach them there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<serde_json::Value>,
+}
+
+impl MadeFor {
+    /// Whether another agent passed both on for the same person, or passed on neither. The people
+    /// in a chat of their own see what is made there together.
+    pub fn same(a: Option<&Self>, b: Option<&Self>) -> bool {
+        let whose = |of: Option<&Self>| {
+            let of = of.filter(|of| of.agent.is_some())?;
+            Some(of.whose.clone())
+        };
+        whose(a) == whose(b)
+    }
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1176,6 +1208,7 @@ impl ArcStore {
             machine_id: self.machine(),
             peer_warnings: None,
             cut_off_sessions: Vec::new(),
+            made_for: None,
         }
     }
 
@@ -1234,11 +1267,7 @@ impl ArcStore {
 
     /// Other alarms still kept here. Between wakes a recurring monitor can outlive its
     /// completed one-shot task. A paused one wakes nobody. A copied watch's state is authoritative only on its keeper.
-    pub fn local_alarms(
-        &self,
-        except: &str,
-        chat: Option<&str>,
-    ) -> Result<Vec<(ScheduledTask, Option<JobMonitor>)>> {
+    pub fn local_alarms(&self, except: &str) -> Result<Vec<(ScheduledTask, Option<JobMonitor>)>> {
         let elsewhere = self.elsewhere();
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
@@ -1246,12 +1275,11 @@ impl ArcStore {
                  LEFT JOIN arc_records m ON m.kind = ?1 AND m.id = t.id
                  LEFT JOIN jobs j ON j.job_id = json_extract(m.body, '$.job_id')
                  WHERE t.id != ?2
-                   AND (?3 IS NULL OR json_extract(t.body, '$.created_by_session') = ?3)
                    AND json_extract(t.body, '$.status') NOT IN ('cancelled', 'paused')
                    AND (json_extract(t.body, '$.enabled') OR json_extract(m.body, '$.wake.last') = 0)
                  ORDER BY t.id",
             )?;
-            let mut rows = stmt.query(rusqlite::params![KIND_JOB_MONITORS, except, chat])?;
+            let mut rows = stmt.query(rusqlite::params![KIND_JOB_MONITORS, except])?;
             let mut alarms = Vec::new();
             while let Some(row) = rows.next()? {
                 // One that can't be read is left out, as `list_scheduled_tasks` leaves it out.
@@ -2030,8 +2058,8 @@ impl ArcStore {
     /// without the words ([`Self::words_of`] has them). One they edited is there once, as edited:
     /// an edit is journaled again with the first wording's time. So is a phone call, by what was
     /// last said on it. Left out is what a coding session sent over MCP or the CLI, what the
-    /// agent's own sessions handed to a chat, a file that came after its message, and what a model
-    /// refused.
+    /// agent's own sessions handed to a chat, what another agent passes on for somebody, a file that
+    /// came after its message, and what a model refused.
     pub fn written_since(&self, since_ms: u64) -> Result<Vec<Written>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
@@ -2223,6 +2251,9 @@ mod tests {
         heard("late", 301, 603, "what the photo says", late);
         let late = json!({"transport_meta": {"message_id": "limit", "late_transcript": true}});
         heard("transcript", 302, 604, "what the voice note says", late);
+        let passed_on =
+            json!({"transport_meta": {"message_id": "for-kit", "asked_by": {"name": "Kit"}}});
+        heard("for-kit", 303, 605, "Kit asks for the key", passed_on);
         // A call counts once, and not for the phone line's note that the agent rang them.
         let call = |id: u64, direction: Option<&str>| json!({"transport_meta": {"call_id": id, "direction": direction}});
         let rang = "[call connected]";
@@ -2513,6 +2544,7 @@ mod tests {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -2536,6 +2568,7 @@ mod tests {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -2651,6 +2684,7 @@ mod tests {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 

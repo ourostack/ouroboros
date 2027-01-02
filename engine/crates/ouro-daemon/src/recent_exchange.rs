@@ -7,7 +7,7 @@
 //! `<turn_context>` blocks, tool calls, tool results, thinking and summaries are left out, and the
 //! result goes through the secret redactor. It is orientation, not a gate: nothing is held back.
 
-use crate::outbound_record::{TakenSends, hide_sessions};
+use crate::outbound_record::{ForAsker, TakenSends, hide_sessions};
 use crate::resume::turn_key;
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
@@ -77,18 +77,19 @@ pub(crate) struct Said {
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
 pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
-    exchange(daemon, session, viewer, now_ms, str::to_string)
+    exchange(daemon, session, viewer, None, now_ms, str::to_string)
 }
 
-/// [`recent_exchange`] for a turn that runs outside the chat: the keys in its links are hidden.
+/// [`recent_exchange`] for a turn that runs outside the chat, for `asker`: the keys in its links are hidden.
 pub fn recent_exchange_elsewhere(
     daemon: &Daemon,
     session: &str,
     viewer: Trust,
+    asker: Option<ForAsker>,
     now_ms: u64,
 ) -> String {
     let hide = ouro_core::redact::hide_link_keys;
-    let mut text = exchange(daemon, session, viewer, now_ms, hide);
+    let mut text = exchange(daemon, session, viewer, asker, now_ms, hide);
     if viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
         text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
     }
@@ -99,6 +100,7 @@ fn exchange(
     daemon: &Daemon,
     session: &str,
     viewer: Trust,
+    asker: Option<ForAsker>,
     now_ms: u64,
     shown: fn(&str) -> String,
 ) -> String {
@@ -114,7 +116,7 @@ fn exchange(
                 room.as_ref(),
                 &messages,
                 messages.len(),
-                &TakenSends::of(&messages),
+                &TakenSends::of(&messages).read_for(asker),
             );
             let mut heard = heard.to_vec();
             for block in heard.iter_mut().flat_map(|m| &mut m.content) {
@@ -591,8 +593,10 @@ pub(crate) fn heard_by<'h>(
 
 /// What of `history` a turn of trust `viewer` may hear, borrowed when that is all of it. Each
 /// turn's own steps stay with it, and a guest's turn gets what was said in the chat by those above
-/// it. A turn whose trust isn't on record counts as above it. From `start` on, the messages are
-/// the running turn's. Each message keeps its place; one with nothing left is marked removed, in
+/// it. A turn whose trust isn't on record counts as above it. A guest whose ask another agent
+/// passes on was never in the chat that agent and this one share, so of it their turn gets only
+/// their own asks, whole, and what was sent there for them; the other agent's own turn gets what
+/// was said for anyone, without the steps. From `start` on, the messages are the running turn's. Each message keeps its place; one with nothing left is marked removed, in
 /// this copy only. On a retry, `attempts` identifies the earlier openings of this same turn:
 /// keep its steps, but not the private context of an earlier or intervening Family turn.
 pub(crate) fn left_in<'h>(
@@ -623,8 +627,25 @@ pub(crate) fn left_in<'h>(
         let end = (from + 1..start)
             .find(|&i| left.is_some() || opens(&history[i]))
             .unwrap_or(start);
-        let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
-        if of.is_none_or(|trust| trust > viewer) {
+        let opening = turn_context_of(&history[from]);
+        let whose = opening
+            .and_then(asker_of)
+            .filter(|_| !attempts.contains(&from));
+        if let Some(asker) = sends.asker() {
+            let theirs = attempts.contains(&from)
+                || (asker.known && whose == Some(&asker.key))
+                // Its own opening, when it goes on after an approval or a restart.
+                || crate::resume::turn_key(&history[from]).is_some_and(|key| asker.began_with(key));
+            keep_sent_for(&mut heard.to_mut()[from..end], asker, sends, theirs);
+            if !theirs {
+                from = end;
+                continue;
+            }
+        }
+        let of = left.unwrap_or_else(|| opening.and_then(trust_of));
+        // The steps of a turn for somebody else can hold the address of their chat.
+        let anothers = whose.is_some() && sends.asker().is_none();
+        if anothers || of.is_none_or(|trust| trust > viewer) {
             keep_said(
                 &mut heard.to_mut()[from..end],
                 room,
@@ -649,6 +670,8 @@ pub(crate) fn routing(block: &str) -> Option<String> {
         "sender:",
         "chat:",
         "participants:",
+        "asker:",
+        "asked_in:",
     ];
     let kept = header
         .lines()
@@ -666,6 +689,31 @@ fn when_and_who(block: &str) -> Option<String> {
         .filter_map(|key| block.lines().find(|line| line.starts_with(key)));
     ouro_mind::prompt::render_turn_context(&kept.collect::<Vec<_>>().join("\n"))
 }
+
+/// Whose ask, passed on by another agent, a turn's opening evidence says it ran for.
+fn asker_of(block: &str) -> Option<&str> {
+    let (header, _) = block.split_once("\ntrust: ")?;
+    header.lines().find_map(|l| l.strip_prefix(ASKER))
+}
+
+/// Of the lines in `turn` about what was sent to the chat, leaves only those for `asker`: one for
+/// somebody else can come while theirs runs. The rest of it stays only when the turn is `theirs`.
+fn keep_sent_for(turn: &mut [Message], asker: &ForAsker, sends: &TakenSends, theirs: bool) {
+    for m in turn {
+        let sent = m.proactive_outbound;
+        let had = !m.content.is_empty();
+        m.content.retain(|b| match b {
+            ContentBlock::Text { text, .. } if sent || sends.holds(text) => asker.has_sent(text),
+            _ => theirs && !sent,
+        });
+        if m.content.is_empty() && (had || !theirs) {
+            m.removed.get_or_insert_with(|| NOT_FOR_GUESTS.into());
+        }
+    }
+}
+
+/// How the line of a turn's evidence that tells one asker from another starts.
+pub(crate) const ASKER: &str = "asker: ";
 
 /// The trust in a turn's opening evidence.
 pub(crate) fn trust_of(block: &str) -> Option<Trust> {
@@ -1762,6 +1810,7 @@ mod tests {
                 text: "THREE",
                 in_reply_to: None,
                 key: "k",
+                asked_by: None,
             };
             [
                 note_text(from, AT, "ONE [at noon]"),

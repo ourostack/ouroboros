@@ -2470,7 +2470,13 @@ fn a_new_peer_address_keeps_prior_history_but_not_a_refused_turn() {
     write(&root, "friends/friend-peer.json", &peer.to_string());
     for visible in [
         d.read_conversation(&session).unwrap().to_string(),
-        ouro_daemon::recent_exchange::recent_exchange_elsewhere(&d, &session, Trust::Own, T1430),
+        ouro_daemon::recent_exchange::recent_exchange_elsewhere(
+            &d,
+            &session,
+            Trust::Own,
+            None,
+            T1430,
+        ),
     ] {
         assert!(visible.contains("earlier answer"), "{visible}");
         assert!(!visible.contains("PRIVATE_"), "{visible}");
@@ -2528,6 +2534,7 @@ fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
         &d,
         session,
         Trust::Own,
+        None,
         d.clock().now_ms(),
     );
     for visible in [peek.to_string(), recent] {

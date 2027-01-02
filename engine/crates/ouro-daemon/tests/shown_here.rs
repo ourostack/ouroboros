@@ -7,6 +7,7 @@ use crate::one_being::{
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ContentBlock, ManualClock, Trust};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_sense_sdk::AskedBy;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -113,11 +114,16 @@ fn job_for(home: &Home, id: &str, chat: Option<&str>) {
 
 impl Home {
     fn sees(&self, session: &str, friend: Option<&str>) -> String {
+        self.sees_for(session, friend, None)
+    }
+
+    fn sees_for(&self, session: &str, friend: Option<&str>, asked_by: Option<AskedBy>) -> String {
         self.clock.advance(1);
         let model = Recording(Mutex::new(Vec::new()));
         let mut req = TurnRequest::new(session, "anything new?");
         req.trust = Trust::Family;
         req.friend_id = friend.map(|id| format!("friend-{id}"));
+        req.asked_by = asked_by;
         self.d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.into_inner().unwrap()[0])
     }
@@ -202,6 +208,34 @@ fn a_limit_comes_with_what_the_one_who_set_it_has_written_since() {
         seen.contains(quiet) && !seen.contains("Mum has sent"),
         "{seen}"
     );
+}
+
+#[test]
+fn what_is_kept_from_somebody_is_not_shown_when_another_agent_asks_for_a_person() {
+    let home = home(|root, _| {
+        let butler = json!({"id": "friend-Butler", "name": "Butler", "kind": "agent",
+            "trustLevel": "family", "externalIds": []});
+        write(root, "friends/friend-Butler.json", &butler.to_string());
+        json!([mums("imessage:chat-Mum")])
+    });
+    let pia = AskedBy {
+        name: Some("Pia".into()),
+        trust: Some("family".into()),
+        ..AskedBy::default()
+    };
+    let peer = "a2a:did:key:butler";
+    let seen = home.sees_for(peer, Some("Butler"), Some(pia.clone()));
+    assert!(!seen.contains(SECRET) && !seen.contains(LIMIT), "{seen}");
+    // In its own name the agent is somebody else, and nothing is kept from it.
+    let seen = home.sees(peer, Some("Butler"));
+    assert!(seen.contains(LIMIT), "{seen}");
+    // The same goes for what its tools read.
+    for (asked_by, sees) in [(Some(pia), false), (None, true)] {
+        let input = json!({"session": "imessage:chat-Kit"});
+        let seen = called_for(&home, peer, "Butler", asked_by, ("peek_session", input));
+        assert_eq!(seen.contains(SECRET), sees, "{seen}");
+        assert!(seen.contains("hello"), "{seen}");
+    }
 }
 
 #[test]
@@ -385,11 +419,23 @@ fn a_chat_written_another_way_is_the_same_chat() {
 
 /// What `tool` answers to `who`, in a turn of `session`.
 fn called(home: &Home, session: &str, who: &str, tool: &str, input: Value) -> String {
+    called_for(home, session, who, None, (tool, input))
+}
+
+/// [`called`], with the person `who`, another agent, asks for.
+fn called_for(
+    home: &Home,
+    session: &str,
+    who: &str,
+    asked_by: Option<AskedBy>,
+    (tool, input): (&str, Value),
+) -> String {
     home.clock.advance(1);
     let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool {tool} {input}"));
     let mut req = TurnRequest::new(session, "go on");
     req.trust = Trust::Family;
     req.friend_id = Some(format!("friend-{who}"));
+    req.asked_by = asked_by;
     home.d.run_turn(&req, &model).unwrap();
     let seen = model.0.into_inner().unwrap();
     assert!(seen.len() > 1, "{tool} made no second step");

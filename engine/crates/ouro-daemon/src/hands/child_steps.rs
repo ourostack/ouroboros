@@ -6,7 +6,7 @@ use super::child_calls::ChildCalls;
 use super::child_registry::ChildRegistry;
 use super::{DaemonSubagentRuntime, SUBAGENT_ARC_KIND};
 use crate::{prepare_media_compacted_history, resume};
-use ouro_arc::HabitOrigin;
+use ouro_arc::{HabitOrigin, MadeFor};
 use ouro_core::exec::{Answering, Answers};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{Cause, TurnConfig};
@@ -44,6 +44,9 @@ pub(crate) struct Steps {
 pub struct AskedBy {
     pub habit: Option<HabitOrigin>,
     pub friend: Option<String>,
+    /// That person as what they make keeps them, and the agent that passed on their ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_for: Option<MadeFor>,
 }
 
 /// What a sub-agent has used of what it was given, not counting what its parent handed it.

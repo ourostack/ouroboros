@@ -398,6 +398,7 @@ fn verify_message(
             "on_behalf_of": opened.envelope.get("onBehalfOf"),
             "board": opened.envelope.get("board"),
             MODEL_BILLING_FIELD: opened.envelope.get(MODEL_BILLING_FIELD),
+            "asked_by": opened.envelope.get("askedBy"),
             KEY_HANDOFFS_FIELD: opened.envelope.get(KEY_HANDOFFS_FIELD),
         }),
     };

@@ -106,6 +106,7 @@ fn a_less_trusted_session_cannot_bypass_a_waiting_persons_turn() {
         text: "The van comes at noon.",
         in_reply_to: Some("k1"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &handed, Trust::Friend),
@@ -145,6 +146,7 @@ fn the_wait_for_a_free_slot_counts_as_waiting_for_a_word() {
         text: "The van comes at noon.",
         in_reply_to: Some("k1"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -188,6 +190,7 @@ fn an_answer_sent_while_the_chat_waits_for_a_slot_is_not_repeated() {
         text: "The van comes at noon.",
         in_reply_to: Some("k1"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -241,6 +244,7 @@ fn news_that_names_no_question_leaves_a_waiting_chat_its_own_answer() {
         text: "The van comes at noon.",
         in_reply_to: None,
         key: "news",
+        asked_by: None,
     };
     assert_eq!(
         rig.host.relay("chat", "c1", &news, Trust::Family),
@@ -280,6 +284,7 @@ fn an_answer_to_a_question_the_stuck_turn_never_read_is_not_repeated() {
         text: "The van comes at noon.",
         in_reply_to: Some("k2"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -324,6 +329,7 @@ fn an_explicit_numeric_platform_id_selects_the_waiting_question() {
         text: "The van comes at noon.",
         in_reply_to: Some("41"),
         key: "numeric-answer",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -379,6 +385,7 @@ fn a_receipt_after_a_new_question_preserves_healthy_handoff() {
         text: "The van comes at noon.",
         in_reply_to: Some("k2"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -403,6 +410,7 @@ fn two_priority_senders_do_not_deliver_the_same_answer_twice() {
         text: "The van comes at noon.",
         in_reply_to: Some("k1"),
         key: "first",
+        asked_by: None,
     };
     let second = Handed {
         key: "second",
@@ -469,6 +477,7 @@ fn a_recent_delivery_keeps_a_moving_chat_on_its_handoff_path() {
         text: "The van comes at noon.",
         in_reply_to: Some("k1"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &handed, Trust::Family),
@@ -501,6 +510,7 @@ fn another_transport_does_not_answer_the_waiting_person() {
         text: "The van comes at noon.",
         in_reply_to: Some("k1"),
         key: "answer",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &handed, Trust::Family),
@@ -541,6 +551,7 @@ fn an_original_tool_and_dispatch_share_one_answer_owner() {
                 text: "The van comes at noon.\n",
                 in_reply_to: None,
                 key: "original-tool",
+                asked_by: None,
             };
             host.reserve_turn_answer("chat", "c1", &answer, &req.cancel)
                 .unwrap();
@@ -572,6 +583,7 @@ fn an_original_tool_and_dispatch_share_one_answer_owner() {
             text: "The van comes at noon.",
             in_reply_to: Some("k1"),
             key: "dispatch",
+            asked_by: None,
         };
         assert_eq!(
             chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -663,6 +675,7 @@ fn a_non_imessage_direct_refusal_leaves_the_original_answer_available() {
             text: "The van comes at noon.",
             in_reply_to: None,
             key: "dispatch",
+            asked_by: None,
         };
         assert_eq!(
             chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -781,6 +794,7 @@ fn a_priority_answer_to_an_owed_replay_is_not_repeated() {
         text: "The van comes at noon.",
         in_reply_to: None,
         key: "dispatch",
+        asked_by: None,
     };
     assert_eq!(
         rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -842,6 +856,7 @@ fn closing_answered_stream(refused_during_close: bool) {
         text: "The van comes at noon.",
         in_reply_to: None,
         key: "dispatch",
+        asked_by: None,
     };
     assert_eq!(
         chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -941,6 +956,7 @@ fn a_resumed_stream_does_not_draw_an_answer_already_delivered() {
             text: "The van comes at noon.",
             in_reply_to: None,
             key: "dispatch",
+            asked_by: None,
         };
         assert_eq!(
             chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -1034,6 +1050,7 @@ fn an_existing_stream_closes_when_an_already_still_turn_is_answered() {
                                 text: "The van comes at noon.",
                                 in_reply_to: None,
                                 key: "original-tool",
+                                asked_by: None,
                             };
                             host.reserve_turn_answer("chat", "c1", &own, &req.cancel)
                                 .unwrap();
@@ -1098,6 +1115,7 @@ fn an_existing_stream_closes_when_an_already_still_turn_is_answered() {
                         Some("41")
                     },
                     key: "dispatch",
+                    asked_by: None,
                 };
                 assert_eq!(
                     chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -1298,6 +1316,7 @@ fn an_already_visible_or_pending_original_answer_is_not_sent_twice() {
                         text: "The van comes at noon.",
                         in_reply_to: explicit.then_some(question),
                         key: "dispatch",
+                        asked_by: None,
                     };
                     assert_eq!(
                         chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -1424,6 +1443,7 @@ fn an_explicit_historical_target_does_not_inherit_the_stuck_threads_identity() {
                     text: "An answer to the old question.",
                     in_reply_to: Some("historical"),
                     key: "historical-answer",
+                    asked_by: None,
                 };
                 assert_eq!(
                     chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
@@ -1461,6 +1481,7 @@ const VAN: Handed<'static> = Handed {
     text: "The van comes at noon.",
     in_reply_to: None,
     key: "answer",
+    asked_by: None,
 };
 
 #[test]
@@ -1661,4 +1682,56 @@ fn a_store_that_fails_after_a_send_does_not_make_it_a_failed_send() {
     assert!(!chat.rig.store.owed_settled(FIRST).unwrap());
     host.finish_direct_answer("chat", "c1", VAN.key);
     chat.end(&gate);
+}
+
+/// Another agent's own stuck ask is what news for it answers, not the later one it passes on for
+/// Kit, whose turn still says the same words to Kit.
+#[test]
+fn news_for_a_peer_is_not_taken_for_the_answer_to_the_person_it_asks_for() {
+    let (arrived, running) = std::sync::mpsc::channel();
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.text.contains("Kit") {
+            return TurnReply::Text(VAN.text.into());
+        }
+        arrived.send(req.cancel.clone()).unwrap();
+        busy.pass();
+        TurnReply::Silent
+    });
+    let rig = rig_in(
+        tempfile::tempdir().unwrap(),
+        runner.clone(),
+        |c| {
+            c.settle_ms = 0;
+            c.senses[0].transports[0].transport = "a2a".into();
+        },
+        vec![owner_friend("butler", Trust::Family, "a2a", "butler")],
+        Arc::new(ManualClock::new(1_800_000_000_000)),
+    );
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let ask = |key: &str, text: &str, asked: Value| {
+        let mut p = inbound("a2a", "butler", "butler", key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": asked});
+        client.send_inbound(&p).unwrap();
+    };
+    ask("own", "find a table", Value::Null);
+    let token = running.recv_timeout(T).unwrap();
+    let kit = json!({"name": "Kit", "trust": "friend"});
+    ask("kit", "what time's the van?", kit);
+    std::thread::sleep(Duration::from_secs(31));
+    assert!(token.still() >= Duration::from_secs(30));
+    assert_eq!(
+        rig.host.relay("chat", "butler", &VAN, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    runner
+        .send_handed(&rig.host, "chat", "butler", &VAN)
+        .unwrap();
+    rig.host.finish_direct_answer("chat", "butler", VAN.key);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [VAN.text, VAN.text]);
+    client.shutdown();
 }

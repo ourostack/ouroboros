@@ -2083,6 +2083,72 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     client.shutdown();
 }
 
+/// What went wrong: one voice note sent on for two people was opened for the first of them only.
+#[test]
+fn a_voice_note_sent_on_for_two_people_is_heard_for_each() {
+    let ear = Arc::new(NewEar::default());
+    let turns = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let (t, hears) = (turns.clone(), ear.clone());
+    let runner = FnRunner::new(move |req, _| {
+        let who = req.sender.asked_by.as_ref().and_then(|by| by.who.clone());
+        let turn = (who.unwrap_or_default(), req.text.clone());
+        t.lock().unwrap().push(turn);
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |c| {
+        c.media.transcriber = Some(hears);
+        c.media.set_up_retry = std::time::Duration::from_millis(20);
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    });
+    let (client, _rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let send = |key: &str, who: &str| {
+        let mut p = voice_note(&rig, "note");
+        p.idempotency_key = key.into();
+        p.transport = "a2a".into();
+        p.conversation_id = "did:key:butler".into();
+        p.sender_external_id = "did:key:butler".into();
+        p.attachments[0].handle = "attachment:a2a:note".into();
+        p.transport_meta = json!({"peer": true, "asked_by": {"trust": "friend", "who": who}});
+        client.send_inbound(&p).unwrap();
+    };
+    let taken = |count: usize| {
+        wait_for("the turns", || turns.lock().unwrap().len() >= count);
+        assert!(rig.host.wait_idle(T));
+        let taken = turns.lock().unwrap().clone();
+        assert_eq!(taken.len(), count, "{taken:?}");
+        taken
+    };
+    for (n, who) in ["kit", "zoe"].into_iter().enumerate() {
+        send(&format!("for-{who}"), who);
+        // The same message again is still one.
+        send(&format!("for-{who}"), who);
+        let (whose, said) = taken(n + 1).pop().unwrap();
+        assert_eq!(whose, who);
+        assert!(said.contains("will follow by itself]"), "{said}");
+    }
+    ear.online.store(true, Ordering::SeqCst);
+    let mut late = taken(4).split_off(2);
+    late.sort();
+    for ((whose, said), who) in late.iter().zip(["kit", "zoe"]) {
+        assert_eq!(whose, who);
+        assert!(said.contains("call me back"), "{said}");
+    }
+    // Sent again for her, it is heard at once.
+    send("for-zoe-again", "zoe");
+    let (_, said) = taken(5).pop().unwrap();
+    assert!(said.contains("call me back"), "{said}");
+    client.shutdown();
+}
+
 #[test]
 fn a_bare_reaction_holds_up_nothing_sent_after_it() {
     let (rig, gate, _ear, turns) = files_rig();
@@ -3205,6 +3271,7 @@ fn cut_off_send(store: &ouro_arc::ArcStore, transport: &str, key: &str) {
         text: "half-sent".into(),
         composed_ui: None,
         attachments: vec![],
+        asked_by: None,
     })
     .unwrap();
     let digest: String = {

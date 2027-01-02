@@ -6,7 +6,8 @@
 //! nothing answered it since: no answer of its own landed, no recovery turn settled it, and no
 //! later turn in the same chat finished with an answer. A message that joined a running turn
 //! ([`ArcStore::join_turn`]) shares that turn's answer. A later speaking turn counts as answering what came before,
-//! because the sense host shows a chat's owed messages to every turn it runs there. It isn't shown one
+//! because the sense host shows a chat's owed messages to every turn it runs there; when another
+//! agent passes on asks, that holds for each person's asks apart. It isn't shown one
 //! that still waits for its own next try, so it doesn't answer that one
 //! ([`ArcStore::note_unshown`]). Only turns received since a cut-off are read, so an old failure never haunts a chat forever. A message
 //! that another machine took in is owed there ([`ArcStore::elsewhere`]), unless every copy hears
@@ -218,7 +219,14 @@ chat AS NOT MATERIALIZED (
                  AND (j.receipt IS NOT NULL OR j.status = 'attempted')) AS replied,
          (EXISTS (SELECT 1 FROM json_each(i.payload, '$.params.content_blocks') b
                   WHERE json_extract(b.value, '$.kind') = 'text')
-          OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
+          OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words,
+         -- Whose ask another agent passed on: an answer to one person's leaves another's owed.
+         CASE WHEN i.transport = 'a2a'
+              AND json_type(i.payload, '$.params.transport_meta.asked_by') <> 'null'
+         THEN coalesce(json_extract(i.payload, '$.params.transport_meta.asked_by.trust'), 'friend')
+           || coalesce(char(34) || json_extract(i.payload, '$.params.transport_meta.asked_by.who') || char(34),
+             json_array(json_extract(i.payload, '$.params.transport_meta.asked_by.name'),
+               json_extract(i.payload, '$.params.transport_meta.asked_by.chat'))) END AS asker
   FROM inbound_journal i JOIN sent t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
   AND NOT EXISTS (SELECT 1 FROM control_flags f
@@ -233,7 +241,7 @@ chat AS NOT MATERIALIZED (
        OR coalesce(json_extract(i.payload, '$.params.idempotency_key'), 'relay:') NOT LIKE 'relay:%')
 ),
 owed AS MATERIALIZED (
-  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id, c.answerer
+  SELECT c.seq, c.k, c.tr, c.conv, c.asker, c.at, c.lost, c.last_error, c.machine_id, c.answerer
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled
   AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
@@ -247,12 +255,12 @@ owed AS MATERIALIZED (
   AND NOT EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name IN ('peer-refused:' || c.k, 'peer-answered:' || c.k) AND f.value = 1)
 ),
--- The newest message answered in each chat that has one of those. One before all of them settles
--- none, so the search ends there: the chat may be long.
+-- The newest message answered for each person in each chat that has one of those. One before all of
+-- them settles none, so the search ends there: the chat may be long.
 answered AS MATERIALIZED (
-  SELECT o.tr, o.conv, max(
+  SELECT o.tr, o.conv, o.asker, max(
     coalesce((
-      SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
+      SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest AND c.asker IS o.asker
       AND substr(c.k, 1, 5) <> 'owed:'
       -- One that another turn read settles only itself: somebody else's before it can still wait.
       AND ((c.settled AND c.attempts > 0) OR (NOT c.lost AND (c.replied
@@ -266,24 +274,24 @@ answered AS MATERIALIZED (
       SELECT max((SELECT m.seq FROM inbound_journal m
                   WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))))
       FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
-      AND +c.seq > o.oldest
+      AND +c.seq > o.oldest AND c.asker IS o.asker
       AND (c.settled OR (NOT c.lost AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)))))
       ), 0)) AS s
-  FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
+  FROM (SELECT tr, conv, asker, min(seq) AS oldest FROM owed GROUP BY tr, conv, asker) o
 ),
 -- The owed messages some turn wasn't shown (see `unshown_flag`): the newest answer may not be
 -- theirs, so for these few each later one is looked at.
 unshown AS MATERIALIZED (
-  SELECT o.seq, o.k, o.tr, o.conv FROM owed o
+  SELECT o.seq, o.k, o.tr, o.conv, o.asker FROM owed o
   WHERE EXISTS (SELECT 1 FROM control_flags f WHERE f.name > 'unshown:' || o.k || char(10)
                 AND f.name < 'unshown:' || o.k || char(11) AND f.value = 1)
 ),
 unanswered AS MATERIALIZED (
   SELECT o.seq FROM unshown o
   WHERE NOT EXISTS (
-    SELECT 1 FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.seq
+    SELECT 1 FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.seq AND c.asker IS o.asker
     AND substr(c.k, 1, 5) <> 'owed:'
     AND NOT EXISTS (SELECT 1 FROM control_flags f
                     WHERE f.name = 'unshown:' || o.k || char(10) || c.answerer AND f.value = 1)
@@ -293,6 +301,7 @@ unanswered AS MATERIALIZED (
            AND c.words)))))
   AND NOT EXISTS (
     SELECT 1 FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
+    AND c.asker IS o.asker
     AND (SELECT m.seq FROM inbound_journal m
          WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))) >= o.seq
     AND NOT EXISTS (SELECT 1 FROM control_flags f
@@ -320,7 +329,7 @@ SELECT o.k, o.tr, o.conv, i.payload, o.at,
              WHERE w.idempotency_key = j.idempotency_key || ':whole'
              AND (w.receipt IS NOT NULL OR w.status = 'attempted')))), o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
-JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
+JOIN answered a ON a.tr = o.tr AND a.conv = o.conv AND a.asker IS o.asker
 WHERE o.seq > a.s OR o.seq IN (SELECT seq FROM unanswered)
 ORDER BY o.seq";
 

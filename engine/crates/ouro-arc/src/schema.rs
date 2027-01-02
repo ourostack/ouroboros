@@ -262,12 +262,14 @@ CREATE INDEX IF NOT EXISTS inbound_peer_board ON inbound_journal
 WHERE json_extract(payload, '$.params.transport_meta.peer') = 1;";
 
 /// A message somebody sent, with words in it, and not one handed on, back or late: a file's words
-/// that come after its message have a row of their own. The phone line files notes as the person's
+/// that come after its message have a row of their own. Nor is it an ask another agent passes on,
+/// which isn't its sender's own. The phone line files notes as the person's
 /// (`[call connected: you called …]`); only the one that says they rang counts.
 pub(crate) const WRITTEN: &str = "\
 json_extract(payload, '$.params.sender_external_id') IS NOT NULL
   AND json_extract(payload, '$.params.conversation_id') IS NOT NULL
   AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+  AND json_type(payload, '$.params.transport_meta.asked_by') IS NULL
   AND json_type(payload, '$.side_turn') IS NULL
   AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1
   AND coalesce(json_extract(payload, '$.params.idempotency_key'), '') NOT GLOB 'late-file:*'

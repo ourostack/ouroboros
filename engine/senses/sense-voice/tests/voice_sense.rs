@@ -200,6 +200,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
 
     // 4. Outbound speech -> the model hearing the caller triggers barge-in response.cancel + host notification.
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "speak-1".into(),
         transport: "voice_pstn".into(),

@@ -1386,7 +1386,7 @@ fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
     cp.id = format!("job-{id}");
     ApprovalStore::put(&rig.store, &cp).unwrap();
     let chat = dm("unused", "").conversation_id;
-    let ask = rig.host.put_question(&cp, id, "chat", &chat).unwrap();
+    let ask = rig.host.put_question(&cp, id, "chat", &chat, None).unwrap();
     let key = ask_send_key(&cp.id);
     (rig.host)
         .send_proactive("chat", &chat, &ask.text, &key)
@@ -6085,6 +6085,7 @@ fn legacy_unresolved_text_only_outbound_defers_replay_and_never_binds_replacemen
         }),
     );
     let legacy_text_only_params = OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
@@ -6893,6 +6894,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
         .unwrap();
 
     let card_a_outbound = OutboundParams {
+        asked_by: None,
         meta: ouro_sense_host::link::SenseLink::blank_meta(),
         idempotency_key: orphan_out_key.clone(),
         transport: "chat-dm".into(),
@@ -7129,6 +7131,7 @@ fn orphan_approval_payload_defers_replay_blocks_non_approval_and_rejects_mismatc
     ok_store.put(&cp_a).unwrap();
     let ok_out_key = "out:chat:chat-dm:m-ok:1";
     let ok_outbound = OutboundParams {
+        asked_by: None,
         meta: ouro_sense_host::link::SenseLink::blank_meta(),
         idempotency_key: ok_out_key.into(),
         transport: "chat-dm".into(),
@@ -7972,6 +7975,7 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
     // `(checkpoint_id, digest)`), while `side_effect_journal` holds an unreceipted `attempted`
     // row carrying an ordinary-text digest under the exact same outbound key!
     let approval_params = OutboundParams {
+        asked_by: None,
         meta: ouro_sense_host::link::SenseLink::blank_meta(),
         idempotency_key: out_key.clone(),
         transport: "chat-dm".into(),

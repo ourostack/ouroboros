@@ -3,7 +3,7 @@
 //! In a chat, the person writes to the agent. An email or another agent's message is a document
 //! somebody sent, and may quote anyone, so what it says is marked with who sent it.
 
-use crate::relay::is_relay;
+use crate::{identity, relay::is_relay};
 use ouro_core::outside::mark;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 
@@ -21,7 +21,8 @@ pub fn source(transport: &str, sender: &str) -> Option<String> {
     }
 }
 
-/// `words`, which `p` brought, marked when they are from outside.
+/// `words`, which `p` brought, marked when they are from outside. Whose ask another agent says it
+/// passes on is part of where they came from: that agent chose those words too.
 pub(crate) fn marked(p: &InboundParams, words: String) -> String {
     // The mail sense's own notice about an email it holds back, and what another of the agent's
     // sessions hands over, are the agent's side speaking.
@@ -30,7 +31,12 @@ pub(crate) fn marked(p: &InboundParams, words: String) -> String {
         return words;
     }
     match source(&p.transport, &p.sender_external_id) {
-        Some(from) => mark(&from, &words),
+        Some(mut from) => {
+            if let Some(asked) = identity::asked_by(p) {
+                from = format!("{from}, which says {}", identity::passed_on(&asked));
+            }
+            mark(&from, &words)
+        }
         None => words,
     }
 }

@@ -12,7 +12,7 @@ use crate::{compose, identity};
 use ouro_arc::{ArcStore, SideEffectStatus, TurnStatus};
 use ouro_core::exec::{OsRng, Rng, Trust};
 use ouro_core::policy::{ApprovalCheckpoint, answer_needs};
-use ouro_sense_sdk::{ContentBlock, DELIVERY_UNCONFIRMED, InboundParams};
+use ouro_sense_sdk::{AskedBy, ContentBlock, DELIVERY_UNCONFIRMED, InboundParams};
 use serde::{Deserialize, Serialize};
 
 /// Questions are numbered from 101, so low numbers stay the chat cards' own Approve and Deny.
@@ -96,6 +96,9 @@ pub struct Ask {
     /// What the job would run, when it is too long for `text`: the messages that go out first.
     #[serde(default)]
     pub before: Vec<String>,
+    /// Whom the job is for, when another agent passed on their ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<AskedBy>,
 }
 
 impl Ask {
@@ -279,14 +282,15 @@ impl Ask {
 }
 
 impl Host {
-    /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
-    /// gives the same one.
+    /// The question `checkpoint` puts to `conversation`: `title` names the job, and `asked_by`
+    /// whom another agent asked for it for. Asking again gives the same one.
     pub fn put_question(
         &self,
         checkpoint: &ApprovalCheckpoint,
         title: &str,
         sense: &str,
         conversation: &str,
+        asked_by: Option<AskedBy>,
     ) -> Result<Ask, String> {
         if let Some(ask) = self.asked(&checkpoint.id)? {
             return Ok(ask);
@@ -338,6 +342,7 @@ impl Host {
             expires_at_ms: prompt.expires_at_ms,
             text,
             before,
+            asked_by,
         };
         let body = serde_json::to_value(&ask).map_err(|e| e.to_string())?;
         store
@@ -374,15 +379,21 @@ impl Host {
             .map(|r| r.receipt.and_then(id)))
     }
 
-    /// The questions open in `p`'s chat that went out whole, lowest number first.
+    /// The questions open in `p`'s chat for whoever sent `p` that went out whole, lowest number
+    /// first.
     fn open_asks(&self, sense: &str, p: &InboundParams) -> Result<Vec<OpenAsk>, String> {
+        let only = self.only_for(sense, p);
         let waiting = self.inner.store.list_approvals(Some(self.now()));
         let mut open = Vec::new();
         for cp in waiting.map_err(|e| e.to_string())? {
             let Some(ask) = self.asked(&cp.id)? else {
                 continue;
             };
-            if !ask.is_in(sense, p) || !cp.stage.is_pending() || self.ask_answer(&cp.id)?.is_some()
+            let theirs = identity::is_for(ask.asked_by.as_ref(), only.as_deref());
+            if !ask.is_in(sense, p)
+                || !theirs
+                || !cp.stage.is_pending()
+                || self.ask_answer(&cp.id)?.is_some()
             {
                 continue;
             }
@@ -444,10 +455,13 @@ impl Host {
         })
     }
 
-    /// Every question `p`'s chat was ever asked.
+    /// Every question `p`'s chat was ever asked for whoever sent `p`.
     fn asks_in(&self, sense: &str, p: &InboundParams) -> Result<Vec<Ask>, String> {
         let mut asks = self.asks_of(&p.conversation_id)?;
-        asks.retain(|ask| ask.is_in(sense, p));
+        let only = self.only_for(sense, p);
+        asks.retain(|ask| {
+            ask.is_in(sense, p) && identity::is_for(ask.asked_by.as_ref(), only.as_deref())
+        });
         Ok(asks)
     }
 
@@ -568,9 +582,17 @@ impl Host {
         let replied = target
             .as_ref()
             .and_then(|id| open.iter().find(|o| o.sent.as_ref() == Some(id)));
-        let has_card = !matches!(cards, IngressApprovalContext::NoneOpen);
         let now = self.now();
+        let only = self.only_for(sense, p);
         let cards_here = self.waiting_cards(&conv_key(&p.transport, &p.conversation_id));
+        let (cards_here, others): (Vec<_>, Vec<_>) =
+            (cards_here.into_iter()).partition(|card| card.is_for(only.as_deref()));
+        let has_card = match cards.cards() {
+            [] => !matches!(cards, IngressApprovalContext::NoneOpen),
+            sent_to => sent_to
+                .iter()
+                .any(|b| !others.iter().any(|card| b.is(card))),
+        };
         let (ran_out, live): (Vec<_>, Vec<_>) =
             cards_here.into_iter().partition(|card| card.expired(now));
 
@@ -590,17 +612,12 @@ impl Host {
                 }
                 || match has_card {
                     // One answered since the cards were read.
-                    true => self
-                        .unheard_answers(&p.transport, &p.conversation_id)
-                        .is_none_or(|answers| {
-                            let known = |id: &str| {
-                                (cards.cards().iter()).any(|card| card.checkpoint_id == id)
-                            };
-                            answers.iter().any(|a| !known(&a.checkpoint_id))
-                        }),
-                    false => {
-                        open.len() == 1 && self.may_mean_another(&p.transport, &p.conversation_id)
-                    }
+                    true => self.unheard_answers(sense, p).is_none_or(|answers| {
+                        let known =
+                            |id: &str| (cards.cards().iter()).any(|card| card.checkpoint_id == id);
+                        answers.iter().any(|a| !known(&a.checkpoint_id))
+                    }),
+                    false => open.len() == 1 && self.may_mean_another(sense, p),
                 };
         }
         let names_card =
@@ -711,6 +728,14 @@ impl Host {
         (self.inner.config.binding(sense))
             .and_then(|b| identity::bind_inbound(b, &self.inner.friends, p, || false).ok())
             .map_or(Trust::Stranger, |sender| sender.effective)
+    }
+
+    /// Whose requests `p` may answer and hear of, when another agent passes it on for one of
+    /// several people ([`identity::kept_to`]). What that agent says of them counts only as far as
+    /// the agent itself is trusted.
+    pub(super) fn only_for(&self, sense: &str, p: &InboundParams) -> Option<String> {
+        let asked = identity::asked_by(p)?;
+        identity::kept_to(Some(&asked), self.trust_of(sense, p))
     }
 
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {

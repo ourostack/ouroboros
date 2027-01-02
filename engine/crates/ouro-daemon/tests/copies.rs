@@ -35,7 +35,7 @@ use ouro_daemon::{
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{Copies as _, Host, HostParts, Refusal};
+use ouro_sense_host::host::{Address, Copies as _, Host, HostParts, Refusal};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
@@ -8812,6 +8812,7 @@ fn has_words_for_chat_one(copy: &Copy, text: &str) -> Relayed {
         text,
         in_reply_to: None,
         key: "tool:words",
+        asked_by: None,
     };
     let chat = "a:1-chat-one";
     let relayed = copy.host.relay("teams", chat, &handed, Trust::Family);
@@ -9516,6 +9517,57 @@ fn conversation_completed_in_another_thread_is_neither_quoted_nor_called_missing
     let same = ask(&b, &there, "red", "red question");
     assert!(same.contains("red thread words"), "{same}");
     assert!(!same.contains("blue thread words"), "{same}");
+}
+
+/// One agent asks for several people in one chat, and each of them hears only of their own.
+#[test]
+fn conversation_for_one_person_an_agent_asks_for_quotes_nobody_else_it_asks_for() {
+    const PEER: &str = "did:key:friend";
+    let w = World::new();
+    for machine in ["mini", "studio"] {
+        let ids = [json!({"provider": "a2a", "externalId": PEER})];
+        let peer =
+            json!({"id": "peer", "name": "Peer", "trustLevel": "friend", "externalIds": ids});
+        std::fs::write(w.root(machine).join("friends/peer.json"), peer.to_string()).unwrap();
+    }
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let on = |copy: &Copy| {
+        let phone = Phone {
+            sent: Arc::default(),
+            chat: Arc::default(),
+            clock: w.clock.clone(),
+            unconfirmed: false,
+        };
+        w.connect_as("a2a", copy, Capabilities::default(), Arc::new(phone))
+    };
+    let (here, there) = (on(&a), on(&b));
+    let ask = |copy: &Copy, sense: &SenseClient, name: &str, text: &str| {
+        w.clock.advance(SECOND);
+        let message = InboundParams {
+            idempotency_key: format!("a2a:{text}"),
+            transport: "a2a".into(),
+            conversation_id: PEER.into(),
+            sender_external_id: PEER.into(),
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            transport_meta: json!({"peer": true,
+                "asked_by": {"name": name, "trust": "friend", "who": name}}),
+            ..w.in_teams()
+        };
+        assert!(sense.send_inbound(&message).unwrap().accepted);
+        assert!(copy.host.wait_idle(Duration::from_secs(30)));
+        copy.last_asked()
+    };
+    a.copies.beat();
+    b.copies.beat();
+    ask(&a, &here, "Zoe", "the gate opens with PLUM");
+    a.copies.beat();
+    b.copies.beat();
+    let kit = ask(&b, &there, "Kit", "is the boat dry?");
+    assert!(!kit.contains("PLUM"), "{kit}");
+    assert!(!kit.contains("history may be missing"), "{kit}");
+    let zoe = ask(&b, &there, "Zoe", "what opens it?");
+    assert!(zoe.contains("the gate opens with PLUM"), "{zoe}");
+    assert!(!zoe.contains("is the boat dry?"), "{zoe}");
 }
 
 #[test]
@@ -11071,6 +11123,7 @@ fn hand_a_line_in(copy: &Copy, sense: &str, chat: &str) {
         text: "Your train leaves at nine.",
         in_reply_to: None,
         key: "line-1",
+        asked_by: None,
     };
     let relayed = (copy.host).relay(sense, chat, &handed, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
@@ -11762,6 +11815,12 @@ fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
         !said.never_sent && said.why.contains("may have"),
         "{said:?}"
     );
+    // Made again by a newer version, which also says who asked, it is still that call.
+    let input = json!({
+        "sense": "teams", "conversation_id": "chat-ari", "text": "dinner?",
+        "asked_by": {"trust": "family"},
+    });
+    assert!(second.copies.carries(true, "cli:here", "call-1", &input));
     w.pass(60 * MINUTE, &[&second]);
     w.pass(MINUTE, &[&first, &second]);
     first.copies.make_calls();
@@ -11774,6 +11833,46 @@ fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
     );
     assert!(said.is_ok(), "{said:?}");
     assert_eq!(sent_by(&teams), 1);
+}
+
+#[test]
+fn an_ask_made_again_is_the_call_already_left_and_another_persons_is_not() {
+    let (w, _first, second, _teams) = teams_on_the_first();
+    let input = |who: &str, session: &str, message: &str| {
+        json!({
+            "sense": "teams", "conversation_id": "chat-ari", "text": "dinner?",
+            "asked_by": {"trust": "friend", "who": who, "message": message},
+            "asked_in": {"session": session, "whose": "kit", "reply": null},
+        })
+    };
+    let (copies, left) = (
+        Arc::clone(&second.copies),
+        input("a1", "imessage:kit", "m-1"),
+    );
+    let sending = std::thread::spawn(move || {
+        let cancel = CancelToken::new();
+        let what = For::SendMessage;
+        copies.send_through_another(
+            what,
+            "cli:here",
+            Trust::Friend,
+            "call-1",
+            &left,
+            &[],
+            &cancel,
+        )
+    });
+    let said = until_sent(&w, &[&second], sending).unwrap_err();
+    assert!(said.why.contains("may have"), "{said:?}");
+    let known = |input: &Value| second.copies.carries(true, "cli:here", "call-2", input);
+    // Another message of Kit's, and a machine that has its own reference for him.
+    assert!(known(&input("a1", "imessage:kit", "m-2")));
+    assert!(known(&input("b2", "imessage:kit", "m-2")));
+    assert!(!known(&input("b2", "imessage:nora", "m-3")));
+    // With no place to tell by, the reference does.
+    let mut bare = input("b2", "", "m-2");
+    bare.as_object_mut().unwrap().remove("asked_in");
+    assert!(!known(&bare));
 }
 
 #[test]
@@ -12037,10 +12136,13 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
     );
     let (id, replayed) = b
         .host
-        .send_proactive_with_receipt_in_chat(
-            "a2a",
-            &receiver.did,
-            None,
+        .send_proactive_to(
+            &Address {
+                sense_id: "a2a",
+                conversation_id: &receiver.did,
+                in_reply_to: None,
+                asked_by: None,
+            },
             "Copy answer interrupted after submission",
             &[],
             &interrupted,
@@ -13394,6 +13496,14 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
         assert!(!shown(copy, &short));
     }
     assert_eq!(listed(&copied, &short).2, json!(true));
+
+    // A guest's turn can't tell whose watch it is, and nor can this machine.
+    let by_a_guest =
+        told.copies
+            .cancel_unknown(&noted, "a2a:peer", Trust::Friend, &CancelToken::new());
+    let why = by_a_guest.unwrap_err();
+    assert!(why.contains("can't be reached now"), "{why}");
+    assert!(told.store.list("watch_cancels").unwrap().is_empty());
 
     for (by, id) in [(&copied, &long), (&told, &noted)] {
         let done = tool_on(by, "cancel_scheduled_task", json!({"id": id})).unwrap();

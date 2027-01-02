@@ -2,7 +2,8 @@
 
 use crate::proprioception::room_left::CanWait;
 use crate::{
-    Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
+    Daemon, Delivered, TurnRequest, hands::tools, outbound_record::TakenSends, push_line,
+    recent_exchange, resume, send_results,
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
 use ouro_core::cut::cut;
@@ -16,8 +17,10 @@ use ouro_core::{
 use ouro_mind::now::{Piece, What};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS, Unanswered, split_headings};
+use ouro_sense_host::identity;
 use ouro_sense_host::runner::ReplyTo;
-use ouro_sense_sdk::ActionName;
+use ouro_sense_sdk::{ActionName, InboundParams};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -385,6 +388,22 @@ impl Rest {
         can_wait: &mut CanWait,
     ) -> Self {
         let now = daemon.clock.now_ms();
+        let prior = continuing
+            .and_then(|i| history.get(i))
+            .and_then(resume::turn_key);
+        // A turn for a person another agent asked for owes only what that person asked.
+        let heard = daemon
+            .for_asker(req, prior.or(req.inbound_key.as_deref()))
+            .map(|asker| {
+                recent_exchange::heard_by(
+                    req.trust.min(Trust::Friend),
+                    req.reply_to.as_ref(),
+                    history,
+                    history.len(),
+                    &TakenSends::of(history).read_for(Some(asker)),
+                )
+            });
+        let asked_here = heard.as_deref().unwrap_or(history);
         let mut owed = Vec::new();
         if req.group.is_some() || req.reply_to.is_some() {
             let agent = &daemon.bundle().agent.name;
@@ -394,7 +413,7 @@ impl Rest {
             if let Some(facts) = crate::room::facts(before, req, agent, now, last_sent) {
                 push_line(evidence, &daemon.redactor.redact(&facts));
             }
-            let (rhythm, questions) = recent_exchange::turn_taking(history, req, agent, now);
+            let (rhythm, questions) = recent_exchange::turn_taking(asked_here, req, agent, now);
             if !rhythm.is_empty() {
                 let line = daemon.redactor.redact(&rhythm);
                 // In a group it is part of how to talk there.
@@ -414,8 +433,15 @@ impl Rest {
                 &to.conversation_id,
                 now.saturating_sub(OWED_WINDOW_MS),
             ) {
+                let asker = req.asked_by.as_ref().map(identity::asker_key);
                 for m in messages {
                     let p = &m.payload["params"];
+                    let theirs = InboundParams::deserialize(p).map_or(true, |p| {
+                        identity::asked_by(&p).as_ref().map(identity::asker_key) == asker
+                    });
+                    if !theirs {
+                        continue;
+                    }
                     let text = p["content_blocks"]
                         .as_array()
                         .into_iter()
@@ -457,15 +483,12 @@ impl Rest {
         let journal = owed.split_off(questions);
         // The opening context stays as it was. For rest, reconstruct the questions before
         // this turn spoke, then apply only its own sends, even if another turn ran between tries.
-        let prior = continuing
-            .and_then(|i| history.get(i))
-            .and_then(resume::turn_key);
         if let Some(id) = prior
             && req.reply_to.is_some()
             && let Some(start) = history.iter().position(|m| resume::turn_key(m) == Some(id))
         {
             owed = recent_exchange::at_opening(
-                &history[..=start],
+                &asked_here[..=start],
                 req,
                 &daemon.bundle().agent.name,
                 now,

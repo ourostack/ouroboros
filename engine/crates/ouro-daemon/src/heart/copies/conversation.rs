@@ -13,6 +13,7 @@ use ouro_core::telemetry::{NotesRead, NotesReadEnd};
 use ouro_core::{Message, Role, Trust};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::host::looked_at;
+use ouro_sense_host::identity;
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use std::sync::TryLockError;
@@ -131,6 +132,9 @@ pub(super) struct Exchange {
     /// An empty thread is the chat itself; old notes do not identify their thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread: Option<String>,
+    /// Whose ask another agent passed on with it, empty for that agent's own; old notes do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asker: Option<String>,
     /// Who wrote it, in a group.
     from: Option<String>,
     audience: String,
@@ -234,6 +238,11 @@ fn audience(p: &InboundParams) -> Option<String> {
         people
     ]);
     Some(crate::sha256_hex(place.to_string().as_bytes()))
+}
+
+/// What tells the person whose ask `p` passes on from the others its sender asks for.
+fn asker(p: &InboundParams) -> Option<String> {
+    identity::asked_by(p).map(|asked| identity::asker_key(&asked))
 }
 
 fn is_group(p: &InboundParams) -> bool {
@@ -607,6 +616,7 @@ impl Copies {
             joined: joined.into_iter().map(|(id, _)| id).collect(),
             chat: t.chat,
             thread: Some(thread(&p).unwrap_or_default().to_string()),
+            asker: Some(asker(&p).unwrap_or_default()),
             from: is_group(&p).then(|| p.sender_external_id.clone()),
             audience,
             at_ms,
@@ -1014,6 +1024,7 @@ impl Copies {
                 .collect();
             (gap, peers)
         };
+        let asker = opening.and_then(|o| asker(&o.first));
         let mut seen = HashSet::new();
         let mut covered = HashSet::from([key]);
         covered.extend(outbound_record::sends_from_outside(history));
@@ -1039,6 +1050,17 @@ impl Copies {
                 }
                 if opening.is_none_or(|o| e.audience != o.audience) {
                     unseen.push(e.key.as_str());
+                    continue;
+                }
+                // A turn for one person isn't told what the same agent asked for another.
+                if asker.is_some() && e.asker != asker {
+                    match &e.asker {
+                        Some(_) => covered.insert(e.key.as_str()),
+                        None => {
+                            unseen.push(e.key.as_str());
+                            false
+                        }
+                    };
                     continue;
                 }
                 // Which corrections joined a turn is forgotten after 7 days.

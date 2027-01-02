@@ -1458,6 +1458,7 @@ mod tests {
                 text,
                 in_reply_to: None,
                 key,
+                asked_by: None,
             };
             let framed = line.framed();
             let payload = json!({"params": {"content_blocks": [{"type": "text", "text": framed}]}});

@@ -999,6 +999,7 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
         session_id: session.into(),
         text: text.into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "imessage".into(),
             external_id: SAM_PHONE.into(),
             friend_id: friend_id.map(Into::into),
@@ -1510,6 +1511,7 @@ fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<S
     w.sam_writes("k1", "find a table for tonight");
     w.gate.wait_reached(1);
     let handed = Handed {
+        asked_by: None,
         from: "cli",
         text: TRAIN,
         in_reply_to: None,
@@ -1798,6 +1800,7 @@ fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
                     text: "Still on the table.",
                     in_reply_to: Some("question-1"),
                     key: "A-update",
+                    asked_by: None,
                 };
                 assert_eq!(
                     w.host.relay("imessage", SAM_CHAT, &update, Trust::Family),
@@ -1845,6 +1848,7 @@ fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
                 text: TRAIN,
                 in_reply_to: Some(answer_to),
                 key: "B-answer",
+                asked_by: None,
             };
             assert_eq!(
                 w.host.relay("imessage", SAM_CHAT, &answer, Trust::Family),
@@ -2054,6 +2058,7 @@ fn a_fresh_question_in_another_thread_does_not_postpone_an_older_answer() {
         text: "Tomorrow too.",
         in_reply_to: Some("question-2"),
         key: "fresh-answer",
+        asked_by: None,
     };
     assert_eq!(
         w.host.relay("imessage", SAM_CHAT, &fresh, Trust::Family),
@@ -2178,6 +2183,7 @@ fn omitted_lines(chats: &[&str]) -> SenseWorld {
         let thread = format!("thread-{n}");
         for chat in chats {
             let item = Handed {
+                asked_by: None,
                 from: &format!("writer-{n}"),
                 text: &format!("News for {chat}, item {n}."),
                 key: &format!("{chat}-{n}"),
@@ -2259,6 +2265,7 @@ fn six_omitted_lines_in_each_busy_chat_wake_once_per_chat() {
 fn a_replayed_line_does_not_hide_a_new_one_or_show_a_friend_the_chat() {
     let chat = Conversation::new(&[]);
     let item = |key, text| Handed {
+        asked_by: None,
         from: "cli",
         key,
         text,
@@ -2324,6 +2331,7 @@ fn a_replayed_line_does_not_hide_a_new_one_or_show_a_friend_the_chat() {
 fn a_shared_wake_distinguishes_replies_sent_before_a_later_line() {
     let chat = Conversation::new(&[]);
     let first = Handed {
+        asked_by: None,
         from: "cli",
         text: TRAIN,
         key: "first",
@@ -2377,6 +2385,7 @@ fn a_shared_wake_hides_the_keys_of_links_in_replies_and_keeps_the_handed_ones() 
         text: handed,
         key,
         in_reply_to,
+        asked_by: None,
     };
     let got = [format!("Here it is: {replied}")];
     for lines in [
@@ -2468,6 +2477,7 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
         w.sam_writes("k1", "find a table for tonight");
         w.gate.wait_reached(1);
         let handed = Handed {
+            asked_by: None,
             from: "cli",
             text: TRAIN,
             in_reply_to: None,
@@ -2512,6 +2522,7 @@ fn asked(request: &ouro_core::ModelRequest) -> String {
 fn a_one_word_line_is_not_called_said_for_turning_up_in_another_answer() {
     let chat = Conversation::new(&[]);
     let handed = Handed {
+        asked_by: None,
         from: "imessage:chat-iris",
         text: "Yes",
         in_reply_to: None,
@@ -2592,7 +2603,9 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
     ] {
         let chat = Conversation::new(&[]);
         let handed = Handed {
+            asked_by: None,
             from,
+
             text: TRAIN,
             in_reply_to: None,
             key: "train",

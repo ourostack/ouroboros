@@ -1,7 +1,8 @@
 use crate::config::SenseBinding;
 use crate::friends::{FriendDirectory, FriendRecord};
 use ouro_core::exec::{Trust, effective_trust};
-use ouro_sense_sdk::InboundParams;
+use ouro_sense_sdk::{AskedBy, InboundParams};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSender {
@@ -13,6 +14,8 @@ pub struct BoundSender {
     pub friend_trust: Trust,
     pub ceiling: Trust,
     pub effective: Trust,
+    /// Whose ask another agent says its message passes on; `effective` is no more than their trust.
+    pub asked_by: Option<AskedBy>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -56,6 +59,7 @@ pub fn bind_in_tenant(
         friend_trust,
         ceiling,
         effective: effective_trust(friend_trust, ceiling),
+        asked_by: None,
     })
 }
 
@@ -118,6 +122,10 @@ pub fn bind_inbound(
         sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
     }
     cap_unlisted_peer(&binding.sense_id, &mut sender, &p.transport_meta);
+    sender.asked_by = asked_by(p);
+    if let Some(asked) = &sender.asked_by {
+        sender.effective = effective_trust(sender.effective, trust_of(asked));
+    }
     Ok(sender)
 }
 
@@ -170,6 +178,101 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
         return format!("only {known}");
     }
     format!("{known}, {also}")
+}
+
+/// Whose ask another agent says `p` passes on.
+pub fn asked_by(p: &InboundParams) -> Option<AskedBy> {
+    (p.transport == "a2a")
+        .then(|| AskedBy::read(&p.transport_meta["asked_by"]))
+        .flatten()
+}
+
+/// How far the agent that passed on an ask trusts who asked.
+pub fn trust_of(asked: &AskedBy) -> Trust {
+    let trust = asked.trust.as_deref().map(str::to_ascii_lowercase);
+    trust
+        .and_then(|t| Trust::parse(&t))
+        .unwrap_or(Trust::Friend)
+}
+
+/// Whose ask the agent that wrote a message says it passes on. That agent chose every word of it.
+pub(crate) fn passed_on(asked: &AskedBy) -> String {
+    let clean = |said: &str| {
+        let kept = said.replace(['[', ']', '<', '>'], " ");
+        kept.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let name = asked.name.as_deref().map(clean).filter(|n| !n.is_empty());
+    let mut said = format!("{} asked for this", name.as_deref().unwrap_or("someone"));
+    if let Some(chat) = &asked.chat {
+        said.push_str(&format!(" in {}", clean(chat)));
+    }
+    if let Some(id) = &asked.message {
+        said.push_str(&format!(" (message {})", clean(id)));
+    }
+    said.push_str(match trust_of(asked) {
+        _ if asked.trust.is_none() => " and not how far it trusts them",
+        Trust::Family => " and trusts them as family",
+        Trust::Friend | Trust::Own => " and trusts them as a friend",
+        Trust::Acquaintance => " and trusts them as an acquaintance",
+        Trust::Stranger => " and trusts them as a stranger",
+    });
+    said
+}
+
+/// What tells the people one agent passes on asks for apart, on one line: how far they are
+/// trusted, and the agent's reference for them, else their name and chat. The journal's
+/// `OWED_SQL` groups by the same.
+pub fn asker_key(asked: &AskedBy) -> String {
+    let trust = trust_of(asked);
+    match &asked.who {
+        Some(who) => json!([trust.as_str(), who]),
+        None => json!([trust.as_str(), asked.name, asked.chat]),
+    }
+    .to_string()
+}
+
+/// Whom a sender trusted this far is kept to, of the people one agent passes on asks for: whoever
+/// it says asked. `None` for everyone's, which the sender's own words and Family get.
+pub(crate) fn kept_to(asked: Option<&AskedBy>, effective: Trust) -> Option<String> {
+    asked.filter(|_| effective < Trust::Family).map(asker_key)
+}
+
+/// Whether what `asked` asked for is for a sender [`kept_to`] `only`.
+pub(crate) fn is_for(asked: Option<&AskedBy>, only: Option<&str>) -> bool {
+    only.is_none_or(|only| asked.map(asker_key).as_deref() == Some(only))
+}
+
+/// Whether `a` and `b`, from one sender, pass on the same person's ask, or neither does. One turn
+/// runs at one trust and passes on one name, so messages that differ in this never share one.
+pub(crate) fn same_asker(a: &InboundParams, b: &InboundParams) -> bool {
+    let who = |p| asked_by(p).map(|asked| asker_key(&asked));
+    who(a) == who(b)
+}
+
+/// Whether what the agent sent `p`'s chat, saved with `sent_for` as its `asked_by`, was for the
+/// person whose ask `p` passes on, or both were the sender's own.
+pub(crate) fn sent_for_asker(p: &InboundParams, sent_for: &Value) -> bool {
+    let who = |asked: Option<AskedBy>| asked.map(|asked| asker_key(&asked));
+    p.transport != "a2a" || who(asked_by(p)) == who(AskedBy::read(sent_for))
+}
+
+/// Writes whose ask `p` passes on in one form before it is journaled, so everything that reads it
+/// there agrees on who it was. A trust that names no level is left out. Somebody it gives neither
+/// a reference nor a name is known by the message, however often that one is read: two people it
+/// says nothing of are never taken for one.
+pub(crate) fn settle_asker(p: &mut InboundParams) {
+    let asked = asked_by(p).map(|asked| AskedBy {
+        trust: (asked.trust.as_deref())
+            .and_then(|t| Trust::parse(&t.to_ascii_lowercase()))
+            .map(|t| t.as_str().into()),
+        ..asked.known_by(&p.idempotency_key)
+    });
+    if let Some(meta) = p.transport_meta.as_object_mut()
+        && meta.contains_key("asked_by")
+        && p.transport == "a2a"
+    {
+        meta.insert("asked_by".into(), json!(asked));
+    }
 }
 
 /// The A2A sense trusts a sender above Friend only when it vouches that the signer's DID is in

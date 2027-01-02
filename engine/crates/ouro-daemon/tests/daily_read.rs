@@ -76,16 +76,20 @@ impl World {
 
     /// `from` writes `text` in `chat`, an hour after the last thing that happened.
     fn hears(&self, from: &str, chat: &str, text: &str) {
+        self.hears_over("imessage", from, chat, text);
+    }
+
+    fn hears_over(&self, sense: &str, from: &str, chat: &str, text: &str) {
         self.clock.advance(HOUR);
         let now = self.clock.now_ms();
-        let payload = json!({"sense_id": "imessage", "params": {
-            "conversation_id": chat, "transport": "imessage", "sender_external_id": from,
+        let payload = json!({"sense_id": sense, "params": {
+            "conversation_id": chat, "transport": sense, "sender_external_id": from,
             "content_blocks": [{"kind": "text", "text": text}],
             "transport_meta": {"message_id": format!("m{now}")},
         }});
-        let key = format!("imessage:imessage:bb:msg:{now}");
+        let key = format!("{sense}:{sense}:bb:msg:{now}");
         let event = InboundEvent {
-            transport: "imessage",
+            transport: sense,
             idempotency_key: &key,
             payload: &payload,
         };
@@ -630,6 +634,36 @@ fn a_model_picking_for_a_mixed_chat_reads_its_words_and_never_the_private_note()
     assert_eq!(reader.requests().len(), 1);
 }
 
+/// What one person asked through another agent is kept nowhere that the next person it asks for
+/// could look it up, even if the agent's record is too old to say what it is.
+#[test]
+fn what_a_peer_passes_on_is_not_kept_nor_shown_to_the_next_person_it_asks_for() {
+    const PEER: &str = "did:key:butler";
+    let w = world();
+    let butler = json!({
+        "id": "butler", "name": "Butler", "trustLevel": "friend",
+        "externalIds": [{"provider": "a2a", "externalId": PEER}],
+    });
+    let root = w.daemon.bundle().root();
+    write(root, "friends/butler.json", &butler.to_string());
+    w.hears_over("a2a", PEER, PEER, MEMO);
+    w.reads_the_day(memo());
+    assert!(w.lines().is_empty());
+
+    // One was kept before that.
+    let session = format!("a2a:{PEER}");
+    let line = json!({
+        "who": "Butler", "words": MEMO, "title": "orchard memo", "session": session,
+        "createdAt": "2026-12-10T02:00:00Z",
+    });
+    w.arc().put_record(KIND_KEPT_WORDS, "old", &line).unwrap();
+    let asked = json!({"query": "orchard"});
+    let theirs = w.recall(&session, Trust::Friend, asked.clone());
+    assert!(!theirs.contains("lease"), "{theirs}");
+    let own = w.recall("cli:main", Trust::Family, asked);
+    assert!(own.contains("lease"), "{own}");
+}
+
 #[test]
 fn a_day_with_nothing_in_it_saves_nothing_and_asks_nothing() {
     let w = world();
@@ -652,6 +686,7 @@ fn a_day_with_nothing_in_it_saves_nothing_and_asks_nothing() {
         text: MEMO,
         in_reply_to: None,
         key: "k",
+        asked_by: None,
     }
     .framed();
     w.hears("kit", "kit", &handed);

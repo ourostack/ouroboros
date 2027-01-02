@@ -1831,8 +1831,11 @@ impl ArcStore {
         self.transaction(|tx| complete_turn_in(tx, inbound_key, ended))
     }
 
-    /// Where the files people sent in `session` are kept.
-    pub fn files_sent_in(&self, session: &str) -> Result<Vec<PathBuf>> {
+    /// Where the files people sent in `session` are kept, each with the person another agent sent it
+    /// on for, if it said who: the `whose` of that person's work as a list, less the trust it
+    /// starts with, since a person can come to be trusted more or less. One path comes once for
+    /// each person it was sent on for.
+    pub fn files_sent_in(&self, session: &str) -> Result<Vec<(PathBuf, Option<Value>)>> {
         let unified = serde_json::json!(crate::UNIFIED_THREAD_TRANSPORTS).to_string();
         self.read_transaction(|tx| {
             let mut sent = tx.conn().prepare(
@@ -1840,16 +1843,28 @@ impl ArcStore {
                    SELECT payload, json_extract(payload, '$.session') AS named,
                           coalesce(json_extract(payload, '$.params.transport'), transport) AS via,
                           json_extract(payload, '$.params.conversation_id') AS conv,
-                          json_extract(payload, '$.params.thread_id') AS thread
+                          json_extract(payload, '$.params.thread_id') AS thread,
+                          json_extract(payload, '$.params.transport_meta.asked_by') AS asked
                    FROM inbound_journal WHERE json_array_length(payload, '$.params.attachments') > 0)
-                 SELECT DISTINCT json_extract(file.value, '$.path') AS path
+                 SELECT DISTINCT json_extract(file.value, '$.path') AS path,
+                   CASE WHEN via <> 'a2a' THEN NULL
+                   WHEN asked ->> '$.who' IS NOT NULL
+                   THEN json_array(asked ->> '$.who')
+                   WHEN asked ->> '$.name' IS NOT NULL
+                   THEN json_array(asked ->> '$.name', asked ->> '$.chat') END
                  FROM sent, json_each(payload, '$.params.attachments') file
                  WHERE path IS NOT NULL AND ?1 = coalesce(named, via || ':' || conv || CASE
                    WHEN thread IS NULL OR via IN (SELECT value FROM json_each(?2)) THEN ''
                    ELSE '#' || thread END)",
             )?;
-            let paths = sent.query_map([session, &unified], |row| row.get::<_, String>(0))?;
-            Ok(paths.map(|p| p.map(PathBuf::from)).collect::<rusqlite::Result<_>>()?)
+            let mut rows = sent.query([session, &unified])?;
+            let mut files = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sent_for: Option<String> = row.get(1)?;
+                let sent_for = sent_for.map(|whose| serde_json::from_str(&whose)).transpose()?;
+                files.push((PathBuf::from(row.get::<_, String>(0)?), sent_for));
+            }
+            Ok(files)
         })
     }
 
@@ -2985,6 +3000,9 @@ impl ArcStore {
             match tx.get_record(kind, &notice.id)? {
                 Some(record) if pending_peer_notice(&record, &rec.digest) => {
                     let mut body = serde_json::to_value(notice)?;
+                    if let Some(made_for) = record.body.get("made_for") {
+                        body["made_for"] = made_for.clone();
+                    }
                     if event == "side_effect.unknown" {
                         // The refusal, spent on the attempt that was cut off, named the session
                         // it came from. The words saved with it still do.

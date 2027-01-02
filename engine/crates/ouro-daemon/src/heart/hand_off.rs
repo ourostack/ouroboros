@@ -29,7 +29,7 @@ use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use crate::proprioception::card_words::CardDesks;
 use ouro_arc::{
-    ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
+    ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, MadeFor, Record, ScheduledTask,
     TASK_PAUSED, TASK_WATCHING, format_iso8601_utc,
 };
 use ouro_core::exec::{Answering, UnderWay};
@@ -40,7 +40,7 @@ use ouro_core::{
     ToolDescriptor, ToolExecutor, ToolOutcome, TriedModel, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
-use ouro_hands::alarms::brief;
+use ouro_hands::alarms::{HANDED_OFF, brief};
 use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use ouro_sense_host::control::{WaitWord, wait_word};
@@ -657,9 +657,6 @@ impl HandOff {
 pub(crate) const NOT_AGAIN: &str =
     "Only don't send the same request again, or reword it until a model says yes.";
 
-/// How the id of every handed-off job begins.
-const PREFIX: &str = "handoff-";
-
 /// The job kept for scheduled task `id`, if it is one that was handed off.
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
@@ -882,19 +879,23 @@ fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
 pub(crate) fn is_of_one(id: &str) -> bool {
     let id = id.strip_prefix(super::scheduler::LOST).unwrap_or(id);
     let id = id.strip_prefix(super::scheduler::REFUSED).unwrap_or(id);
-    fresh_look::is_look(id) || id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
+    fresh_look::is_look(id)
+        || id
+            .strip_prefix("wake-")
+            .unwrap_or(id)
+            .starts_with(HANDED_OFF)
+}
+
+/// Whether a turn with `trust` may see `task`: a handed-off job, and what tells of it, only with
+/// the trust it was handed off with.
+pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
+    resolve_task_trust(task) <= trust || !is_of_one(&task.id)
 }
 
 /// Whether task `id` is a handed-off job itself. From its start to its end, questions included, it
 /// has the work.
 pub(crate) fn is_job(id: &str) -> bool {
-    id.starts_with(PREFIX)
-}
-
-/// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
-/// it was handed off with.
-pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
-    resolve_task_trust(task) <= trust || !is_of_one(&task.id)
+    id.starts_with(HANDED_OFF)
 }
 
 /// Whether `task` stays with the machine it was made on: what `keeps_record` names, or what a
@@ -1162,7 +1163,8 @@ SELECT json_quote(CASE WHEN r.brought AND r.parent IS NOT NULL THEN r.parent
     ))
   ) THEN r.id END) FROM request r";
 
-/// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
+/// The `hand_off` tool: hands a job off, says something to one, or asks from inside one. `by` is
+/// whom the turn runs for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn call(
     store: &ArcStore,
@@ -1174,6 +1176,7 @@ pub(crate) fn call(
     ctx: &ToolContext,
     tools: Option<&Tools>,
     cancel: &CancelToken,
+    by: Option<MadeFor>,
 ) -> Result<Value, String> {
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
@@ -1188,8 +1191,18 @@ pub(crate) fn call(
             ctx,
             tools,
             cancel,
+            by,
         ),
-        (false, true, false) => say(store, redactor, now_ms, input, ctx, tools, cancel),
+        (false, true, false) => say(
+            store,
+            redactor,
+            now_ms,
+            input,
+            ctx,
+            tools,
+            cancel,
+            by.as_ref(),
+        ),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
             "pass one of these: `job` with `done_when` to hand a job off, `id` with `say` to tell \
@@ -1248,6 +1261,7 @@ fn start(
     ctx: &ToolContext,
     tools: Option<&Tools>,
     cancel: &CancelToken,
+    made_for: Option<MadeFor>,
 ) -> Result<Value, String> {
     if of_job(store, &ctx.session_id) {
         return Err(
@@ -1287,7 +1301,9 @@ fn start(
     };
     let tool = tool_for(input, ctx, tools)?;
     let asker = ouro_hands::chat_of(Some(store), ctx);
-    let asked = host.and_then(|host| who_asked(host, &asker, answer_to.as_ref(), ctx.trust));
+    let asked = host
+        .filter(|_| !is_passed_on(made_for.as_ref()))
+        .and_then(|host| who_asked(host, &asker, answer_to.as_ref(), ctx.trust));
     let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
     let live_cards = |root: &Path, text: &str| {
         let named = CardDesks::read(root).named(text, []);
@@ -1314,7 +1330,7 @@ fn start(
             }
             theirs
         });
-    let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
+    let made = format!("{HANDED_OFF}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
     let mut rows = Vec::new();
     let mut briefs = Vec::new();
@@ -1391,6 +1407,7 @@ fn start(
         let trust = ctx.trust.as_str();
         let mut task = store.wake_task(id.clone(), gist(job), prompt, trust, now_ms);
         task.created_by_session = Some(asker.clone());
+        task.made_for = made_for.clone();
         // The scan starts it. A build that doesn't know this kind of job leaves it alone.
         task.status = TASK_WATCHING.into();
         let record = HandOff {
@@ -1468,6 +1485,12 @@ fn start(
         done["not_started"] = json!(not_started);
     }
     Ok(done)
+}
+
+/// Whether another agent passed on the ask. Its chat says who wrote there last, not for whom, so a
+/// job's news goes there by a turn that runs for that person.
+pub(super) fn is_passed_on(by: Option<&MadeFor>) -> bool {
+    by.is_some_and(|by| by.agent.is_some())
 }
 
 /// Who asked for what `asker` hands off at `trust`, and in which thread its answer goes.
@@ -1828,6 +1851,7 @@ fn watched(arc: &ArcStore, id: &str) -> Result<Option<Run>, String> {
 }
 
 /// Tells a job more. A link in what its coding tool's commands print is for the asker alone.
+#[allow(clippy::too_many_arguments)]
 fn say(
     store: &ArcStore,
     redactor: &SecretRedactor,
@@ -1836,8 +1860,9 @@ fn say(
     ctx: &ToolContext,
     tools: Option<&Tools>,
     cancel: &CancelToken,
+    by: Option<&MadeFor>,
 ) -> Result<Value, String> {
-    let said = say_whole(store, redactor, now_ms, input, ctx, tools, cancel);
+    let said = say_whole(store, redactor, now_ms, input, ctx, tools, cancel, by);
     let job = text(input, "id").and_then(|id| of(store, id));
     if job.is_none_or(|job| job.asker == ouro_hands::chat_of(Some(store), ctx)) {
         return said;
@@ -1883,6 +1908,7 @@ pub(crate) fn hide_from_others(store: &ArcStore, id: &str, said: &Value) -> Valu
     shown
 }
 
+#[allow(clippy::too_many_arguments)]
 fn say_whole(
     store: &ArcStore,
     redactor: &SecretRedactor,
@@ -1891,6 +1917,7 @@ fn say_whole(
     ctx: &ToolContext,
     tools: Option<&Tools>,
     cancel: &CancelToken,
+    by: Option<&MadeFor>,
 ) -> Result<Value, String> {
     let (Some(id), Some(words)) = (text(input, "id"), text(input, "say")) else {
         return Err("`id` and `say` go together: which job, and what to tell it".into());
@@ -1904,7 +1931,8 @@ fn say_whole(
     let chat = ouro_hands::chat_of(Some(store), ctx);
     let waits_for = asks::waits_for(store, id, now_ms).unwrap_or_default();
     let may = |job: &HandOff, task: &ScheduledTask| {
-        if ctx.trust.is_guest() && job.asker != chat {
+        let same = job.asker == chat && MadeFor::same(task.made_for.as_ref(), by);
+        if ctx.trust.is_guest() && !same {
             return Err(format!("no job `{id}` was handed off in this chat"));
         }
         if resolve_task_trust(task) > ctx.trust {
@@ -2450,6 +2478,9 @@ pub(super) fn tell_refused(
     };
     let to = json!({"sense": sense, "conversation_id": chat});
     let from = format!("scheduled:{}", task.id);
+    if is_passed_on(task.made_for.as_ref()) {
+        return Ok(false);
+    }
     let Some((sense, asked)) = who_asked(host, &from, Some(&to), trust) else {
         return Ok(false);
     };
@@ -3296,7 +3327,9 @@ fn tell_guess(
     };
     let trust = resolve_task_trust(&task.body);
     let untold = job.held_by_guess && job.holds != job.holds_told;
-    if !untold || job.done || job.ended.is_some() || turn_that_may_hear(arc, &job.asker, trust) {
+    let by = task.body.made_for.as_ref();
+    let hears = || turn_that_may_hear(arc, &job.asker, trust, by);
+    if !untold || job.done || job.ended.is_some() || hears() {
         return Ok(());
     }
     let Some((sense, asked)) = who_asked(host, &job.asker, job.answer_to.as_ref(), trust) else {
@@ -3338,7 +3371,8 @@ fn wake(
         return Ok(());
     }
     let trust = resolve_task_trust(&task.body);
-    let hears = |session: &str| turn_that_may_hear(arc, session, trust);
+    let by = task.body.made_for.clone();
+    let hears = |session: &str| turn_that_may_hear(arc, session, trust, by.as_ref());
     if let Some(refused) = row.job.told_by_refusal() {
         if hears(refused) {
             return Ok(());
@@ -3366,6 +3400,7 @@ fn wake(
             return Ok(());
         }
         let to = row.job.answer_to.as_ref();
+        let host = host.filter(|_| !is_passed_on(by.as_ref()));
         row.job.asked = host.and_then(|host| who_asked(host, &row.job.asker, to, trust));
     }
     let what = match news.kind {
@@ -3408,6 +3443,7 @@ fn wake(
         now_ms,
     );
     wake.created_by_session = Some(row.job.asker.clone());
+    wake.made_for = by;
     if let Some(to) = &row.job.answer_to {
         wake.target_sense = text(to, "sense").map(Into::into);
         wake.target_conversation_id = text(to, "conversation_id").map(Into::into);
@@ -3579,7 +3615,7 @@ fn another_asks(arc: &ArcStore, session: &str, id: &str, job: &HandOff) -> bool 
     let refused = job.told_by_refusal().filter(|other| *other != session);
     if job.news.is_some() {
         return refused.is_some_and(|other| {
-            turn_that_may_hear(arc, other, Trust::Stranger)
+            runs(arc, other, |_| true)
                 || woken_in(arc, other).is_some_and(|task| task.status == "running")
                 || sent_since_refused(arc, other, id, job)
         });
@@ -3636,11 +3672,26 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
 /// A turn that runs, for the jobs of its chat.
 struct RunningTurn {
     turn: CancelToken,
-    trust: Trust,
+    hearer: Hearer,
     /// It goes on after an answer to what it asked, or after the time for one.
     goes_on: bool,
     /// What one that [heeds its chat](InTurn::heeds_its_chat) has read.
     heeds: Option<Arc<AtomicU64>>,
+}
+
+/// How far a running turn is trusted, and whom it runs for.
+#[derive(Clone)]
+struct Hearer {
+    trust: Trust,
+    by: Option<MadeFor>,
+}
+
+impl Hearer {
+    /// Whether it is told what was found or made with `trust` for `by`. Not even the owner's turn
+    /// takes what somebody else waits for: they would never hear it.
+    fn hears(&self, trust: Trust, by: Option<&MadeFor>) -> bool {
+        self.trust >= trust && MadeFor::same(self.by.as_ref(), by)
+    }
 }
 
 type Pauses = HashMap<(PathBuf, String), Vec<Weak<Pause>>>;
@@ -3662,10 +3713,15 @@ fn running_turns() -> MutexGuard<'static, Running> {
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a turn runs in `session` that may hear what a job with `trust` says. One left behind for
-/// dead may never return, so it hears nothing.
-pub(super) fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
-    runs(arc, session, |turn| turn.trust >= trust)
+/// Whether a turn runs in `session` that may hear what a job with `trust`, made for `by`, says. One
+/// left behind for dead may never return, so it hears nothing.
+pub(super) fn turn_that_may_hear(
+    arc: &ArcStore,
+    session: &str,
+    trust: Trust,
+    by: Option<&MadeFor>,
+) -> bool {
+    runs(arc, session, |turn| turn.hearer.hears(trust, by))
 }
 
 /// Whether a turn that goes on after an answer runs in `session`.
@@ -3903,7 +3959,9 @@ pub(crate) fn heard_word(
         }
         newest.seq = seq.max(newest.seq);
     }
-    let jobs = handed_off_in(arc, session, trust).into_iter();
+    // What somebody else asked for through another agent isn't the agent's to stop by a word.
+    let hearer = Hearer { trust, by: None };
+    let jobs = handed_off_in(arc, session, &hearer).into_iter();
     let jobs = jobs.filter(|(_, job)| asker.is_none_or(|friend| job.asked_for_by(friend)));
     // No command of a coding tool has it stand still, so the turn that answers sees to that one.
     let jobs = jobs.filter(|(_, job)| job.tool.is_none());
@@ -3986,7 +4044,9 @@ pub(crate) fn at_work(
             && (job.began_ms == 0
                 || task.is_some_and(|t| ["active", "running"].contains(&&*t.body.status)))
     };
-    let jobs = handed_off_in(arc, session, trust).into_iter();
+    // As in [`heard_word`], not what somebody else asked for through another agent.
+    let hearer = Hearer { trust, by: None };
+    let jobs = handed_off_in(arc, session, &hearer).into_iter();
     let jobs = jobs.filter(|(id, job)| works(id, job));
     jobs.map(|(id, job)| AtWork {
         heard: job.heard(),
@@ -4168,7 +4228,7 @@ pub(crate) struct InTurn<'a> {
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
     turn: CancelToken,
-    trust: Trust,
+    hearer: Hearer,
     /// The key of the message it answers.
     answers: Option<String>,
     goes_on: bool,
@@ -4177,6 +4237,7 @@ pub(crate) struct InTurn<'a> {
 }
 
 impl<'a> InTurn<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         arc: &'a ArcStore,
         redactor: &'a SecretRedactor,
@@ -4185,11 +4246,13 @@ impl<'a> InTurn<'a> {
         trust: Trust,
         answers: Option<&str>,
         goes_on: bool,
+        by: Option<MadeFor>,
     ) -> Self {
+        let hearer = Hearer { trust, by };
         let key = turn_key(arc, session);
         let running = RunningTurn {
             turn: turn.clone(),
-            trust,
+            hearer: hearer.clone(),
             goes_on,
             heeds: None,
         };
@@ -4202,7 +4265,7 @@ impl<'a> InTurn<'a> {
             redactor,
             key,
             turn: turn.clone(),
-            trust,
+            hearer,
             answers: answers.map(Into::into),
             goes_on,
             read: Arc::default(),
@@ -4251,8 +4314,13 @@ impl<'a> InTurn<'a> {
                 message.joined_by_another();
             }
         }
-        let mut news = news(self.arc, &self.key.1, self.trust, history);
-        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
+        let mut news = news(self.arc, &self.key.1, &self.hearer, history);
+        news.extend(looks::news(
+            self.arc,
+            &self.key.1,
+            self.hearer.trust,
+            history,
+        ));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -4299,8 +4367,8 @@ impl<'a> InTurn<'a> {
             settle_own(self.arc, id, history, ended, refusal.as_ref());
         }
         if !refused {
-            settle(self.arc, session, self.trust, history);
-            looks::settle(self.arc, session, self.trust, history);
+            settle(self.arc, session, &self.hearer, history);
+            looks::settle(self.arc, session, self.hearer.trust, history);
         }
     }
 }
@@ -4392,7 +4460,7 @@ fn heeds(
 
 /// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
 /// the questions that wait for an answer from there, and what its own job has been told.
-fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+fn news(arc: &ArcStore, session: &str, hearer: &Hearer, history: &[Message]) -> Vec<String> {
     let mut news = Vec::new();
     if let Some(id) = session.strip_prefix("scheduled:")
         && let Some(job) = of(arc, id)
@@ -4415,14 +4483,14 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
             }
         }
     }
-    for (id, job) in handed_off_in(arc, session, trust) {
+    for (id, job) in handed_off_in(arc, session, hearer) {
         let head = job.hold_head(&id);
         let tells = job.holds != job.holds_told && job.ended.is_none();
         if tells && answered(history, &head).is_none() {
             news.push(format!("{head}\n{}", job.hold_body(&id)));
         }
     }
-    for (id, _) in asked_here(arc, session, trust) {
+    for (id, _) in asked_here(arc, session, hearer) {
         let held = is_held(&id);
         // Read after that, so a `say` that has just been refused shows here.
         let Some(job) = of(arc, &id) else { continue };
@@ -4437,7 +4505,7 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
             (None, None) => continue,
         };
         if kind != Kind::Asks || !another_asks(arc, session, &id, &job) {
-            let said = job.body(&id, trust, kind, &text);
+            let said = job.body(&id, hearer.trust, kind, &text);
             news.push(format!("{}\n{said}", job.head(&id)));
         } else if answered(history, &job.aside_head(&id)).is_none() {
             news.push(job.aside(&id, &text));
@@ -4480,9 +4548,9 @@ fn settle_own(
 }
 
 /// Marks what the model of a turn that finished in `session` answered after as told.
-fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
+fn settle(arc: &ArcStore, session: &str, hearer: &Hearer, history: &[Message]) {
     // Unsaved, it is told again: twice rather than never.
-    for (id, job) in handed_off_in(arc, session, trust) {
+    for (id, job) in handed_off_in(arc, session, hearer) {
         let hold = job.holds;
         if hold != job.holds_told && answered(history, &job.hold_head(&id)) == Some(true) {
             let _ = update(arc, &id, |job, _| {
@@ -4491,7 +4559,7 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
             });
         }
     }
-    for (id, job) in asked_here(arc, session, trust) {
+    for (id, job) in asked_here(arc, session, hearer) {
         let head = job.head(&id);
         if job.news.is_some() && answered_news(history, &id, &job) == Some(true) {
             let _ = update(arc, &id, |job, _| {
@@ -4504,24 +4572,24 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
     }
 }
 
-/// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
-fn handed_off_in(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
-    unfinished(arc, trust, |job| job.asker == session)
+/// The unfinished jobs handed off in `session` that `hearer` may hear of.
+fn handed_off_in(arc: &ArcStore, session: &str, hearer: &Hearer) -> Vec<(String, HandOff)> {
+    unfinished(arc, hearer, |job| job.asker == session)
 }
 
 /// Those whose news a turn in `session` reads there: a chat gets it as a message, unless a
 /// question of the job refused it.
-fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
-    unfinished(arc, trust, |job| {
+fn asked_here(arc: &ArcStore, session: &str, hearer: &Hearer) -> Vec<(String, HandOff)> {
+    unfinished(arc, hearer, |job| {
         let refused = job.told_by_refusal() == Some(session);
         refused || job.asker == session && job.asked.is_none()
     })
 }
 
-/// The unfinished jobs like this that a turn with `trust` may hear of.
+/// The unfinished jobs like this that `hearer` may hear of.
 fn unfinished(
     arc: &ArcStore,
-    trust: Trust,
+    hearer: &Hearer,
     like: impl Fn(&HandOff) -> bool,
 ) -> Vec<(String, HandOff)> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
@@ -4532,7 +4600,7 @@ fn unfinished(
         }
         let task = arc.get_scheduled_task(&rec.id).ok()??.body;
         let may = task.status != "cancelled"
-            && resolve_task_trust(&task) <= trust
+            && hearer.hears(resolve_task_trust(&task), task.made_for.as_ref())
             && !arc.elsewhere()(task.machine_id.as_deref());
         may.then_some((rec.id, job))
     });
@@ -4557,6 +4625,7 @@ mod turn_tests {
             Trust::Friend,
             None,
             false,
+            None,
         );
         let newer = InTurn::begin(
             &arc,
@@ -4566,11 +4635,12 @@ mod turn_tests {
             Trust::Family,
             None,
             false,
+            None,
         );
         drop(older);
-        assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Family, None));
         drop(newer);
-        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend, None));
     }
 
     #[test]
@@ -4586,6 +4656,7 @@ mod turn_tests {
             Trust::Family,
             None,
             false,
+            None,
         );
         let newer = InTurn::begin(
             &arc,
@@ -4595,6 +4666,7 @@ mod turn_tests {
             Trust::Friend,
             None,
             false,
+            None,
         );
         let another = InTurn::begin(
             &arc,
@@ -4604,15 +4676,16 @@ mod turn_tests {
             Trust::Friend,
             None,
             false,
+            None,
         );
-        assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Family, None));
         drop(older);
-        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
-        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family, None));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend, None));
         drop(newer);
-        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend, None));
         drop(another);
-        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend, None));
     }
 
     /// What a job does after somebody else in the group told it something may be for either of them.
@@ -4675,6 +4748,7 @@ mod turn_tests {
             Trust::Family,
             None,
             true,
+            None,
         );
         // She tells it more herself, and a guest elsewhere can't tell it anything.
         tells("nora", "teams:group");
@@ -4699,9 +4773,18 @@ mod turn_tests {
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let redactor = SecretRedactor::new();
         let stuck = CancelToken::new();
-        let older = InTurn::begin(&arc, &redactor, "chat", &stuck, Trust::Family, None, false);
+        let older = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &stuck,
+            Trust::Family,
+            None,
+            false,
+            None,
+        );
         stuck.abandon();
-        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend, None));
         let newer = InTurn::begin(
             &arc,
             &redactor,
@@ -4710,11 +4793,12 @@ mod turn_tests {
             Trust::Friend,
             None,
             false,
+            None,
         );
-        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
-        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend, None));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family, None));
         drop(newer);
-        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend, None));
         drop(older);
         assert!(running_turns().get(&turn_key(&arc, "chat")).is_none());
     }
@@ -4743,7 +4827,7 @@ mod turn_tests {
         redactor: &'a SecretRedactor,
         turn: &CancelToken,
     ) -> InTurn<'a> {
-        let running = InTurn::begin(arc, redactor, JOB, turn, Trust::Family, None, false);
+        let running = InTurn::begin(arc, redactor, JOB, turn, Trust::Family, None, false, None);
         stands_still_when_told(arc, JOB, turn, || false);
         running.heeds_its_chat(turn);
         running
@@ -4784,7 +4868,16 @@ mod turn_tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let (redactor, turn) = (SecretRedactor::new(), CancelToken::new());
-        let chat = InTurn::begin(&arc, &redactor, "chat", &turn, Trust::Family, None, false);
+        let chat = InTurn::begin(
+            &arc,
+            &redactor,
+            "chat",
+            &turn,
+            Trust::Family,
+            None,
+            false,
+            None,
+        );
         stands_still_when_told(&arc, "chat", &turn, || false);
         chat.heeds_its_chat(&turn);
         writes(&arc, WaitWord::GoOn, 2);
@@ -5042,6 +5135,7 @@ mod turn_tests {
             Trust::Family,
             None,
             false,
+            None,
         );
         let newer = InTurn::begin(
             &arc,
@@ -5051,6 +5145,7 @@ mod turn_tests {
             Trust::Family,
             None,
             false,
+            None,
         );
         drop(older);
         let mut scan = Scan::default();
@@ -5228,6 +5323,7 @@ mod tests {
             &chat,
             None,
             &CancelToken::new(),
+            None,
         )
         .unwrap();
         assert!(!works.has_unread_words() && !started_then.has_unread_words());

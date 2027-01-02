@@ -3,15 +3,27 @@
 //! [`crate::Daemon::steer_turn`] and the `steer_session` tool reach either through [`Steering`],
 //! so one session can tap another's running turn on the shoulder.
 
-use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
-use ouro_arc::Moment;
-use ouro_core::exec::{CancelToken, Progress, WeakTurn};
+use crate::proprioception::askers::Place;
+use crate::proprioception::receipts;
+use crate::{OwnTurn, TurnRequest};
+use ouro_arc::{ArcStore, MadeFor, Moment};
+use ouro_core::ToolDescriptor;
+use ouro_core::exec::{
+    CancelToken, Progress, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, WeakTurn,
+};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
+use ouro_core::waiting::BESIDE;
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::host::Host;
-use ouro_sense_host::identity::GroupChat;
+use ouro_sense_host::identity::{GroupChat, asker_key};
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
+use ouro_sense_sdk::{AskedBy, InboundParams};
+use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 type SaidReaders = (Option<String>, Option<GroupChat>);
@@ -48,6 +60,296 @@ struct Read {
     saved: HashMap<String, u64>,
     /// Shown to the running turn, which isn't saved yet: a turn that fails showed nothing.
     shown: HashMap<String, u64>,
+}
+
+/// Who began a turn, for what it sends another agent.
+#[derive(Debug, Clone)]
+pub(crate) struct Asker {
+    /// Who asked the agent whose message began it.
+    passed_on: Option<AskedBy>,
+    /// The conversation of the agent whose message began it.
+    agent: Option<String>,
+    /// The person or agent it answers, when it knows them.
+    person: Option<AskedBy>,
+    /// What tells who it answers from others in the same session.
+    whose: String,
+    /// The `send_message` arguments that reach where it was asked.
+    reply: Option<Value>,
+    /// The session it was asked in, when that isn't the turn's own.
+    chat: Option<String>,
+}
+
+/// Whose ask a message to another agent passes on.
+pub(crate) enum PassesOn {
+    /// As the agent it goes to said it.
+    Back(AskedBy),
+    /// Someone who asked in `place`.
+    On(AskedBy, Place),
+}
+
+/// The chat of `session`: someone answered beside a busy turn asked in the same one.
+fn chat_of(session: &str) -> String {
+    session.strip_suffix(BESIDE).unwrap_or(session).into()
+}
+
+impl Asker {
+    /// Where they asked, for a turn that runs in `session`.
+    fn chat_in(&self, session: &str) -> String {
+        self.chat.clone().unwrap_or_else(|| chat_of(session))
+    }
+
+    pub(crate) fn of(req: &TurnRequest) -> Self {
+        let to = req.reply_to.as_ref();
+        let known = req.sender_name.is_some() || req.friend_id.is_some();
+        let whose = match (&req.asked_by, &req.friend_id, &req.sender_name) {
+            (Some(first), ..) if first.who.is_some() || first.name.is_some() => asker_key(first),
+            // A friend's record here is the agent's, not the person's it says nothing of.
+            (None, Some(who), _) | (None, _, Some(who)) => who.clone(),
+            // Two people it doesn't know are never taken for one.
+            _ => {
+                let key = req.inbound_key.as_deref().unwrap_or_default();
+                ouro_arc::answers(key).into()
+            }
+        };
+        // An agent's thread is no address of its own, but the agent is still who wrote. Somebody
+        // else can start a turn in its chat too, from this machine.
+        let wrote = req.asked_by.is_some() || req.transport.as_deref() == Some(receipts::PEERS);
+        let threaded = || {
+            let of = req
+                .session
+                .strip_prefix(receipts::PEERS)?
+                .strip_prefix(':')?;
+            Some(of.split('#').next().unwrap_or(of).to_string())
+        };
+        let peer = match to {
+            Some(to) => (to.sense == receipts::PEERS).then(|| to.conversation_id.clone()),
+            None => threaded().filter(|_| wrote),
+        };
+        let reply = match (to, &peer) {
+            (Some(to), _) => Some((to.sense.as_str(), &to.conversation_id)),
+            (None, Some(peer)) => Some((receipts::PEERS, peer)),
+            (None, None) => None,
+        };
+        Self {
+            whose,
+            chat: None,
+            // Without the thread: one person has one reference in a chat, whatever they answer.
+            reply: reply.map(|(sense, chat)| json!({"sense": sense, "conversation_id": chat})),
+            passed_on: req.asked_by.clone(),
+            agent: peer,
+            person: known.then(|| AskedBy {
+                name: req.sender_name.clone(),
+                trust: None,
+                chat: req.transport.clone(),
+                message: to
+                    .and_then(|to| to.message_id.clone())
+                    .or_else(|| req.inbound_key.clone()),
+                who: None,
+            }),
+        }
+    }
+
+    /// Who the task that runs in `session` was made for.
+    pub(crate) fn of_task(arc: &ArcStore, session: &str) -> Option<Self> {
+        let id = session.strip_prefix("scheduled:")?;
+        Some(arc.get_scheduled_task(id).ok()??.body.made_for?.into())
+    }
+
+    /// Who the turn they began runs for, in `session` or a sub-agent of it.
+    pub(crate) fn runs_for(&self, session: &str) -> Option<MadeFor> {
+        let asked = self.passed_on.as_ref().or(self.person.as_ref())?;
+        Some(MadeFor {
+            asked: json!(asked),
+            // Kept apart from the rest even if it can't be told which agent said it.
+            agent: (self.passed_on.is_some()).then(|| self.agent.clone().unwrap_or_default()),
+            whose: self.whose.clone(),
+            chat: self.chat_in(session.split("/sub-").next().unwrap_or(session)),
+            reply: self.reply.clone(),
+        })
+    }
+
+    /// Whose ask another agent passed on.
+    pub(crate) fn passed_on(&self) -> Option<&AskedBy> {
+        self.passed_on.as_ref()
+    }
+
+    /// Who began `session`'s turn that goes on after an approval, from the message that began it:
+    /// the sense that brought it, what it said and its key.
+    pub(crate) fn of_message(
+        bundle_root: &Path,
+        session: &str,
+        (sense, p, key): (&str, &InboundParams, &str),
+    ) -> Self {
+        let tenant = ouro_sense_host::host::tenant_of(p);
+        let friend = BundleFriends::new(bundle_root).lookup_in_tenant(
+            &p.transport,
+            &p.sender_external_id,
+            tenant,
+        );
+        let mut req = TurnRequest::new(session, "");
+        req.asked_by = ouro_sense_host::identity::asked_by(p);
+        req.transport = Some(p.transport.clone());
+        req.inbound_key = Some(key.into());
+        (req.friend_id, req.sender_name) = friend.map(|f| (f.id, f.name)).unzip();
+        let here = p.transport == receipts::PEERS
+            || session == format!("{}:{}", p.transport, p.conversation_id);
+        req.reply_to = here.then(|| ReplyTo {
+            sense: sense.into(),
+            conversation_id: p.conversation_id.clone(),
+            message_id: p.transport_meta["message_id"].as_str().map(String::from),
+            in_reply_to: None,
+        });
+        Self::of(&req)
+    }
+}
+
+impl From<MadeFor> for Asker {
+    /// Who a piece of work made for `by` is made for when it goes on.
+    fn from(by: MadeFor) -> Self {
+        let asked = AskedBy::read(&by.asked);
+        let (passed_on, person) = match &by.agent {
+            Some(_) => (asked, None),
+            None => (None, asked),
+        };
+        // Work an agent asked for in its own name is answered to it as before.
+        let itself = by
+            .reply
+            .as_ref()
+            .filter(|to| to["sense"] == receipts::PEERS);
+        let itself = itself.and_then(|to| to["conversation_id"].as_str().map(String::from));
+        Self {
+            passed_on,
+            person,
+            agent: by.agent.or(itself),
+            whose: by.whose,
+            reply: by.reply,
+            chat: Some(by.chat),
+        }
+    }
+}
+
+std::thread_local! {
+    /// Who the tool call on this thread is made for.
+    static CALLED_FOR: RefCell<Option<Arc<Asker>>> = const { RefCell::new(None) };
+}
+
+fn called_for() -> Option<Arc<Asker>> {
+    CALLED_FOR.with_borrow(Clone::clone)
+}
+
+/// A turn's tools, or its sub-agents', whose every call is made for whoever began that turn. A call
+/// can end after somebody else's turn began in the same chat, so the chat can't say whose it is.
+struct CalledFor {
+    asker: Option<Arc<Asker>>,
+    tools: Arc<dyn ToolExecutor>,
+}
+
+/// `tools`, with each call made for `asker`.
+pub(crate) fn made_for(
+    asker: Option<Arc<Asker>>,
+    tools: Arc<dyn ToolExecutor>,
+) -> Arc<dyn ToolExecutor> {
+    Arc::new(CalledFor { asker, tools })
+}
+
+/// Puts back whoever the thread's call was made for, also when the call panics.
+struct Before(Option<Arc<Asker>>);
+
+impl Drop for Before {
+    fn drop(&mut self) {
+        CALLED_FOR.set(self.0.take());
+    }
+}
+
+impl CalledFor {
+    fn begin(&self) -> Before {
+        Before(CALLED_FOR.replace(self.asker.clone()))
+    }
+}
+
+impl ToolExecutor for CalledFor {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let _before = self.begin();
+        self.tools.execute(call, ctx)
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let _before = self.begin();
+        self.tools.execute_cancellable(call, ctx, cancel)
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
+    }
+}
+
+/// Who the call being made in `session` is for, when its turn knows: what a task it makes keeps.
+pub(crate) fn runs_for(session: &str) -> Option<MadeFor> {
+    called_for()?.runs_for(session)
+}
+
+/// Whose ask another agent passed on for the call being made.
+pub(crate) fn passed_on() -> Option<AskedBy> {
+    called_for()?.passed_on.clone()
+}
+
+/// Whether another agent asked for the call being made in its own name, known by a friend record
+/// or not.
+pub(crate) fn in_own_name() -> bool {
+    called_for().is_some_and(|asker| asker.agent.is_some() && asker.passed_on.is_none())
+}
+
+/// Whose ask a message `session`'s turn, trusted at `trust`, sends another agent passes on.
+/// `goes_to` says whether that agent is the one with a given id. A sub-agent's message is the
+/// turn's that started it. `None` when it is this agent's own work, or its answer to that agent.
+pub(crate) fn asked_by(
+    session: &str,
+    trust: Trust,
+    goes_to: impl Fn(&str) -> bool,
+) -> Option<PassesOn> {
+    let asker = called_for();
+    let asker = asker.as_deref();
+    let session = session.split("/sub-").next().unwrap_or(session);
+    let asked = match asker {
+        // Back to the agent that said it, as it said it: how far this one trusts that agent
+        // says nothing about who asked.
+        Some(Asker {
+            passed_on: Some(first),
+            agent: Some(agent),
+            ..
+        }) if goes_to(agent) => return Some(PassesOn::Back(first.clone())),
+        Some(Asker {
+            passed_on: Some(first),
+            ..
+        }) => first.clone(),
+        Some(asker) if asker.agent.as_deref().is_some_and(&goes_to) => return None,
+        Some(Asker {
+            person: Some(person),
+            ..
+        }) if trust != Trust::Own => person.clone(),
+        _ if trust.is_guest() => AskedBy::default(),
+        _ => return None,
+    };
+    let asked = AskedBy {
+        trust: Some(trust.as_str().into()),
+        who: None,
+        ..asked
+    };
+    let place = Place {
+        session: asker.map_or_else(|| chat_of(session), |a| a.chat_in(session)),
+        whose: asker.map(|a| a.whose.clone()).unwrap_or_default(),
+        reply: asker.and_then(|a| a.reply.clone()),
+    };
+    Some(PassesOn::On(asked, place))
 }
 
 impl Steering {
@@ -377,5 +679,236 @@ mod tests {
         assert_eq!(in_look(&newer).unwrap(), "Thanks");
         assert!(in_look(&Turn::new("chat", 0)).is_none());
         assert!(steering.asked().is_none());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod asker_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Has this thread's calls made for `asker` from here on.
+    fn begin(asker: Asker) {
+        CALLED_FOR.set(Some(Arc::new(asker)));
+    }
+
+    /// Says whose its call is, before and after it is held.
+    struct Held(Barrier);
+
+    impl ToolExecutor for Held {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+
+        fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            let whose = || runs_for(&ctx.session_id).map(|by| by.whose);
+            let before = whose();
+            if call.name == "held" {
+                self.0.wait();
+                self.0.wait();
+            }
+            ToolOutcome::ok(json!([before, whose()]).to_string())
+        }
+    }
+
+    /// What went wrong: a turn that stalled and came back during somebody else's made that one run
+    /// as its own person, and what its last call made was kept as theirs.
+    #[test]
+    fn a_call_that_ends_late_is_still_made_for_whoever_its_turn_was() {
+        let held = Arc::new(Held(Barrier::new(2)));
+        let turn = |who: &str| {
+            let mut req = TurnRequest::new("a2a:biscuit", "Look at the boat.");
+            req.asked_by = Some(AskedBy {
+                who: Some(who.into()),
+                ..AskedBy::default()
+            });
+            let asker = Arc::new(Asker::of(&req));
+            let whose = asker.whose.clone();
+            (made_for(Some(asker), held.clone()), whose)
+        };
+        let calls = |tools: &dyn ToolExecutor, name: &str, cancellable: bool| {
+            let call = ToolCall {
+                id: "1".into(),
+                name: name.into(),
+                input: json!({}),
+            };
+            let ctx = ToolContext {
+                bundle_id: "agent".into(),
+                session_id: "a2a:biscuit".into(),
+                trust: Trust::Friend,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            };
+            let done = match cancellable {
+                true => tools.execute_cancellable(&call, &ctx, &CancelToken::new()),
+                false => tools.execute(&call, &ctx),
+            };
+            serde_json::from_str::<Value>(&done.content).unwrap()
+        };
+        let ((kit, kits), (zoe, zoes)) = (turn("b2"), turn("c3"));
+        assert_ne!(kits, zoes);
+        std::thread::scope(|scope| {
+            let late = scope.spawn(|| calls(kit.as_ref(), "held", true));
+            held.0.wait();
+            assert_eq!(calls(zoe.as_ref(), "look", false), json!([zoes, zoes]));
+            held.0.wait();
+            assert_eq!(late.join().unwrap(), json!([kits, kits]));
+        });
+        assert_eq!(calls(zoe.as_ref(), "look", true), json!([zoes, zoes]));
+        assert!(called_for().is_none(), "nothing of a call is left behind");
+        assert!(kit.descriptors().is_empty() && kit.why_missing("look").is_none());
+    }
+
+    /// What a turn makes belongs to whoever another agent asked for, in a thread too, and two
+    /// people that agent says nothing of are never taken for one.
+    #[test]
+    fn a_task_is_kept_to_whoever_its_turn_ran_for() {
+        let made = |session: &str, asked: Option<AskedBy>, key: &str| {
+            let mut req = TurnRequest::new(session, "Remind me.");
+            req.asked_by = asked;
+            req.inbound_key = Some(key.into());
+            req.transport = Some(receipts::PEERS.into());
+            // The agent's own record, which says nothing of who it asks for.
+            req.friend_id = Some("friend-biscuit".into());
+            req.sender_name = Some("Biscuit".into());
+            begin(Asker::of(&req));
+            runs_for(&format!("{session}/sub-1"))
+        };
+        let kit = AskedBy {
+            who: Some("b2".into()),
+            ..AskedBy::default()
+        };
+        let same = |a: &Option<MadeFor>, b: &Option<MadeFor>| MadeFor::same(a.as_ref(), b.as_ref());
+        let threaded = made("a2a:biscuit#t", Some(kit.clone()), "a2a:1");
+        let of = threaded.clone().unwrap();
+        assert_eq!(of.agent.as_deref(), Some("biscuit"));
+        assert_eq!(of.reply.unwrap()["conversation_id"], "biscuit");
+        assert!(same(&threaded, &made("a2a:biscuit#t", Some(kit), "a2a:2")));
+        let unsaid = |key: &str| made("a2a:biscuit", Some(AskedBy::default()), key);
+        assert!(!same(&unsaid("a2a:3"), &threaded));
+        assert!(!same(&unsaid("a2a:3"), &unsaid("a2a:4")));
+        assert!(same(&unsaid("a2a:3"), &unsaid("a2a:3")), "its own wake");
+        // The sense host names somebody unsaid by their message, which a side turn and the one
+        // it hands back to run under keys of their own.
+        let by =
+            |of: &str, key: &str| made("a2a:biscuit", Some(AskedBy::default().known_by(of)), key);
+        let beside = by("7", "side:a2a:7");
+        assert!(same(&beside, &by("7", "back:a2a:7")) && same(&beside, &by("7", "a2a:7")));
+        assert!(!same(&beside, &by("8", "side:a2a:8")));
+        // What it asks for in its own name goes back to it as no one else's, from a thread too.
+        for session in ["a2a:biscuit", "a2a:biscuit#t"] {
+            let own = made(session, None, "a2a:5");
+            assert_eq!(own.as_ref().unwrap().agent, None);
+            assert!(!same(&own, &threaded) && !same(&own, &unsaid("a2a:6")));
+            made(session, None, "a2a:5");
+            let to = |to: &str| asked_by(session, Trust::Friend, |id| id == to);
+            assert!(to("biscuit").is_none(), "{session}");
+            let Some(PassesOn::On(on, _)) = to("crumpet") else {
+                panic!("{session} asks another agent for it");
+            };
+            assert_eq!(on.name.as_deref(), Some("Biscuit"));
+
+            // A turn somebody else starts there, from this machine, still says who asked.
+            let mut req = TurnRequest::new(session, "Tell Biscuit the van is late.");
+            req.transport = Some("mcp".into());
+            req.friend_id = Some("friend-kit".into());
+            req.sender_name = Some("Kit".into());
+            begin(Asker::of(&req));
+            let asked = asked_by(session, Trust::Friend, |id| id == "biscuit");
+            let Some(PassesOn::On(on, _)) = asked else {
+                panic!("{session} passes on Kit's ask");
+            };
+            assert_eq!(on.name.as_deref(), Some("Kit"));
+            assert_eq!(on.trust.as_deref(), Some("friend"));
+        }
+    }
+
+    #[test]
+    fn a_sub_agents_message_is_the_turns_that_started_it() {
+        let kit = AskedBy {
+            name: Some("Kit".into()),
+            trust: Some("own".into()),
+            who: Some("a1".into()),
+            ..AskedBy::default()
+        };
+        let mut req = TurnRequest::new("a2a:biscuit", "Find the key.");
+        req.asked_by = Some(kit.clone());
+        req.reply_to = Some(ReplyTo {
+            sense: receipts::PEERS.into(),
+            conversation_id: "biscuit".into(),
+            message_id: None,
+            in_reply_to: None,
+        });
+        begin(Asker::of(&req));
+        for session in [
+            "a2a:biscuit",
+            "a2a:biscuit/sub-1",
+            "a2a:biscuit/sub-1/sub-2",
+        ] {
+            let asked = |to: &str| asked_by(session, Trust::Friend, |id| id == to);
+            let Some(PassesOn::Back(back)) = asked("biscuit") else {
+                panic!("{session} answers the agent that asked");
+            };
+            assert_eq!(back, kit);
+            let Some(PassesOn::On(on, place)) = asked("crumpet") else {
+                panic!("{session} passes it on");
+            };
+            assert_eq!(on.trust.as_deref(), Some("friend"));
+            assert_eq!((on.name, on.who), (kit.name.clone(), None));
+            assert_eq!(place.session, "a2a:biscuit");
+            assert_eq!(place.reply.unwrap()["conversation_id"], "biscuit");
+        }
+    }
+
+    #[test]
+    fn a_turn_an_approval_resumes_has_the_reference_it_began_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+        for name in ["kit", "zoe"] {
+            let friend = json!({
+                "id": format!("friend-{name}"), "name": name, "trustLevel": "friend",
+                "externalIds": [{"provider": "imessage", "externalId": format!("{name}@example.com")}],
+            });
+            let file = dir.path().join(format!("friends/friend-{name}.json"));
+            std::fs::write(file, friend.to_string()).unwrap();
+        }
+        let place = |asker: Asker| {
+            begin(asker);
+            match asked_by("imessage:club", Trust::Friend, |_| false) {
+                Some(PassesOn::On(asked, place)) => (asked.name, place),
+                _ => panic!("it passes on an ask"),
+            }
+        };
+        // In a group, and in a thread there.
+        let asked = |name: &str, key: &str| {
+            let p: InboundParams = serde_json::from_value(json!({
+                "idempotency_key": key, "transport": "imessage", "conversation_id": "club",
+                "sender_external_id": format!("{name}@example.com"), "sent_at": 1,
+                "content_blocks": [], "attachments": [], "transport_meta": {"message_id": key},
+            }))
+            .unwrap();
+            place(Asker::of_message(
+                dir.path(),
+                "imessage:club",
+                ("imessage", &p, key),
+            ))
+        };
+        let mut req = TurnRequest::new("imessage:club", "Where is the key?");
+        req.friend_id = Some("friend-kit".into());
+        req.sender_name = Some("kit".into());
+        req.reply_to = Some(ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "club".into(),
+            message_id: Some("m-1".into()),
+            in_reply_to: Some("m-1".into()),
+        });
+        let began = place(Asker::of(&req));
+        assert_eq!(asked("kit", "m-2"), began);
+        assert_eq!(began.1.reply.as_ref().unwrap()["conversation_id"], "club");
+        assert_ne!(asked("zoe", "m-3").1, began.1);
+        // Two people no friend record names.
+        assert_ne!(asked("sam", "m-4").1, asked("lee", "m-5").1);
     }
 }

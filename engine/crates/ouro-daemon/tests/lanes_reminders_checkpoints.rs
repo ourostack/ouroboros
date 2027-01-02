@@ -227,6 +227,7 @@ pub(super) fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
         machine_id: None,
         peer_warnings: Default::default(),
         cut_off_sessions: Default::default(),
+        made_for: None,
     }
 }
 
@@ -1355,6 +1356,47 @@ fn a_habit_started_by_hand_keeps_as_much_of_a_refused_chat_as_its_size_allows() 
     assert_eq!(kept[..2], [40, 40]);
     // The hard cut keeps about 16, and this one about 26.
     assert!((21..=32).contains(&kept[2]), "{kept:?}");
+}
+
+/// What went wrong: a habit somebody had run by hand did its work as theirs, though a habit runs
+/// for nobody.
+#[test]
+fn a_habit_run_by_hand_works_for_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "own-rhythm-agent", json!({}));
+    write_pulse_habit(&root);
+    let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:15:00Z")));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    let alarm =
+        |title: &str| json!({"title": title, "prompt": "Look at the tide.", "in_minutes": 60});
+    let of_habit = alarm("Of the habit");
+    let inner = ScriptedModel::new(move |step, _| {
+        Ok(match step {
+            0 => call("tide", "schedule_task", of_habit.clone()),
+            _ => say("Pulse checked."),
+        })
+    });
+    let model = Arc::clone(&inner) as Arc<dyn ModelExecutor>;
+    daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&model)).with_inner(model));
+    let mut said = Vec::new();
+    for (session, tool, input) in [
+        ("first", "run_habit_now", json!({"id": "pulse"})),
+        ("second", "schedule_task", alarm("Of Nora")),
+    ] {
+        let mut by_hand = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+        by_hand.trust = Trust::Family;
+        by_hand.sender_name = Some("Nora".into());
+        by_hand.friend_id = Some("friend-nora".into());
+        said.push(daemon.run_turn(&by_hand, &SyntheticModel).unwrap().text);
+    }
+    let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+    let whose = |title: &str| {
+        let task = tasks.iter().find(|t| t.title == title);
+        let task = task.unwrap_or_else(|| panic!("{said:?}: {tasks:?}"));
+        task.made_for.as_ref().map(|by| by.whose.as_str())
+    };
+    assert_eq!(whose("Of the habit"), None);
+    assert_eq!(whose("Of Nora"), Some("friend-nora"));
 }
 
 #[test]

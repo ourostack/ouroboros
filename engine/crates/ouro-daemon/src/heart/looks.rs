@@ -722,7 +722,7 @@ pub(super) fn scan(
         let since = now_ms.saturating_sub(first);
         let waits = !out.is_empty() && since < TOGETHER_MS;
         let retried = back.iter().any(|l| !l.body.finished) && since < RETRY_MS;
-        if waits || retried || turn_that_may_hear(arc, chat, trust) || is_taken(chat) {
+        if waits || retried || turn_that_may_hear(arc, chat, trust, None) || is_taken(chat) {
             continue;
         }
         let task = reminder(arc, &back, now_ms);

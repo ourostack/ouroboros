@@ -2315,6 +2315,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         session_id: "teams:conv-42".into(),
         text: "ping from teams".into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "teams".into(),
             external_id: "aad-user-1".into(),
             friend_id: Some("friend-alex".into()),
@@ -2460,6 +2461,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
         LaneName::Outward,
     );
     let sender = BoundSender {
+        asked_by: None,
         transport: "imessage".into(),
         external_id: "+19735550001".into(),
         friend_id: Some("ari".into()),
@@ -2758,6 +2760,7 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
         session_id: "imessage:chat-9".into(),
         text: "what is in this picture?\n[attachment attachment:imessage:1 \"photo.png\" image/png 12 bytes]".into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "imessage".into(),
             external_id: "+15551234567".into(),
             friend_id: Some("friend-sam".into()),
@@ -2859,6 +2862,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         session_id: "a2a:peer-1".into(),
         text: text.into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "a2a".into(),
             external_id: "peer-1".into(),
             friend_id: None,
@@ -3557,6 +3561,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
             session_id: format!("{sense}:chat-{}", group.is_some()),
             text: "how's the backup?".into(),
             sender: BoundSender {
+                asked_by: None,
                 transport: sense.into(),
                 external_id: "sam".into(),
                 friend_id: Some("sam".into()),

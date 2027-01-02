@@ -13,7 +13,7 @@
 
 use super::limits::{Limit, is_over, stated};
 use super::now_board::sender_of;
-use super::steering::Steering;
+use super::steering::{self, Steering};
 use crate::heart::copies::from_abroad;
 use crate::heart::hand_off::{job_in, of};
 use crate::sense_bridge::transport_in;
@@ -24,7 +24,8 @@ use ouro_core::exec::ToolContext;
 use ouro_core::waiting::BESIDE;
 use ouro_mind::now::Piece;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
-use ouro_sense_host::identity::{GroupChat, Participant, group_chat};
+use ouro_sense_host::identity::{GroupChat, Participant, asker_key, group_chat};
+use ouro_sense_sdk::AskedBy;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -167,13 +168,15 @@ fn writes_to(arc: &ArcStore, root: &Path, session: &str) -> Vec<String> {
 
 impl Shown {
     /// What `session`'s turn may be shown, `friend` being whom it answers and `group` who else
-    /// reads along.
+    /// reads along. `asked_by` is whose ask another agent passes on: they read the answer, and only
+    /// that agent says who they are, so they count as somebody there is no record of.
     pub(crate) fn to(
         arc: &ArcStore,
         root: &Path,
         session: &str,
         friend: Option<&str>,
         group: Option<&GroupChat>,
+        asked_by: Option<&AskedBy>,
         now_ms: u64,
     ) -> Self {
         let friends = BundleFriends::new(root).records();
@@ -184,6 +187,7 @@ impl Shown {
         readers
             .who
             .extend(group.map(Readers::of_group).unwrap_or_default());
+        readers.who.extend(asked_by.map(asker_key));
         // A job, a habit or an approved turn doesn't say who reads what it writes. Its chat does.
         let here = chat_behind(arc, session);
         if let Some(read) = (here.as_deref()).and_then(|chat| readers_of(arc, root, chat, now_ms)) {
@@ -274,7 +278,9 @@ impl Shown {
                 ..GroupChat::default()
             });
         }
-        Self::to(arc, root, turn, friend.as_deref(), group.as_ref(), now_ms)
+        let asked_by = steering::passed_on();
+        let (friend, group) = (friend.as_deref(), group.as_ref());
+        Self::to(arc, root, turn, friend, group, asked_by.as_ref(), now_ms)
     }
 
     /// Whether `limit` keeps something from a reader. One that only says how to treat somebody

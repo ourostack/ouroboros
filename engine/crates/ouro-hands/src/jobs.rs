@@ -679,7 +679,13 @@ impl JobManager {
         let chat = chat_folder(chat);
         let (mut stopped, mut left) = (Vec::new(), Vec::new());
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if job.sandbox_profile.split(':').nth(1) != Some(&chat) {
+            // One for a person another agent asks for names them first, then the chat.
+            if !job
+                .sandbox_profile
+                .split(':')
+                .skip(1)
+                .any(|name| name == chat)
+            {
                 continue;
             }
             match self.kill(&job.job_id) {

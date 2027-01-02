@@ -567,6 +567,65 @@ pub enum OutboundKind {
     StreamFinal,
 }
 
+/// Whose ask a message to another agent passes on, as the agent that sends it says. The one that
+/// gets it counts the message at that person's trust when it is below the sending agent's own.
+/// Only a missing one leaves the sending agent's trust as it is: a `trust` that is missing or
+/// names no level is a friend's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How far the sending agent trusts them: a trust level's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    /// The transport they asked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    /// The id of the message they asked in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The sending agent's own reference for who asked and where: random, and the same each time,
+    /// so the asks of two people it doesn't name are still told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<String>,
+}
+
+impl AskedBy {
+    /// Starts the reference the agent that gets a message makes for somebody the message gives
+    /// neither a reference nor a name. It is that agent's own, and never sent.
+    const UNSAID: &str = "unsaid:";
+
+    /// This, with somebody it says nothing of told apart by the message that asked, `key`.
+    pub fn known_by(mut self, key: &str) -> Self {
+        if self.who.is_none() && self.name.is_none() {
+            self.who = Some(format!("{}{key}", Self::UNSAID));
+        }
+        self
+    }
+
+    /// This, as the agent that passed it on said it.
+    pub fn sendable(mut self) -> Self {
+        self.who = self.who.filter(|who| !who.starts_with(Self::UNSAID));
+        self
+    }
+
+    /// What `value`, which another agent sent, says. One that can't be read still says somebody
+    /// asked.
+    pub fn read(value: &serde_json::Value) -> Option<Self> {
+        let said = |key: &str| {
+            let said = value[key].as_str().map(str::trim);
+            said.filter(|s| !s.is_empty()).map(String::from)
+        };
+        (!value.is_null()).then(|| Self {
+            name: said("name"),
+            trust: said("trust"),
+            chat: said("chat"),
+            message: said("message"),
+            who: said("who"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutboundParams {
     #[serde(flatten)]
@@ -589,6 +648,9 @@ pub struct OutboundParams {
     pub composed_ui: Option<ComposedUi>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
+    /// Whose ask it passes on, for a sense that reaches another agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<AskedBy>,
 }
 
 impl OutboundParams {

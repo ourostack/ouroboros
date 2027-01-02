@@ -4,7 +4,7 @@
 
 use crate::plain::{self, How};
 use crate::{diagnose, grep, text};
-use ouro_arc::{ArcStore, not_live_db};
+use ouro_arc::{ArcStore, MadeFor, ScheduledTask, not_live_db};
 use ouro_core::outside::Words;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
@@ -74,6 +74,11 @@ const SHARED: &str = "skills";
 
 /// How the name of the flag that opens a folder begins.
 const OPEN: &str = "open-folder:";
+/// Says who the turn that makes a call runs for, when that is known.
+pub type RunsFor = Arc<dyn Fn(&ToolContext) -> Option<MadeFor> + Send + Sync>;
+
+/// Says whether another agent began the turn that makes a call in its own name.
+pub type InOwnName = Arc<dyn Fn(&ToolContext) -> bool + Send + Sync>;
 
 /// Where a tool set works: `root`, the workspace, and the agent's `bundle`. They are one folder,
 /// except in an editor's session, whose workspace is the repository it has open. `store` says
@@ -86,6 +91,8 @@ pub struct Place {
     bundle: PathBuf,
     store: Option<Arc<ArcStore>>,
     habit_origin: Option<ouro_arc::HabitOrigin>,
+    runs_for: Option<RunsFor>,
+    in_own_name: Option<InOwnName>,
 }
 
 impl<P: Into<PathBuf>> From<P> for Place {
@@ -108,7 +115,27 @@ impl Place {
             bundle: bundle.into(),
             store,
             habit_origin: None,
+            runs_for: None,
+            in_own_name: None,
         }
+    }
+
+    /// Tells apart the people another agent asks for in one chat.
+    pub fn with_runs_for(mut self, runs_for: RunsFor) -> Self {
+        self.runs_for = Some(runs_for);
+        self
+    }
+
+    /// Knows an agent's own turn even when the agent has no friend record, so that
+    /// [`Self::runs_for`] can't name it.
+    pub fn with_in_own_name(mut self, in_own_name: InOwnName) -> Self {
+        self.in_own_name = Some(in_own_name);
+        self
+    }
+
+    /// Who `ctx`'s turn runs for, when that is known.
+    pub(crate) fn runs_for(&self, ctx: &ToolContext) -> Option<MadeFor> {
+        self.runs_for.as_ref()?(ctx)
     }
 
     pub fn with_habit_origin(mut self, origin: Option<ouro_arc::HabitOrigin>) -> Self {
@@ -410,19 +437,32 @@ impl Place {
         file.write_all(content)
     }
 
+    /// The chat of `ctx`'s turn. For a guest's that is where the person it runs for asked, which a
+    /// job, a sub-agent or a command started again keeps.
     fn chat(&self, ctx: &ToolContext) -> String {
-        chat_of(self.store.as_deref(), ctx)
+        let by = self.runs_for(ctx).filter(|_| ctx.trust.is_guest());
+        by.map_or_else(|| chat_of(self.store.as_deref(), ctx), |by| by.chat)
     }
 
-    /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, since what one
-    /// person's work leaves there is theirs.
+    /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, and so has each
+    /// person another agent asks for, since what one person's work leaves there is theirs.
     pub(crate) fn temp(&self, ctx: &ToolContext) -> PathBuf {
         let state = self.bundle().join("state");
         let temp = state.canonicalize().unwrap_or(state).join("tmp");
         if !ctx.trust.is_guest() {
             return temp;
         }
-        temp.join(chat_folder(&self.chat(ctx)))
+        temp.join(self.guest_name(ctx, self.runs_for(ctx).as_ref()))
+    }
+
+    /// What names the work of a guest's turn that runs for `by`: its chat, and who in it another
+    /// agent asks for, if one does.
+    pub(crate) fn guest_name(&self, ctx: &ToolContext, by: Option<&MadeFor>) -> String {
+        let chat = self.chat(ctx);
+        match by.filter(|by| by.agent.is_some()) {
+            Some(by) => chat_folder(&format!("{chat}\0{}", by.whose)),
+            None => chat_folder(&chat),
+        }
     }
 
     /// What a walk leaves out of `ctx`'s turn: for a guest, the bundle's private files.
@@ -436,13 +476,27 @@ impl Place {
         paths.filter(|p| self.is_private(ctx, p)).collect()
     }
 
-    /// The files people sent in the chat of `ctx`'s turn.
+    /// The files people sent in the chat of `ctx`'s turn. One another agent sent on for somebody is
+    /// there only in turns for them and in the agent's own.
     fn sent_here(&self, ctx: &ToolContext) -> Vec<PathBuf> {
         let chat = self.chat(ctx);
+        let by = self.runs_for(ctx);
+        let itself = match &by {
+            Some(by) => by.agent.is_none(),
+            None => self.in_own_name.as_ref().is_some_and(|own| own(ctx)),
+        };
+        // Less the trust it starts with.
+        let whose = by.and_then(|by| {
+            let whose: Vec<Value> = serde_json::from_str(&by.whose).ok()?;
+            Some(Value::Array(whose.into_iter().skip(1).collect()))
+        });
         let sent = self.store.as_ref().map(|s| s.files_sent_in(&chat));
         let sent = sent.and_then(Result::ok).unwrap_or_default();
         let state = self.bundle().join("state");
-        let real = sent.iter().filter_map(|p| p.canonicalize().ok());
+        let theirs = sent
+            .iter()
+            .filter(|(_, sent_for)| sent_for.is_none() || itself || *sent_for == whose);
+        let real = theirs.filter_map(|(p, _)| p.canonicalize().ok());
         real.filter(|p| p.starts_with(&state) && p.is_file())
             .collect()
     }
@@ -511,8 +565,18 @@ pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
     let started = ctx.starting_session();
     let task = started.strip_prefix("scheduled:").zip(store);
     let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
-    let made_in = task.and_then(|task| task.body.created_by_session);
+    let made_in = task.and_then(|task| made_in(&task.body).map(String::from));
     made_in.unwrap_or_else(|| started.into())
+}
+
+/// The chat `task` was made in. A guest's can be made by a job or a sub-agent, in a session of its
+/// own, for somebody who asked in a chat.
+pub fn made_in(task: &ScheduledTask) -> Option<&str> {
+    let trust = task.trust.as_deref().and_then(Trust::parse);
+    let by = task.made_for.as_ref();
+    let by = by.filter(|_| trust.is_some_and(Trust::is_guest));
+    by.map(|by| by.chat.as_str())
+        .or(task.created_by_session.as_deref())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -624,7 +688,7 @@ pub(crate) fn reach(
             && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
-                "`{requested}` is private, so opening it needs Own or Family trust; this turn has {trust:?} trust, which opens only {} and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can open a folder to this chat with `open_folder`. Otherwise, {}.",
+                "`{requested}` is private, so opening it needs Own or Family trust; this turn has {trust:?} trust, which opens only {} and the files sent in this chat, by the path they came with, except one another agent sent on for somebody else. Fix: write in this chat's own folder, `{}`; the owner can open a folder to this chat with `open_folder`. Otherwise, {}.",
                 listed(&place.open_to(&place.chat(ctx))),
                 place.temp(ctx).display(),
                 ctx.private_fix()
@@ -1514,6 +1578,20 @@ mod tests {
         let task = serde_json::from_value(task).unwrap();
         store.create_scheduled_task(&task).unwrap();
         assert_eq!(opens("scheduled:t1", 0), ["state/s/plan.pdf"]);
+        // So does a watch that one of a guest's jobs set, and the owner's stays in its own session.
+        for (id, trust, chat) in [
+            ("w1", "friend", "mail:sam"),
+            ("w2", "family", "scheduled:t1"),
+        ] {
+            let watch = json!({"id": id, "title": "t", "prompt": "p", "schedule": "1h",
+                "enabled": true, "one_shot": true, "status": "active", "trust": trust,
+                "created_by_session": "scheduled:t1",
+                "made_for": {"asked": {}, "whose": "sam", "chat": "mail:sam"}});
+            let watch = serde_json::from_value(watch).unwrap();
+            assert_eq!(made_in(&watch), Some(chat));
+            store.create_scheduled_task(&watch).unwrap();
+        }
+        assert_eq!(opens("scheduled:w1", 0), ["state/s/plan.pdf"]);
 
         // Temporary files stay in the chat they were made in, and the agent's own are private.
         let (sam, robin) = (ctx("mail:sam", 0), ctx("mail:robin", 0));
@@ -1534,6 +1612,90 @@ mod tests {
         };
         for path in ["state/r/plan.pdf/x", "desk/../state/r/plan.pdf/x"] {
             assert_eq!(refusal(path), refusal("state/r/none"), "{path}");
+        }
+    }
+
+    /// Another agent asks for several people in one chat.
+    #[test]
+    fn a_guest_opens_only_the_files_sent_on_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("state/ouro.db")).unwrap();
+        let kit = json!({"trust": "friend", "who": "k1"});
+        let nora = json!({"trust": "friend", "name": "Nora", "chat": "imessage"});
+        let sent = [
+            ("kit", kit.clone()),
+            ("zoe", json!({"who": "z1"})),
+            ("nora", nora),
+            ("both", kit),
+            ("both", json!({"who": "z1"})),
+            // From before agents said whose ask they pass on, or said who that is.
+            ("old", Value::Null),
+            ("unsaid", json!({"trust": "friend"})),
+        ];
+        for (n, (name, asked)) in sent.iter().enumerate() {
+            let path = dir.path().join("state").join(name);
+            std::fs::write(&path, name).unwrap();
+            let payload = json!({"params": {"transport": "a2a", "conversation_id": "biscuit",
+                "attachments": [{"path": path}], "transport_meta": {"asked_by": asked}}});
+            let event = ouro_arc::InboundEvent {
+                transport: "a2a",
+                idempotency_key: &n.to_string(),
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+        }
+        let place = Place {
+            store: Some(Arc::new(store)),
+            ..Place::from(dir.path())
+        };
+        let ctx = ToolContext {
+            bundle_id: "b".into(),
+            session_id: "a2a:biscuit".into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let opens = |agent: Option<&str>, whose: Value| -> Vec<&'static str> {
+            let by = json!({"asked": {}, "agent": agent, "whose": whose.to_string(),
+                "chat": "a2a:biscuit"});
+            let by: MadeFor = serde_json::from_value(by).unwrap();
+            let place = place.clone();
+            let place = place.with_runs_for(Arc::new(move |_| Some(by.clone())));
+            let names = ["kit", "zoe", "nora", "both", "old", "unsaid"].into_iter();
+            let opened = names.filter(|name| {
+                let path = format!("state/{name}");
+                let opens = reach(&place, &path, &ctx, Access::Read).is_ok();
+                let real = dir.path().join(path).canonicalize().unwrap();
+                // A command reads what the file tools open.
+                assert_eq!(place.readable(&ctx).0.contains(&real), opens, "{name}");
+                opens
+            });
+            opened.collect()
+        };
+        let agent = Some("biscuit");
+        for (whose, own) in [
+            (json!(["friend", "k1"]), vec!["kit", "both"]),
+            (json!(["friend", "z1"]), vec!["zoe", "both"]),
+            (json!(["friend", "Nora", "imessage"]), vec!["nora"]),
+            // Trusted less than when it was sent, he is still himself.
+            (json!(["acquaintance", "k1"]), vec!["kit", "both"]),
+            (json!(["friend", "k2"]), vec![]),
+        ] {
+            let all = [own, vec!["old", "unsaid"]].concat();
+            assert_eq!(opens(agent, whose), all);
+        }
+        // In its own name, the agent opens all it sent.
+        let all = ["kit", "zoe", "nora", "both", "old", "unsaid"];
+        assert_eq!(opens(None, json!("friend-biscuit")), all);
+        // Work that doesn't say whose it is may be anybody's.
+        let old = |path: &str| reach(&place, path, &ctx, Access::Read).is_ok();
+        assert!(old("state/old") && !old("state/kit"));
+        // Unless the agent began it in its own name, and has no friend record to know it by.
+        let own = place.clone().with_in_own_name(Arc::new(|_| true));
+        for name in all {
+            let path = format!("state/{name}");
+            assert!(reach(&own, &path, &ctx, Access::Read).is_ok(), "{name}");
         }
     }
 

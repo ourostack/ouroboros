@@ -625,9 +625,16 @@ impl ArcStore {
     }
 
     /// Leaves the agent a note about the message `key`, for its next turn in `chat`. A later one
-    /// about the same message replaces it, read or not.
-    pub fn leave_chat_note(&self, chat: &str, key: &str, note: &str) -> Result<()> {
-        let body = serde_json::json!({"chat": chat, "note": note}).to_string();
+    /// about the same message replaces it, read or not. It quotes what the agent wrote, so where
+    /// the chat's agent asks for several people, only a turn for the same `asker` reads it.
+    pub fn leave_chat_note(
+        &self,
+        chat: &str,
+        asker: Option<&str>,
+        key: &str,
+        note: &str,
+    ) -> Result<()> {
+        let body = serde_json::json!({"chat": chat, "asker": asker, "note": note}).to_string();
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
@@ -643,10 +650,17 @@ impl ArcStore {
         self.transaction(|tx| unread_chat_notes(tx.conn(), turn))
     }
 
-    /// The notes `turn` reads in `chat`, oldest first. A note goes once a turn that read it has
+    /// The notes `turn`, which answers `asker`, reads in `chat`, oldest first. A note goes once a turn that read it has
     /// completed, so one that stops first leaves it for the next. A turn run `again` gets only
-    /// what it read before: it may go on from its saved steps and never see a newer note.
-    pub fn take_chat_notes(&self, chat: &str, turn: &str, again: bool) -> Result<Vec<ChatNote>> {
+    /// what it read before: it may go on from its saved steps and never see a newer note. One left
+    /// before notes kept their asker is read as the chat's own.
+    pub fn take_chat_notes(
+        &self,
+        chat: &str,
+        asker: Option<&str>,
+        turn: &str,
+        again: bool,
+    ) -> Result<Vec<ChatNote>> {
         const OF_CHAT: &str = "key >= ?1 AND key < ?1 || char(1114111) \
                                AND json_extract(body, '$.chat') = ?2";
         self.transaction(|tx| {
@@ -663,9 +677,9 @@ impl ArcStore {
                 tx.conn().execute(
                     &format!(
                         "UPDATE runtime_blobs SET body = json_set(body, '$.read_by', ?3) \
-                         WHERE {OF_CHAT}"
+                         WHERE {OF_CHAT} AND json_extract(body, '$.asker') IS ?4"
                     ),
-                    params![CHAT_NOTE_PREFIX, chat, turn],
+                    params![CHAT_NOTE_PREFIX, chat, turn, asker],
                 )?;
             }
             let mut notes = tx.conn().prepare(&format!(
@@ -707,7 +721,7 @@ impl ArcStore {
 
     /// Remember the answering turn independently of the checkpointed tool step.
     /// A reused call ID may retrieve an earlier receipt but cannot take ownership.
-    pub fn bind_imessage_turn(&self, turn: &str, send: &str) -> Result<()> {
+    pub fn bind_send_turn(&self, turn: &str, send: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO runtime_blobs(key, body)
@@ -717,6 +731,26 @@ impl ArcStore {
                 params![send, turn],
             )?;
             Ok(())
+        })
+    }
+
+    /// The turn that made `send`, with the message it answers as that was journaled, where
+    /// [`Self::bind_send_turn`] kept which turn that was.
+    pub fn sent_answering(&self, send: &str) -> Result<Option<(String, serde_json::Value)>> {
+        self.read_transaction(|tx| {
+            let saved: Option<(String, String)> = tx
+                .conn()
+                .query_row(
+                    "SELECT i.idempotency_key, i.payload FROM runtime_blobs owner \
+                     JOIN inbound_journal i ON i.idempotency_key = json_extract(owner.body, '$') \
+                     WHERE owner.key = 'send-turn:' || ?1",
+                    [send],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            saved
+                .map(|(turn, message)| Ok((turn, serde_json::from_str(&message)?)))
+                .transpose()
         })
     }
 

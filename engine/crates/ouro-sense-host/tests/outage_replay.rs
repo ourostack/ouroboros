@@ -256,7 +256,7 @@ fn a_note_left_between_a_turns_attempts_waits_for_the_next_turn() {
     let (client, rec) = connected(&rig, text_caps());
     fail_first_attempt(&rig, &client, &provider);
     rig.store
-        .leave_chat_note("chat-dm:c1", "out:earlier:1", "[a note]")
+        .leave_chat_note("chat-dm:c1", None, "out:earlier:1", "[a note]")
         .unwrap();
     provider.set_down(false);
     clock.advance(15_000);

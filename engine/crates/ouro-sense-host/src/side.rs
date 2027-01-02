@@ -168,7 +168,7 @@ impl Host {
         );
         let transport = self.unprompted_transport(sense);
         // With no turn there, the chat's history has it for the next one.
-        let told = self.steer_active_note(&transport, conversation_id, &words, None, false);
+        let told = self.steer_active_send(&transport, conversation_id, &words, None);
         if told.is_ok() {
             self.on_conv(&conv_key(&transport, conversation_id), |conv| {
                 if let Some(mailbox) = &conv.turn.mailbox {

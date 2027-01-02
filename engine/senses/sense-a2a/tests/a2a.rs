@@ -245,6 +245,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
 
     // 6. Outbound reply from host seals to peer's X25519 key and falls back to relay.
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "a2a-out-1".into(),
         transport: "a2a".into(),

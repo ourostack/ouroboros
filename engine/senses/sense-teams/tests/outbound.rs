@@ -190,6 +190,7 @@ fn priority_text_finishes_real_teams_streams_instead_of_crediting_buffered_acks(
                             text,
                             in_reply_to: explicit.then_some("question"),
                             key: "priority-answer",
+                            asked_by: None,
                         };
                         assert_eq!(
                             host.relay("teams", CONV, &answer, Trust::Family),
@@ -385,6 +386,7 @@ fn attachment(handle: &str, name: Option<&str>, mime: &str, bytes: u64) -> Attac
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

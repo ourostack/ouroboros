@@ -202,6 +202,7 @@ impl Rig {
 
     fn send(&self, id: u64, to: &str, key: &str) -> bool {
         let out = OutboundParams {
+            asked_by: None,
             meta: self.host.meta(),
             idempotency_key: key.into(),
             transport: "mail".into(),
