@@ -394,6 +394,9 @@ pub struct NowBoard {
     /// These explain a deliberate gap in coverage, even without an open card.
     pub paused_watches: Vec<(String, String)>,
     pub watch_pauses: Vec<PausedWatch>,
+    /// How many watches this very chat paused until somebody's go-ahead, for a board that can't
+    /// show [`Self::watch_pauses`]. It doesn't say what they are.
+    pub paused_here: usize,
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
@@ -449,6 +452,13 @@ impl NowBoard {
             }));
         } else {
             out.extend(self.said());
+            if self.paused_here > 0 {
+                let line = format!(
+                    "- paused watches: {} you paused from this chat stay off until the person's go-ahead. Once it is given, decide each with `tune_watch`, listeners for people first. `list_scheduled_tasks {{}}` lists them.",
+                    self.paused_here
+                );
+                out.push(line.into());
+            }
         }
         if out.len() == 1 {
             out.clear();

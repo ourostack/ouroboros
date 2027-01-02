@@ -861,16 +861,26 @@ fn a_stop_said_in_chat_stays_on_the_board_until_go_ahead_and_is_asked_about_once
     let (reply, failed) = w.call("tune_watch", stop);
     assert!(!failed, "{reply}");
     assert_eq!(reply["changed_ids"], json!(&ids[..2]));
-    let board = || {
-        let mut request = TurnRequest::new("the-chat", "Go on with everything.");
+    let board = |session: &str, mixed: bool| {
+        let mut request = TurnRequest::new(session, "Go on with everything.");
         request.trust = Trust::Family;
+        request.group = mixed.then(Default::default);
         let seen = Arc::new(Prompts::default());
         w.daemon.run_turn_arc(&request, seen.clone()).unwrap();
         let board = seen.context.lock().unwrap().clone();
         let lines = board.lines().filter(|l| l.contains("paused watches:"));
         lines.map(str::to_string).collect::<Vec<_>>()
     };
-    let lines = board();
+    // Where somebody outside the family reads too, only the chat that made the stop says so.
+    let here = board("cli", true);
+    assert_eq!(here.len(), 1, "{here:?}");
+    assert!(
+        here[0].contains("2 you paused from this chat") && here[0].contains("go-ahead"),
+        "{here:?}"
+    );
+    assert!(!here[0].contains("The person said stop"), "{here:?}");
+    assert!(board("another-chat", true).is_empty());
+    let lines = board("another-chat", false);
     let stopped = |l: &&String| l.contains("The person said stop");
     let line = lines.iter().find(stopped).unwrap();
     assert!(
@@ -901,7 +911,10 @@ fn a_stop_said_in_chat_stays_on_the_board_until_go_ahead_and_is_asked_about_once
 
     let (reply, failed) = w.call("tune_watch", json!({"ids":ids[..2],"status":"watching"}));
     assert!(!failed, "{reply}");
-    assert!(!board().iter().any(|l| l.contains("go-ahead")));
+    for mixed in [true, false] {
+        let after = board("cli", mixed);
+        assert!(!after.iter().any(|l| l.contains("go-ahead")), "{after:?}");
+    }
 }
 
 #[test]

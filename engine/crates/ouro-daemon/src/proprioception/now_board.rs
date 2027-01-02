@@ -461,6 +461,9 @@ impl View<'_> {
                 .and_then(|rows| self.idle(&mut board, open, &active, &rows, now_ms, |_| false));
             board.work_unknown = work.is_err();
             board.idle = work.map_or(0, |idle| idle.len());
+        } else {
+            board.paused_here =
+                crate::heart::watch_pause::waiting_here(arc, self.session).unwrap_or_default();
         }
         board
     }
