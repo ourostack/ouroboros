@@ -10065,6 +10065,8 @@ impl Daemon {
         }
         preparation.next(Phase::Context);
         note_ran(&history);
+        // A turn that goes on is opened with the harness's words, not with the message.
+        self.steering.note_asked(&cancel, &req.message);
         let checkpointed = RefCell::new(None);
         let before = kept.len() + trim.messages_dropped;
         let on_disk = Cell::new(chat_history::OnDisk {
@@ -11126,6 +11128,9 @@ impl Daemon {
             self.steering.note_ran(&req.session, &cancel, tools);
         };
         note_ran(&history);
+        if let Some(message) = history.get(opened) {
+            self.steering.note_asked(&cancel, &spoken_text(message));
+        }
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {

@@ -1043,9 +1043,33 @@ fn a_daemons_own_turn_has_its_inner_model_read() {
     let (raw, is_err) = last_tool_result(&h.root, "cli_owner");
     assert!(!is_err, "{raw}");
     let found: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(model.asked.lock().unwrap().len(), 1, "{found}");
+    let asked = model.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{found}");
+    // It reads for what the turn was told, not only for the words searched for.
+    assert!(
+        asked[0].contains("<message>\n/tool look_up"),
+        "{}",
+        asked[0]
+    );
     let first = found["hits"][0]["snippet"].as_str().unwrap();
     assert!(first.contains("before ten"), "{found}");
+}
+
+#[test]
+fn a_search_of_some_kinds_says_where_else_it_would_have_found_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = reading(dir.path(), Some("before ten"));
+    let hint = |query| {
+        let found = h.ok("look_up", json!({"query": query, "kinds": ["friends"]}));
+        assert_eq!(found["hit_count"], 0, "{found}");
+        found["hint"].as_str().unwrap().to_string()
+    };
+    let elsewhere = hint("Cedric interview");
+    assert!(
+        elsewhere.contains("`diary`") && elsewhere.contains("without `kinds`"),
+        "{elsewhere}"
+    );
+    assert!(hint("zeppelin").contains("drop a filter"));
 }
 
 #[test]
