@@ -270,14 +270,24 @@ fn preparation_persists_only_fixed_numeric_phases_and_flags() {
                 "notes_read",
                 json!({"git_ms": 1, "fetch_ms": 2, "take_in_ms": 3, "chat_ms": 4,
                     "ended": "gave_up", "private-part": "private-content"}),
+            )
+            .attr(
+                "evidence_parts",
+                json!({"sender_ms": 1, "owed_ms": 2, "roster_ms": 3, "picture_ms": 4,
+                    "sends_ms": 5, "limits_ms": 6, "private-part": "private-content"}),
             ),
     );
     let events = sink.events();
     let safe = &events[0];
-    assert_eq!(safe.attrs.len(), 5);
+    assert_eq!(safe.attrs.len(), 6);
     assert_eq!(
         safe.attrs["notes_read"],
         json!({"git_ms": 1, "fetch_ms": 2, "take_in_ms": 3, "chat_ms": 4, "ended": "gave_up"})
+    );
+    assert_eq!(
+        safe.attrs["evidence_parts"],
+        json!({"sender_ms": 1, "owed_ms": 2, "roster_ms": 3, "picture_ms": 4,
+            "sends_ms": 5, "limits_ms": 6})
     );
     assert_eq!(safe.attrs["turn_id"], 17);
     assert_eq!(
