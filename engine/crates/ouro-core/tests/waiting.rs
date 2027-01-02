@@ -1862,6 +1862,19 @@ fn what_comes_back_with_a_word_is_read_before_the_answer_is_written() {
     assert!(ran.beside.iter().any(let_go), "{:?}", ran.beside);
 }
 
+/// They were told that an answer is coming, so a blank reply after the list isn't the end.
+#[test]
+fn an_answer_still_owed_after_the_list_is_asked_for_again_when_it_is_blank() {
+    for blank in [stops(), rest()] {
+        let word = Says(words_with_more(false).remove(1));
+        let steps = vec![Silence, Says(blank), Says(tells(false)), Says(rest())];
+        let brings: Arc<dyn Brings> = Arc::new(BringsOnce::default());
+        let turn = CancelToken::new();
+        let ran = speak_bringing(Some(brings), turn, ari(false), SOON, vec![word], steps);
+        assert_eq!(reached(&ran).len(), 2);
+    }
+}
+
 /// Work sent off beside a message doesn't wait for it, and a turn that is over reads nothing.
 #[test]
 fn what_comes_back_with_a_message_waits_for_the_calls_beside_it() {
