@@ -8089,6 +8089,10 @@ impl Daemon {
         {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
+        if let Some(text) = arc_ref.and_then(|arc| self.asked_of_owner(req, arc, now_ms)) {
+            let text = neutralize_turn_context_tags(&text).into_owned();
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         if let Some(pieces) = self.social_picture(req, &who) {
             let session = self.canonical_session(&req.session);
             // Without the records nobody can say what is kept, so the picture stays away.

@@ -1,5 +1,5 @@
-//! Who is in a place, asked of the place itself. Only a send's receipt shows it, and nothing is
-//! decided by it yet.
+//! Who is in a place, asked of the place itself. A send's receipt shows it, and a turn
+//! that settles an ask goes by it.
 //!
 //! What a message said of its chat's members is no evidence: it may be replayed later, come from
 //! another copy of the agent, or leave them out, as BlueBubbles' webhooks do.
