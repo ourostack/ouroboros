@@ -186,7 +186,9 @@ fn saved_for(
         now_ms,
         ..MemorySearchOptions::default()
     };
-    let found = arc.recall_candidates(talk, earlier, &options, &|_| true)?;
+    // Habits are full of "never" and "errors", and warn about nobody.
+    let keep = |hit: &MemoryHit| hit.kind != "habits";
+    let found = arc.recall_candidates(talk, earlier, &options, &keep)?;
     // "Sunday" finds who comes on Sunday, and what is saved of them is what matters.
     let close: Vec<_> = (found.hits.iter())
         .filter(|hit| hit.found_as != Some(FoundAs::Warning))
@@ -200,7 +202,7 @@ fn saved_for(
         names.insert(talk);
         let talk: Vec<_> = names.into_iter().collect();
         let also = [earlier, &close].concat();
-        let more = arc.recall_candidates(&talk.join("\n"), &also, &options, &|_| true)?;
+        let more = arc.recall_candidates(&talk.join("\n"), &also, &options, &keep)?;
         for hit in more.hits {
             let same = |known: &&mut MemoryHit| {
                 (&known.kind, &known.id, &known.snippet) == (&hit.kind, &hit.id, &hit.snippet)

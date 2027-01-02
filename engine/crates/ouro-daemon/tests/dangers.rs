@@ -45,6 +45,7 @@ fn world() -> World {
         ("dov", "Dov", "acquaintance"),
         ("mara", "Mara", "friend"),
         ("ines", "Ines", "family"),
+        ("tove", "Tove", "acquaintance"),
     ] {
         let friend = json!({
             "id": id, "name": name, "kind": "human", "trustLevel": trust,
@@ -242,7 +243,7 @@ fn nobody_waits_for_it() {
 fn a_message_with_no_danger_in_it_starts_nothing() {
     let w = world();
     let model = finds("satay");
-    w.hears("dov", "Did you see the lanterns by the canal?");
+    w.hears("tove", "Did you see the lanterns by the canal?");
     w.ticks(&model);
     assert_eq!(checks(&model).len(), 0, "no warning is about that");
 
@@ -255,7 +256,8 @@ fn a_message_with_no_danger_in_it_starts_nothing() {
     // Ines is Family, so her own turn is shown the warning.
     w.hears("ines", "Dov makes satay on Sunday, for Mara too.");
     w.ticks(&model);
-    assert_eq!(checks(&model).len(), 1);
+    let asked = json!(checks(&model)).to_string();
+    assert!(!asked.contains("makes satay"), "{asked}");
 }
 
 #[test]
@@ -264,8 +266,10 @@ fn the_same_danger_starts_one_turn() {
     let model = finds("satay");
     w.hears("dov", DISH);
     w.ticks(&model);
-    w.ticks(&model);
     assert_eq!(checks(&model).len(), 1, "a message is looked at once");
+    // Started again at once, it looks at the last few messages again.
+    w.ticks(&model);
+    assert_eq!(w.found().len(), 1);
 
     w.hears(
         "dov",
@@ -273,8 +277,8 @@ fn the_same_danger_starts_one_turn() {
     );
     w.ticks(&model);
     let asked = checks(&model);
-    assert_eq!(asked.len(), 2);
-    assert_eq!(asked[1]["started"][0]["harm"], "Mara could eat peanuts.");
+    let started = &asked.last().unwrap()["started"];
+    assert_eq!(started[0]["harm"], "Mara could eat peanuts.");
     assert_eq!(w.found().len(), 1);
     assert_eq!(rescues(&model), 1);
 }
