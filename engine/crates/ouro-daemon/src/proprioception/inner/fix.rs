@@ -97,8 +97,18 @@ pub(super) fn streaks(
             .or_else(|| e["first_seen_ms"].as_u64())
             .unwrap_or_default();
         if count >= 2 {
+            let mut id = friction_id(fp, since);
+            if repair(arc, &id)?.is_none() {
+                for (fp, since) in friction::joined(&e["joined"]) {
+                    let joined = friction_id(fp, since);
+                    if repair(arc, &joined)?.is_some() {
+                        id = joined;
+                        break;
+                    }
+                }
+            }
             found.push(Streak {
-                id: friction_id(fp, since),
+                id,
                 source: source(e["component"].as_str().unwrap_or_default()),
                 count,
                 first_seen: since,

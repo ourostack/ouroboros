@@ -3078,6 +3078,10 @@ impl DaemonTools {
     }
 
     fn friction_receipt(&self, mut result: Value) -> String {
+        let joined = result
+            .as_object_mut()
+            .and_then(|fields| fields.remove("joined_reports"))
+            .unwrap_or_default();
         if result["issue"]["url"].is_string() {
             if let Some(fields) = result.as_object_mut() {
                 fields.remove("issue_url");
@@ -3091,7 +3095,13 @@ impl DaemonTools {
             && let Some(fp) = result["fingerprint"].as_str()
             && let Some(since) = result["open_since_ms"].as_u64()
         {
-            match crate::proprioception::inner::fix::friction_repair(store, fp, since) {
+            let found = std::iter::once((fp, since))
+                .chain(crate::nerves::friction::joined(&joined))
+                .find_map(|(fp, since)| {
+                    crate::proprioception::inner::fix::friction_repair(store, fp, since).transpose()
+                })
+                .transpose();
+            match found {
                 Ok(Some(action)) => result["diagnosis"] = json!(action),
                 Ok(None) => {}
                 Err(_) => {
@@ -3130,6 +3140,17 @@ impl DaemonTools {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         };
+        let look_up_issue = |result: &mut Value| {
+            if let Some(url) = result["issue_url"].as_str() {
+                result["issue"] = friction_issue::check(desk().as_deref(), url);
+            } else if let Some(issue) =
+                friction_issue::returned(&self.bundle_root, result, desk().as_deref())
+            {
+                result["issue"] = issue;
+            } else if let Some(issue) = friction_issue::pending(&self.bundle_root, result) {
+                result["issue"] = issue;
+            }
+        };
         if let Some(id) = text("accept").or(text("check")) {
             let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
             let given = input.as_object().into_iter().flatten();
@@ -3147,15 +3168,25 @@ impl DaemonTools {
                 taking.then_some(ctx.session_id.as_str()),
                 now,
             )?;
-            if let Some(url) = result["issue_url"].as_str() {
-                result["issue"] = friction_issue::check(desk().as_deref(), url);
-            } else if let Some(issue) =
-                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
-            {
-                result["issue"] = issue;
-            } else if let Some(issue) = friction_issue::pending(&self.bundle_root, &result) {
-                result["issue"] = issue;
+            look_up_issue(&mut result);
+            return Ok(self.friction_receipt(result));
+        }
+        if let Some(earlier) = text("same_as") {
+            let machine = machine.ok_or("Join reports on the original machine in a top-level session where only Family reads the now board.")?;
+            // The whole report sent again names itself by the same words.
+            let words = |key| self.redactor.redact(text(key).unwrap_or_default());
+            let given = text("fingerprint").map(|s| self.redactor.redact(s));
+            if given.is_none() && text("symptom").is_none() {
+                return Err("`fingerprint` is required beside `same_as`: the one of the report to count on the earlier one.".into());
             }
+            let new = crate::nerves::friction::canonical_fingerprint(
+                given.as_deref(),
+                &words("component"),
+                &words("symptom"),
+            );
+            let mut result =
+                crate::nerves::friction::join(&self.bundle_root, &machine, &new, earlier, now)?;
+            look_up_issue(&mut result);
             return Ok(self.friction_receipt(result));
         }
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
@@ -3163,6 +3194,7 @@ impl DaemonTools {
             .map(str::to_ascii_lowercase)
             .filter(|s| crate::nerves::friction::severity_rank(s).is_some())
             .ok_or("`severity` must be one of `low`, `medium`, `high`, or `critical`")?;
+        let here = machine.clone();
         let report = crate::nerves::friction::Report {
             component: self.redactor.redact(component),
             severity,
@@ -3233,6 +3265,22 @@ impl DaemonTools {
             }
         }
         result["issue"] = issue;
+        if let Some(machine) = &here
+            && result["deduplicated"] == false
+            && let Some(fp) = result["fingerprint"].as_str()
+        {
+            let product = |name: &str| {
+                friction_issue::product(name.trim(), &self.builtins).to_ascii_lowercase()
+            };
+            let mine = product(component);
+            let others =
+                crate::nerves::friction::others_open(&self.bundle_root, machine, fp, |component| {
+                    product(component) == mine
+                });
+            if !others.is_null() {
+                result["already_open"] = others;
+            }
+        }
         Ok(self.friction_receipt(result))
     }
 
@@ -3533,12 +3581,13 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Report a problem with component, severity and symptom. Repeats count again or reopen it. A top-level Family-only session also offers it on the private now board. To file publicly with the broken product's team, add both public_title and public_body. Only those words go to the issue. The receipt distinguishes the repository claim from local acceptance. Send just `check` with the offer id to check both, or just `accept` to take it locally. Close with resolve_friction.",
+                "Report a problem with component, severity and symptom. Repeats count again or reopen it. A new one's receipt lists what is `already_open` for its product. If yours is there in other words, send `fingerprint` with `same_as`. A top-level Family-only session also offers it on the private now board. To file publicly with the broken product's team, add both public_title and public_body. Only those words go to the issue. The receipt distinguishes the repository claim from local acceptance. Send just `check` with the offer id to check both, or `accept` to take it locally. Close with resolve_friction.",
                 json!({
                     "type": "object",
                     "properties": {
                         "check": {"type": "string", "description": "Offer id from the now board or receipt. Returns the local file and ownership without adding an occurrence."},
                         "accept": {"type": "string", "description": "Offer id you are taking responsibility for in this session. Does not replace another worker."},
+                        "same_as": {"type": "string", "description": "Fingerprint of the earlier open report that the one in `fingerprint` repeats in other words. Counts it there and closes the newer one."},
                         "board_title": {"type": "string", "description": "Optional short, non-private name to show on the Family board. Otherwise only the type of problem is shown."},
                         "component": {"type": "string", "description": "Name what's broken, not what ran it. Use `ouroboros` for the harness (also `tool:shell`, `sense:teams`, `doctor`), `desk` for Desk's tools, skills or guard, or the tool name such as `shepherd` or `housesitter`. Personal scripts, habits and outside products stay local."},
                         "public_title": {"type": "string", "description": "Optional stable, public issue title. Desk looks for an open issue with this title for that tool."},
