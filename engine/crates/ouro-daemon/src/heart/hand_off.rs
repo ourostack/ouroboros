@@ -2816,7 +2816,7 @@ fn step(
     times: (u64, u64, u64),
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
-    let (now_ms, _, quiet_after_ms) = times;
+    let (now_ms, up_since_ms, quiet_after_ms) = times;
     let session = format!("scheduled:{}", row.id);
     let job = &mut row.job;
     let Some(rec) = row.task.as_mut().filter(|t| t.body.status != "cancelled") else {
@@ -2885,9 +2885,11 @@ fn step(
                     job.news = None;
                 }
             }
-            // One that waits for its turn stands still only if its last try failed. A restart
-            // claims it afresh, so the time the machine was off doesn't count.
-            let since = job.moved_ms.max(task.claimed_at_ms.unwrap_or_default());
+            // A monitor can run before a restart reclaims the task.
+            let since = job
+                .moved_ms
+                .max(task.claimed_at_ms.unwrap_or_default())
+                .max(up_since_ms);
             let works = job.held.is_none() && (task.status == "running" || job.stuck.is_some());
             let waited = now_ms.saturating_sub(since);
             let slow = works && waited >= quiet_after_ms && !job.quiet && job.question.is_none();

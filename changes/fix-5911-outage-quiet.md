@@ -1,0 +1,1 @@
+Handed-off jobs no longer count time while the daemon was offline as silence, even when their first check runs before recovery or their previous attempt failed. Jobs still report when no step finishes for 15 minutes after restart; one started later in a scheduler pass gets its own fresh quiet period.
