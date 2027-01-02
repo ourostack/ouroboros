@@ -86,6 +86,15 @@ describe("ouro move: execution", () => {
   it("refuses an agent that has no bundle", async () => {
     await expect(runOuroCli(["move", "ghost", "here"], deps())).rejects.toMatchObject({ code: "no-agent" })
   })
+
+  it("fails with exit code 1 when the agent's agent.json can't be read", async () => {
+    writeAgent(bundlesRoot, "broken", {})
+    fs.writeFileSync(path.join(bundlesRoot, "broken.ouro", "agent.json"), "{")
+    const cliDeps = deps()
+
+    expect(await runOuroCli(["move", "broken", "here"], cliDeps)).toContain("cannot read")
+    expect(cliDeps.setExitCode).toHaveBeenCalledWith(1)
+  })
 })
 
 describe("ouro status: agent homes", () => {

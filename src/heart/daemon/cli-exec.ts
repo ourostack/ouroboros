@@ -3028,7 +3028,7 @@ export function providerCliHomeDir(deps: OuroCliDeps): string {
 }
 
 function providerCliAgentRoot(command: { agent: string }, deps: OuroCliDeps): string {
-  return path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${command.agent}.ouro`)
+  return agentBundleRoot(command.agent, deps)
 }
 
 function providerCliNow(deps: OuroCliDeps): Date {

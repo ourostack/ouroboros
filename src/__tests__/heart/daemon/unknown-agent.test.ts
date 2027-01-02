@@ -56,12 +56,14 @@ describe("a command given an agent name nobody here has", () => {
   it.each([
     ["status", ["status", "--agent", "SerpentGuide"]],
     ["msg", ["msg", "--to", "SerpentGuide", "hi"]],
-  ])("says SerpentGuide isn't an agent to run here when ouro %s names it beside an ouro-v2 agent", async (_which, args) => {
+    ["repair", ["repair", "--agent", "SerpentGuide"]],
+    ["mcp list", ["mcp", "list", "--agent", "SerpentGuide"]],
+  ])("says SerpentGuide isn't an agent here when ouro %s names it beside an ouro-v2 agent", async (_which, args) => {
     fs.writeFileSync(path.join(root, "ada.ouro", "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
     const deps = shell()
     await expect(runOuroCli(args, deps)).rejects.toMatchObject({
       code: "no-agent",
-      message: "There is no agent named SerpentGuide to run here. Agents here: ada.",
+      message: expect.stringMatching(/^There is no agent named SerpentGuide (to run )?here\. Agents here: ada\.$/),
     })
     expect(deps.sendCommand).not.toHaveBeenCalled()
   })
