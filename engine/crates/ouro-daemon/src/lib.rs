@@ -4071,7 +4071,7 @@ impl Daemon {
             return cards.unwrap_or_else(|| Err("no family member's contacts are here".into()));
         }
         let session = if call.tool == heart::copies::For::SentMessageStatus {
-            heart::copies::abroad_origin(&call.session)
+            heart::copies::from_abroad(&call.session)
                 .ok_or("status lookup did not name the original sending chat")?
         } else {
             &call.session

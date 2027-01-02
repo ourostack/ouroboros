@@ -5,8 +5,9 @@ use crate::gate::{ActionGate, Admission, ReplayGuard};
 use crate::protocol::{
     A2aInboundStatusParams, A2aMessageStatus, ActionAuthorize, ActionCancel, ActionRequest,
     ActionResult, BargeIn, Capabilities, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, HealthStatus, HeartbeatAnswer, HostMeta, InboundAck, InboundParams, OutboundParams,
-    PROTOCOL_VERSION, PauseParams, ReactionParams, RpcError, START_WITHIN, TypingParams, code, method,
+    HealthReport, HealthStatus, HeartbeatAnswer, HostMeta, InboundAck, InboundParams,
+    OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams, RpcError, START_WITHIN,
+    TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};

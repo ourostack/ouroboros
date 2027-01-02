@@ -202,7 +202,9 @@ impl Host {
             return true;
         }
         let recorded = if submitted {
-            self.inner.store.record_relay_submission(&job.key, self.now())
+            self.inner
+                .store
+                .record_relay_submission(&job.key, self.now())
         } else {
             self.inner.store.confirm_relay(&job.key, self.now())
         };

@@ -162,7 +162,10 @@ pub(crate) fn lookup(
         Some(Ok(result)) if http == 200 => result,
         // The v1 endpoint expects an id and task token, not a sealed status request.
         Some(Err(error))
-            if matches!(error["code"].as_i64(), Some(code::METHOD_NOT_FOUND | code::INVALID_PARAMS)) =>
+            if matches!(
+                error["code"].as_i64(),
+                Some(code::METHOD_NOT_FOUND | code::INVALID_PARAMS)
+            ) =>
         {
             return Err(unsupported());
         }

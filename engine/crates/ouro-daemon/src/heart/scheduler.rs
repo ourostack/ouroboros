@@ -31,7 +31,7 @@ use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::proprioception::applies::{Applies, Audience};
 use crate::recent_exchange::recent_exchange_elsewhere;
 use crate::{
-    Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
+    Daemon, DaemonError, Delivered, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
     TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
     load_session_history_authoritative, persist_session_history_cas, sanitize,
 };
