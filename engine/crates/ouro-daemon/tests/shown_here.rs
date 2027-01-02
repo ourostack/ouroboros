@@ -202,6 +202,10 @@ fn a_limit_comes_with_what_the_one_who_set_it_has_written_since() {
         seen.contains(quiet) && !seen.contains("Mum has sent"),
         "{seen}"
     );
+    // Nor is the owner, once that chat is sealed.
+    seal(&home, &json!({"family": ["imessage:chat-Mum"]}));
+    let seen = home.chat("pat");
+    assert!(!seen.contains("Mum has sent"), "{seen}");
 }
 
 #[test]
@@ -1031,6 +1035,32 @@ fn a_request_left_in_a_sealed_chat_is_read_and_settled_only_there() {
             assert_eq!(arc.pending_family_requests().unwrap().len(), 2);
         }
     }
+}
+
+#[test]
+fn a_question_about_a_chat_sealed_since_is_not_brought_up_with_the_owner() {
+    let home = home(|_, _| json!([]));
+    let arc = home.d.arc_store().unwrap();
+    for (who, wants) in [("Kit", "flour"), ("Pia", "the spare key")] {
+        let request = ouro_arc::FamilyRequest {
+            session: format!("imessage:chat-{who}"),
+            trust: Trust::Friend,
+            step: format!("Give {wants}"),
+            why: "It ran out".into(),
+            evidence: "The chat".into(),
+            target_session: None,
+            at_ms: T1430,
+        };
+        let id = arc.leave_family_request(&request).unwrap();
+        let by = format!("scheduled:{}", ouro_arc::family_review_task(&id));
+        let question = format!("{who} asked for {wants}. ok?");
+        let held = arc.hold_family_request(&id, &question, Some(T1430), &by);
+        assert!(held.unwrap());
+    }
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    let told = home.chat("pat");
+    assert!(told.contains("the spare key"), "{told}");
+    assert!(!told.contains("flour"), "{told}");
 }
 
 #[test]

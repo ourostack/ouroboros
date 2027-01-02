@@ -390,7 +390,7 @@ impl Shown {
     }
 
     /// Whether what was said in `chat` may be shown here; `None` is a chat nobody can name.
-    fn chat(&self, arc: &ArcStore, chat: Option<&str>) -> bool {
+    pub(super) fn chat(&self, arc: &ArcStore, chat: Option<&str>) -> bool {
         chat.is_none_or(|chat| !self.chats.contains(chat))
             && self.seal.as_ref().is_none_or(|seal| seal.shows(arc, chat))
     }
@@ -821,7 +821,7 @@ mod tests {
         (
             "lib.rs",
             "&self.redactor.redact(&text)",
-            "asks the owner was asked about: all in their own chat, in a group only its own",
+            "asks: Shown::session, and in a group only its own",
         ),
         ("lib.rs", "separator", "no words"),
         (
