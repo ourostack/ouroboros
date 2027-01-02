@@ -11,7 +11,7 @@ import { canonicalEvidenceJson, telegramApprovalEvidenceMac } from "../../senses
 import type { ProductOwnerReply, ProductRequiredToolCalls, ProductTelegramAcceptance, ProductTelegramTurnEvidence, ProductTurnContracts, ProductTurnContractsInput } from "../../heart/product/types"
 import { TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH, verifyTelegramAuditLedger } from "../../senses/telegram-audit-ledger"
 import { TelegramApiError, type TelegramBotApi, type TelegramInboundMessage, type TelegramLongPoll } from "../../senses/telegram-client"
-import { splitTelegramMarkdown } from "../../senses/telegram-markdown"
+import { renderTelegramMarkdown, splitTelegramMarkdown } from "../../senses/telegram-markdown"
 import { ownerRouteWords } from "../../senses/telegram-owner-route"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import { FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
@@ -2155,11 +2155,12 @@ describe("Telegram sense", () => {
         let entered!: () => void
         const waiting = new Promise<void>((resolve) => { entered = resolve })
         const blocked = new Promise<void>((resolve) => { resume = resolve })
-        const text = "Private notice. ".repeat(700)
+        const text = "Private notice. ".repeat(700).trim()
         const chunks = splitTelegramMarkdown(text)
+        const renderedChunks = chunks.map(renderTelegramMarkdown)
         expect(chunks.length).toBeGreaterThan(2)
         const request = vi.fn(async (method: string, body?: Record<string, unknown>) => {
-          if (method === "sendMessage" && body?.text === chunks[0]) {
+          if (method === "sendMessage" && body?.text === renderedChunks[0]) {
             entered()
             await blocked
             if (refusedFirst) throw new TelegramApiError("Bad HTML", { status: 400, errorCode: 400 })
@@ -2178,11 +2179,11 @@ describe("Telegram sense", () => {
         expect(artifact.parts[0]).toMatchObject({ state: refusedFirst ? "prepared" : "accepted", attempts: 1 })
         expect(artifact.parts.slice(1)).toEqual(chunks.slice(1).map(() => expect.objectContaining({ state: "prepared" })))
         expect(artifact.parts.slice(1).every((part) => part.attempts === undefined)).toBe(true)
-        expect(sent(request).map(([, body]: any) => body.text)).toEqual([chunks[0], "All systems nominal."])
+        expect(sent(request).map(([, body]: any) => body.text)).toEqual([renderedChunks[0], "All systems nominal."])
         request.mockImplementation(async () => ({ message_id: request.mock.calls.length }))
         vi.setSystemTime(Date.now() + afterwards)
         await f.getOnMessage()({ updateId: 96, messageId: "97", userId: "42", chatId: "42", text: "I'm back." })
-        expect(sent(request).map(([, body]: any) => body.text)).toEqual([chunks[0], "All systems nominal.", ...chunks.slice(refusedFirst ? 0 : 1), "All systems nominal."])
+        expect(sent(request).map(([, body]: any) => body.text)).toEqual([renderedChunks[0], "All systems nominal.", ...renderedChunks.slice(refusedFirst ? 0 : 1), "All systems nominal."])
         expect(journal.read(artifact.id).parts.map((part) => [part.state, part.attempts])).toEqual(chunks.map((_, index) => ["session_recorded", refusedFirst && index === 0 ? 2 : 1]))
         journal.close()
       })
