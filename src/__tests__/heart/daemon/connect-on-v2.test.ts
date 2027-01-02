@@ -204,6 +204,15 @@ describe("ouro connect for an agent on ouro-v2", () => {
     else await expect(run("imessage")).rejects.toMatchObject({ code: "sense-not-working" })
   })
 
+  it("keeps a known iMessage failure when its pause could not be read", async () => {
+    const { connect: run } = connect({
+      senses: [working("imessage", { ok: null, code: null, unread: true, incoming: null, says: "connected; whether it is paused couldn't be read" })],
+      doctor: { diagnostics: [{ severity: "warning", code: "imessage_webhook_rejected", message: "rejected 3 webhook(s)" }] },
+    })
+    expect(row(await run(), "iMessage")).toMatch(/needs attention rejected 3 webhook\(s\)\. run: ouro doctor --agent slugger/)
+    await expect(run("imessage")).rejects.toMatchObject({ code: "sense-not-working" })
+  })
+
   it("doesn't call a channel ready when doctor can't vouch for what comes in", async () => {
     const { connect: run } = connect({ senses: [working("teams", { incoming: "quiet", says: "connected; unusually quiet: 21 d since the last incoming message" })] })
     expect(row(await run(), "Teams")).toMatch(/attached connected; unusually quiet: 21 d/)
@@ -211,7 +220,7 @@ describe("ouro connect for an agent on ouro-v2", () => {
     expect(row(await fresh(), "Teams")).toMatch(/attached last heard 2m ago/)
     const { connect: usual } = connect({ senses: [working("teams", { incoming: "usual" })] })
     expect(row(await usual(), "Teams")).toMatch(/ready last heard 2m ago/)
-    const { connect: pause } = connect({ senses: [working("teams", { incoming: "usual", unread: true, says: "connected; whether it is paused couldn't be read" })] })
+    const { connect: pause } = connect({ senses: [working("teams", { ok: null, code: null, incoming: null, unread: true, says: "connected; whether it is paused couldn't be read" })] })
     expect(row(await pause(), "Teams")).toMatch(/attached connected; whether it is paused couldn't be read/)
   })
 

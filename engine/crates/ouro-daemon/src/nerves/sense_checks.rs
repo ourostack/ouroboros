@@ -2708,7 +2708,8 @@ mod tests {
             run(&b, &db, Some(&l)).remove(0)
         };
         let shown = v.to_json();
-        assert_eq!(shown["ok"], true, "connected, so not a fault: {shown}");
+        assert!(shown["ok"].is_null(), "not certified: {shown}");
+        assert!(shown["code"].is_null(), "nor an observed fault: {shown}");
         assert_eq!(shown["unread"], true, "nor proof that it works: {shown}");
         assert!(shown["unconfirmed_sends"].is_null(), "{shown}");
         assert!(
