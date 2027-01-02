@@ -2832,13 +2832,19 @@ impl ModelRequest {
         }
         let mut sizes: Vec<(String, usize)> = sizes.into_iter().filter(|(_, n)| *n > 0).collect();
         sizes.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        let omitted = sizes.len().saturating_sub(NAMED_PARTS);
+        // told: the count of smaller parts below says what this diagnostic leaves unnamed.
         let named = sizes.into_iter().take(NAMED_PARTS);
-        named
+        let mut named: Vec<String> = named
             .map(|(part, bytes)| match bytes.div_ceil(4) {
                 tokens @ 0..1000 => format!("{part} ~{tokens} tokens"),
                 tokens => format!("{part} ~{}k tokens", tokens / 1000),
             })
-            .collect()
+            .collect();
+        if omitted > 0 {
+            named.push(format!("{omitted} smaller parts not shown"));
+        }
+        named
     }
 
     pub fn new(lane: &str, model: &str, messages: Vec<Message>) -> Self {
