@@ -1257,7 +1257,7 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
 
 /** Runs an ouro-v2 command on an agent that runs there, and leaves the output and exit code to ouro-v2. */
 export async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps, input?: string): Promise<string> {
-  const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
+  const line = [...name.split(" "), ...args, "--bundle", agentBundleRoot(agent, deps)]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, line, ...(input === undefined ? [] : [{ input }]))
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt)
@@ -10476,6 +10476,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     deps.writeStdout(result.summary)
     if (result.abortedExisting) deps.setExitCode?.(1)
     return result.summary
+  }
+
+  if ((command.kind === "habit.list" || command.kind === "habit.create") && runsOnV2(command.agent, deps)) {
+    const given = command.kind === "habit.list" ? [] : [command.name, ...(command.cadence ? ["--cadence", command.cadence] : [])]
+    return runOnV2(command.agent, command.kind === "habit.list" ? "habit list" : "habit create", [...given, ...(command.json ? ["--json"] : [])], "its habits can't be reached", deps)
   }
 
   // ── habit subcommands (local, no daemon socket needed) ──

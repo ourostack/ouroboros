@@ -364,7 +364,7 @@ pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
     Ok(trust)
 }
 
-pub(super) fn habit_cancelled(status: &str) -> bool {
+pub(crate) fn habit_cancelled(status: &str) -> bool {
     status.eq_ignore_ascii_case("cancelled") || status.eq_ignore_ascii_case("canceled")
 }
 

@@ -157,8 +157,8 @@ export type OuroCliCommand =
   | { kind: "plugin.list"; agent?: string }
   | { kind: "plugin.remove"; pluginId: string; agent?: string }
   | { kind: "hook"; event: string; agent: string }
-  | { kind: "habit.list"; agent?: string }
-  | { kind: "habit.create"; agent?: string; name: string; cadence?: string }
+  | { kind: "habit.list"; agent?: string; json?: boolean }
+  | { kind: "habit.create"; agent?: string; name: string; cadence?: string; json?: boolean }
   | { kind: "habit.runs"; agent?: string; limit: number }
   | { kind: "habit.inspect"; agent?: string; runId: string }
   | { kind: "habit.summary"; agent?: string; runId?: string; habitName?: string; operationId?: string; which?: HabitSummaryWhich; json: boolean }

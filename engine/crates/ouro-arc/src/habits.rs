@@ -5,7 +5,7 @@
 //! markdown definitions with YAML frontmatter are synced; operational files are skipped cleanly.
 
 use crate::error::{Result, io_err};
-use crate::store::{ArcStore, KIND_HABITS, Target};
+use crate::store::{ArcStore, KIND_HABITS, Record, Target};
 use crate::util::{sha256_hex, to_i64, validate_id};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,31 @@ pub struct HabitInput {
     pub status: Option<String>,
     pub frontmatter: BTreeMap<String, String>,
     pub body: String,
+}
+
+impl HabitInput {
+    /// The record this definition syncs to, before it is stored; `None` when it defines no habit.
+    pub fn record(&self) -> Option<Record> {
+        if !is_valid_habit_definition(&self.file, &self.frontmatter) {
+            return None;
+        }
+        let id = stem_id(&self.file).filter(|id| validate_id("habit id", id).is_ok())?;
+        Some(Record {
+            id: id.to_string(),
+            generation: 0,
+            body: json!({
+                "id": id,
+                "file": self.file,
+                "source": format!("habits/{}", self.file),
+                "title": self.title,
+                "cadence": self.cadence,
+                "lastRun": self.last_run,
+                "status": self.status,
+                "frontmatter": self.frontmatter,
+                "body": self.body,
+            }),
+        })
+    }
 }
 
 /// Historical context only, never a delivery target or a source of trust.
@@ -233,29 +258,11 @@ impl ArcStore {
             let target = Target::resolve(KIND_HABITS)?;
             let mut receipt = HabitSyncReceipt::default();
             for h in habits {
-                if !is_valid_habit_definition(&h.file, &h.frontmatter) {
-                    receipt.skipped.push(h.file.clone());
-                    continue;
-                }
-                let Some(id) = stem_id(&h.file) else {
+                let Some(Record { id, body, .. }) = h.record() else {
                     receipt.skipped.push(h.file.clone());
                     continue;
                 };
-                if validate_id("habit id", id).is_err() {
-                    receipt.skipped.push(h.file.clone());
-                    continue;
-                }
-                let body = json!({
-                    "id": id,
-                    "file": h.file,
-                    "source": format!("habits/{}", h.file),
-                    "title": h.title,
-                    "cadence": h.cadence,
-                    "lastRun": h.last_run,
-                    "status": h.status,
-                    "frontmatter": h.frontmatter,
-                    "body": h.body,
-                });
+                let id = id.as_str();
                 let body_str = serde_json::to_string(&body)?;
                 let sha = sha256_hex(body_str.as_bytes());
                 let source_path = format!("habits/{}", h.file);

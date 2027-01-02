@@ -838,12 +838,13 @@ function parseHabitCommand(args: string[]): OuroCliCommand {
     return { kind: "habit.cancel", agent, habitName, evidenceLocator }
   }
   if (sub === "list") {
-    return { kind: "habit.list", ...(agent ? { agent } : {}) }
+    return { kind: "habit.list", ...(agent ? { agent } : {}), ...(rest.includes("--json") ? { json: true } : {}) }
   }
   if (sub === "create") {
     const nameArgs = rest.slice(1)
     let name: string | undefined
     let cadence: string | undefined
+    let json = false
     const positional: string[] = []
     for (let i = 0; i < nameArgs.length; i++) {
       if (nameArgs[i] === "--cadence" && nameArgs[i + 1]) {
@@ -856,11 +857,15 @@ function parseHabitCommand(args: string[]): OuroCliCommand {
         continue
       }
       /* v8 ignore stop */
+      if (nameArgs[i] === "--json") {
+        json = true
+        continue
+      }
       positional.push(nameArgs[i])
     }
     name = positional[0]
     if (!name) throw new Error(`Usage\n${usage()}`)
-    return { kind: "habit.create", name, ...(agent ? { agent } : {}), ...(cadence ? { cadence } : {}) }
+    return { kind: "habit.create", name, ...(agent ? { agent } : {}), ...(cadence ? { cadence } : {}), ...(json ? { json } : {}) }
   }
   if (sub === "runs") {
     let limit = 20

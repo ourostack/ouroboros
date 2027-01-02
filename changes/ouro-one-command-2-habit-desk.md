@@ -1,0 +1,1 @@
+`ouro-v2` has `habit list` and `habit create`, and `ouro` hands both over for an agent that runs on ouro-v2. The list now includes the habits every agent has, such as its heartbeat, and a habit whose cadence can't be read says so. `habit create` refuses such a cadence, and a name that would be read as notes, instead of making a habit that never runs.

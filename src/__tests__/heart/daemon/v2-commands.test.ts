@@ -382,6 +382,24 @@ describe("commands ouro-v2 does", () => {
     expect(deps.writeStdout.mock.calls.flat()).toEqual(["no active sessions", expect.stringContaining("no private-runtime activity")])
   })
 
+  it.each([
+    [["habit", "list"], "habit list", ["habit", "list"]],
+    [["habit", "list", "--json"], "habit list", ["habit", "list", "--json"]],
+    [["habit", "create", "walk"], "habit create", ["habit", "create", "walk"]],
+    [["habit", "create", "--json", "walk", "--cadence", "1d"], "habit create", ["habit", "create", "walk", "--cadence", "1d", "--json"]],
+  ])(`hands %j to ouro-v2 for an agent there, and keeps one on v1`, async (args, name, line) => {
+    const bundlesRoot = home({ butler: "v1", slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args, "--agent", "slugger")
+    expect(deps.runV2Command.mock.calls).toEqual([[name, [...line, "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
+    expect(fs.existsSync(path.join(bundlesRoot, "slugger.ouro", "habits"))).toBe(false)
+    await run(...args, "--agent", "butler")
+    expect(deps.runV2Command).toHaveBeenCalledOnce()
+
+    const none = cli(bundlesRoot, { runV2Command: vi.fn(async () => null) })
+    await expect(none.run(...args, "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing" })
+  })
+
   /** `ouro msg` refuses a message without --why, so what an error suggests has to carry it. */
   function expectMessageThatGoesOut(error: string): void {
     const words = [...error.slice(error.indexOf("Run: ouro ") + 10).matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]!)
