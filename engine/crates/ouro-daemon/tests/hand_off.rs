@@ -3697,6 +3697,46 @@ fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
 }
 
 #[test]
+fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
+    let model = model(|prompt, request| {
+        Ok(if prompt.contains(ouro_core::waiting::LOOK_AGAIN) {
+            call("rest", "rest", json!({"reason":"answered"}))
+        } else if has_result(request) {
+            say("Filed.")
+        } else if prompt.contains("File the step") {
+            call("step", "synthetic_step", json!({}))
+        } else {
+            say("I'll check the fares.")
+        })
+    });
+    let step = ChatStep(Step(Arc::new(AtomicUsize::new(0))));
+    let mut w = world_with_tool(Arc::clone(&model), Some(Arc::new(step)));
+    nora_and_oli(&mut w, model);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
+    w.teams().nora_writes("ask", "File the step.");
+    w.teams().nora_sends_with(
+        "Compare fares. Don't buy.",
+        json!({"message_id":"fare","reply_to":{"message_id":"trams"}}),
+    );
+    w.teams().idle();
+    w.teams().nora_writes("approval", "1");
+    let arc = w.arc();
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let mut row = arc
+        .find_payload(sql, &["teams:teams:approval#look"])
+        .unwrap()
+        .unwrap();
+    let params = serde_json::from_value(row["params"].take()).unwrap();
+    let keys = ouro_sense_host::host::reviewed_keys(&arc, &params).unwrap();
+    assert_eq!(keys, ["teams:teams:ask", "teams:teams:fare"]);
+}
+
+#[test]
 fn a_job_noticed_on_the_second_look_keeps_the_request_and_its_thread() {
     let model = model(|prompt, request| {
         Ok(if prompt.contains("This job was handed to you") {

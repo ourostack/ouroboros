@@ -4793,6 +4793,40 @@ mod turn_tests {
     }
 
     #[test]
+    fn a_telegram_request_reviewed_later_answers_the_message_not_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, parent, expected) in [(json!(5), json!("3"), "5"), (json!("6"), json!(3), "6")] {
+            let key = format!("message-{id}");
+            let look = format!("{key}#look");
+            for (name, meta) in [
+                (
+                    &key,
+                    json!({"message_id":id,"reply_to":{"message_id":parent}}),
+                ),
+                (&look, json!({"relay":{"from":"telegram:room","look":key}})),
+            ] {
+                let payload = json!({"sense_id":"telegram","params":{
+                    "idempotency_key":name,"transport":"telegram","conversation_id":"room",
+                    "sender_external_id":"nora","sent_at":1,"transport_meta":meta,
+                    "content_blocks":[{"kind":"text","text":"Check the fare."}]
+                }});
+                arc.record_inbound(
+                    &ouro_arc::InboundEvent {
+                        transport: "telegram",
+                        idempotency_key: name,
+                        payload: &payload,
+                    },
+                    1,
+                )
+                .unwrap();
+            }
+            let (_, to) = request_words(&arc, &look, None, false).unwrap();
+            assert_eq!(to.unwrap()["in_reply_to"], expected);
+        }
+    }
+
+    #[test]
     fn an_inherited_telegram_topic_is_not_an_inline_reply() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
