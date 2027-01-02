@@ -6221,8 +6221,10 @@ fn a_look_tries_what_it_can_put_back_and_asks_if_others_can_open_it_too() {
     w.settle();
     let told = newest_prompt(&looks(&w)[0]);
     for part in [
-        "Where using it changes something you can put back, such as a ticked box, do it, see \
-         whether it is kept, and put it back. Change nothing else, write to nobody,",
+        "Where using it changes only the thing itself, tells nobody and can be put back, such as \
+         a ticked box on a list, do it, see whether it is kept, and put it back at once. If you \
+         can't tell what it would set off, leave it and say so. Change nothing else, write to \
+         nobody,",
         "everyone it is for can open it on their own phone or computer, not only you on this one",
     ] {
         assert!(told.contains(part), "{part}: {told}");
