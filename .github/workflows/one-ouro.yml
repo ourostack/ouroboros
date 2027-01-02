@@ -1,0 +1,14 @@
+name: one ouro command, as released
+on: { push: { branches: [probe/one-ouro-command] } }
+permissions: { contents: read }
+jobs:
+  try:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04, macos-15] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, package-manager-cache: false }
+      - run: bash one-ouro.sh
+        env: { CLI: released, GH_TOKEN: "${{ github.token }}" }
