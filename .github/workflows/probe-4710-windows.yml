@@ -1,0 +1,65 @@
+name: Probe 4710 Windows CLI
+
+on:
+  push:
+    branches:
+      - probe/4710-windows-01020820
+
+permissions:
+  contents: read
+
+jobs:
+  consecutive-cli:
+    runs-on: windows-latest
+    # The operator requested 20 consecutive full suites in #4710 on 2027-01-02.
+    # Earlier suites took about 80-100 seconds; two hours includes a cold build (provisional).
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Install pinned Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Restore main's build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-windows-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-windows-latest-
+      - name: Run every suite in order without retries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path proof-4710 | Out-Null
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read tested revision.' }
+          $base = git rev-parse HEAD^
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read source base.' }
+          "Tested revision: $revision`nSource base: $base" | Set-Content proof-4710\revision.txt
+          "Tested revision: ``$revision```n`nSource base: ``$base```n`n| Suite | Exit | Result |`n| --- | --- | --- |" | Add-Content $env:GITHUB_STEP_SUMMARY
+          # Twenty is the issue's proving requirement, not a retry allowance.
+          foreach ($suite in 1..20) {
+            cargo test -p ouro-cli --test ouro-cli --locked --no-fail-fast 2>&1 |
+              Tee-Object -FilePath "proof-4710\suite-$suite.log"
+            $code = $LASTEXITCODE
+            $summary = (Select-String -Path "proof-4710\suite-$suite.log" -Pattern '^test result:' |
+              ForEach-Object { $_.Line }) -join '; '
+            "$suite`t$code`t$summary" | Add-Content proof-4710\results.tsv
+            "| $suite | $code | $summary |" | Add-Content $env:GITHUB_STEP_SUMMARY
+            if ($code -ne 0) {
+              throw "Suite $suite failed; no later suite was run."
+            }
+          }
+      - name: Keep individual results and complete logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cli-4710-${{ github.sha }}
+          path: engine/proof-4710
+          if-no-files-found: error
