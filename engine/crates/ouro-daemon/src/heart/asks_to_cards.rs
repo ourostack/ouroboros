@@ -433,14 +433,17 @@ impl Import<'_> {
             let dir = path.parent().ok_or("old ask receipt has no folder")?;
             let failed = |e| format!("{}: {e}", path.display());
             std::fs::create_dir_all(dir).map_err(failed)?;
-            let mut file = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+            // Windows atomic publishing needs the canonical verbatim path for a deep bundle.
+            let dir = std::fs::canonicalize(dir).map_err(failed)?;
+            let target = dir.join(path.file_name().ok_or("old ask receipt has no file name")?);
+            let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(failed)?;
             file.write_all(
                 serde_json::to_string(&value)
                     .map_err(|e| e.to_string())?
                     .as_bytes(),
             )
             .map_err(failed)?;
-            match file.persist_noclobber(&path) {
+            match file.persist_noclobber(&target) {
                 Ok(_) => {}
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                     if !self.placed(record, key)? {
@@ -3368,6 +3371,26 @@ mod tests {
                 .placed(&records[0].2, &records[0].0.0)
                 .unwrap()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_placements_work_in_deep_windows_bundles() {
+        let agent = Agent::new();
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        let record = agent.arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let key = format!("{KIND_OBLIGATIONS}/{id}");
+        let on = BTreeMap::from([(key.clone(), record.generation)]);
+        let records = vec![((key, record.generation), KIND_OBLIGATIONS, record)];
+        let bundle = agent.dir.path().join("a".repeat(60)).join("b".repeat(60));
+        std::fs::create_dir_all(&bundle).unwrap();
+        let import = Import {
+            bundle: &bundle,
+            ..agent.import(NOW)
+        };
+        import.remember(&on, &records).unwrap();
+        assert!(import.placed(&records[0].2, &records[0].0.0).unwrap());
     }
 
     #[test]
