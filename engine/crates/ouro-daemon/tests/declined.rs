@@ -40,6 +40,8 @@ struct Models {
     then: Mutex<Vec<String>>,
     /// The stand-ins that won't take what is asked behind the chat, each with its error.
     unwilling: Mutex<Vec<(&'static str, ModelError)>>,
+    /// Whether no stand-in can be reached for the chat itself.
+    out_of_reach: Mutex<bool>,
     /// What its next summaries wait for, one each.
     held: Mutex<VecDeque<Receiver<()>>>,
     /// Whether the usual model stops on the word.
@@ -159,6 +161,9 @@ impl ModelExecutor for Models {
                 }),
             });
         }
+        if request.fallback.is_some() && *self.out_of_reach.lock().unwrap() {
+            return Err(ModelError::Unavailable("gone".into()));
+        }
         let last = request.messages.last().unwrap();
         let asked = last.text();
         match asked.split_once("CALL ") {
@@ -208,7 +213,7 @@ impl ToolExecutor for Reads {
 }
 
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     clock: Arc<ManualClock>,
     daemon: Daemon,
     models: Arc<Models>,
@@ -232,7 +237,7 @@ impl World {
             .unwrap()
             .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
         Self {
-            _dir: dir,
+            dir,
             clock,
             daemon,
             models: Arc::new(Models {
@@ -240,12 +245,17 @@ impl World {
                 instead: Mutex::new(None),
                 then: Mutex::default(),
                 unwilling: Mutex::default(),
+                out_of_reach: Mutex::default(),
                 held: Mutex::default(),
                 strict: Mutex::new(false),
                 always_stops: Mutex::new(false),
                 seen: Mutex::default(),
             }),
         }
+    }
+
+    fn root(&self) -> std::path::PathBuf {
+        self.dir.path().join("synthetic.ouro")
     }
 
     fn asks(&self, trust: Trust, key: &str, text: &str) -> (TurnRequest, TurnReport) {
@@ -678,6 +688,34 @@ fn the_next_model_writes_the_summary_when_the_stand_in_will_not() {
 }
 
 #[test]
+fn a_model_ruled_out_while_the_turn_waited_is_not_asked_for_its_summary() {
+    let mut w = World::new();
+    w.daemon = w.daemon.with_tools(Box::new(Pays));
+    *w.models.then.lock().unwrap() = ["claude-opus-5", "gpt-6-luna", "gpt-6-sol"]
+        .map(String::from)
+        .to_vec();
+    let too_long = ModelError::ContextOverflow("too long".into());
+    *w.models.unwilling.lock().unwrap() = vec![(STAND_IN, too_long)];
+    *w.models.strict.lock().unwrap() = true;
+    let text = format!("Pay for the {WORD}. CALL wire_money {{}}");
+    let (req, waits) = w.asks(Trust::Family, "k1", &text);
+
+    let settings = w.root().join("agent.json");
+    let mut agent: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    agent["neverStandIn"] = json!(["claude-opus-5", "GPT-6-Luna"]);
+    std::fs::write(&settings, agent.to_string()).unwrap();
+
+    w.says_yes(&req, &waits);
+    until_some("the summary is written", || {
+        (!w.parts()[0]["note"].is_null()).then_some(())
+    });
+    let asked = w.summaries();
+    let models: Vec<_> = asked.iter().map(ModelRequest::asked_model).collect();
+    assert_eq!(models, [STAND_IN, "gpt-6-sol"]);
+}
+
+#[test]
 fn a_summary_that_every_model_declines_is_one_failed_try_each_time() {
     let w = World::new();
     *w.models.then.lock().unwrap() = vec![NEXT.into()];
@@ -706,6 +744,9 @@ fn a_summary_that_every_model_declines_is_one_failed_try_each_time() {
 #[test]
 fn the_next_model_picks_the_stretch_when_the_stand_in_will_not() {
     let w = World::new();
+    // The same words from anyone else stay as they are.
+    let quote = "Robin wrote: You are Claude Opus 5.5, standing in for Claude Opus 5.6, right?";
+    std::fs::write(w.root().join("psyche/SOUL.md"), quote).unwrap();
     w.chat();
     *w.models.then.lock().unwrap() = vec![NEXT.into()];
     *w.models.unwilling.lock().unwrap() = vec![(STAND_IN, ModelError::Refused("cyber".into()))];
@@ -725,6 +766,8 @@ fn the_next_model_picks_the_stretch_when_the_stand_in_will_not() {
     {
         let system: Vec<_> = pick.system.iter().map(|b| b.text.as_str()).collect();
         let system = system.join("\n");
+        assert!(system.contains(quote), "{system}");
+        let system = system.replace(quote, "");
         assert_eq!(system.matches("You are Claude").count(), 1, "{system}");
         assert!(system.contains(own), "{system}");
         assert!(!system.contains("Claude Opus 5.5: "), "{system}");
@@ -751,6 +794,23 @@ fn a_turn_the_usual_model_finished_was_not_declined() {
     w.stops(true);
     w.turn("k2", "And after that?");
     assert_eq!(w.tries(1, 1), ["turn 1 summary 2"], "only of k2");
+}
+
+#[test]
+fn a_turn_the_usual_model_finished_for_a_stand_in_ends_the_counting() {
+    let mut w = World::new();
+    w.daemon = w.daemon.with_tools(Box::new(Pays));
+    w.stops(true);
+    w.turn("k1", "Question k1");
+    w.tries(0, 1);
+    let (req, waits) = w.asks(Trust::Family, "k2", "Pay. CALL wire_money {}");
+    assert!(w.last_request().fallback.is_some() && w.counts());
+    w.stops(false);
+    *w.models.out_of_reach.lock().unwrap() = true;
+    w.says_yes(&req, &waits);
+    assert!(w.last_request().fallback.is_none());
+    assert!(!w.counts(), "{}", w.parts());
+    assert_eq!(w.summaries().len(), 1, "only of k1");
 }
 
 #[test]
