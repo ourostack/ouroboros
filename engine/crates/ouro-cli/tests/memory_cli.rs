@@ -636,6 +636,39 @@ fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole
     let text = call(&["memory", "search", "ens", "--bundle", b]).stdout;
     assert_eq!(text, "nothing matches `ens`; try other words\n");
 
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    deliver(
+        "private-plan",
+        "sam-chat",
+        "sam-phone",
+        &format!("The private plan is at {link}"),
+        JUN_2026,
+    );
+    let (_, seen) = call_json(&["memory", "search", "private", "plan", "--bundle", b]);
+    assert_eq!(seen["data"]["message_count"], 1, "{seen}");
+    assert!(
+        seen["data"]["messages"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("/s/[REDACTED:link-key]"),
+        "{seen}"
+    );
+    assert!(!seen.to_string().contains("q7Zt0VbX3nLr"), "{seen}");
+    assert!(
+        seen["data"]["hidden"]
+            .as_str()
+            .unwrap()
+            .contains("sessions --message"),
+        "{seen}"
+    );
+    let whole = seen["data"]["messages"][0]["whole"].as_str().unwrap();
+    let words: Vec<&str> = whole
+        .split(' ')
+        .skip(1)
+        .map(|word| word.trim_matches(['\'', '"']))
+        .collect();
+    assert!(call(&words).stdout.contains(link));
+
     // A coding tool's message has no sender's id, but its session says whose it is.
     let payload = json!({"session": "mcp:sam:tool", "message": "Is the canoe dry?"});
     let event = InboundEvent {

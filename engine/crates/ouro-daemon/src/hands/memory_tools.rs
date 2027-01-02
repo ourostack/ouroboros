@@ -240,15 +240,23 @@ impl MemoryTools {
         self.redactor.redact(&scrubbed.to_string())
     }
 
-    fn hit_json(&self, hit: &MemoryHit, session: &str) -> Value {
+    fn hit_json(&self, hit: &MemoryHit, session: &str) -> Result<Value, String> {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
         // Bundle notes are the agent's own; other records may quote another chat.
-        let own = [ouro_arc::KIND_DIARY, ouro_arc::KIND_NOTES, ouro_arc::KIND_FRIENDS]
-            .contains(&hit.kind.as_str())
+        let own = [
+            ouro_arc::KIND_DIARY,
+            ouro_arc::KIND_NOTES,
+            ouro_arc::KIND_FRIENDS,
+        ]
+        .contains(&hit.kind.as_str())
             || PROMISE_KINDS.contains(&hit.kind.as_str())
-                && hit.source.record.as_ref().is_some_and(|body| reads_whole(body, session));
+                && self
+                    .store
+                    .get_record(&hit.kind, &hit.id)
+                    .map_err(|e| format!("couldn't read promise `{}`: {e}", hit.id))?
+                    .is_some_and(|record| reads_whole(&record.body, session));
         let shown = |text: &str| match own {
             true => self.redactor.redact(text),
             false => self.redactor.redact_elsewhere(text),
@@ -279,7 +287,11 @@ impl MemoryTools {
         if !hit.friend_ids.is_empty() {
             obj.insert("friend_ids".into(), json!(hit.friend_ids));
         }
-        Value::Object(obj)
+        let shown = Value::Object(obj);
+        Ok(match own {
+            true => shown,
+            false => ouro_core::redact::hide_link_keys_in(&shown),
+        })
     }
 
     fn look_up(
@@ -408,10 +420,10 @@ impl MemoryTools {
             filters.insert("until".into(), json!(raw));
         }
 
-        let show = |hit: &MemoryHit| {
-            let mut shown = self.hit_json(hit, ctx.starting_session());
+        let show = |hit: &MemoryHit| -> Result<Value, String> {
+            let mut shown = self.hit_json(hit, ctx.starting_session())?;
             let Some(line) = kept.get(&hit.id).filter(|_| hit.kind == KIND_KEPT_WORDS) else {
-                return shown;
+                return Ok(shown);
             };
             for (name, field) in [
                 ("who", "who"),
@@ -435,7 +447,7 @@ impl MemoryTools {
                 shown.remove("title");
                 shown.remove("snippet");
             }
-            shown
+            Ok(shown)
         };
         let mut payload = Map::new();
         if let Some(query) = query {
@@ -456,7 +468,10 @@ impl MemoryTools {
         };
         payload.insert("order".into(), json!(order));
         payload.insert("hit_count".into(), json!(hits.len()));
-        payload.insert("hits".into(), Value::Array(hits.iter().map(show).collect()));
+        payload.insert(
+            "hits".into(),
+            Value::Array(hits.iter().map(show).collect::<Result<_, _>>()?),
+        );
         let found = |as_what| hits.iter().any(|hit| hit.found_as == Some(as_what));
         let mut marks = Map::new();
         if found(FoundAs::Warning) {
@@ -598,8 +613,17 @@ impl MemoryTools {
 
 fn reads_whole(body: &Value, session: &str) -> bool {
     let made_here = body["origin"]["key"].as_str().is_some_and(|by| {
+        let by = match body["origin"]["channel"]
+            .as_str()
+            .filter(|channel| !channel.is_empty())
+        {
+            Some(channel) if !by.starts_with(&format!("{channel}:")) => format!("{channel}:{by}"),
+            _ => by.to_string(),
+        };
         by.strip_prefix(session).is_some_and(|rest| {
-            let rest = rest.strip_prefix(ouro_core::waiting::BESIDE).unwrap_or(rest);
+            let rest = rest
+                .strip_prefix(ouro_core::waiting::BESIDE)
+                .unwrap_or(rest);
             rest.is_empty() || rest.starts_with("/sub-")
         })
     });
@@ -608,7 +632,12 @@ fn reads_whole(body: &Value, session: &str) -> bool {
         record.remove("content");
         record.remove("words");
     }
-    for step in since.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+    for step in since
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         *step = step["done"].clone();
     }
     made_here && ouro_core::redact::hide_link_keys_in(&since) == since
