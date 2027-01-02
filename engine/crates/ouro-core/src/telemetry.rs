@@ -221,7 +221,7 @@ pub enum Late {
     Question,
     /// An approval is open in the chat, whether or not its card is out yet.
     OpenCard,
-    /// What they write next can't be part of it, as with a reaction.
+    /// What they write next can't be part of it, as when it asked for a turn of its own.
     OnItsOwn,
     /// An earlier try of it began.
     TriedBefore,

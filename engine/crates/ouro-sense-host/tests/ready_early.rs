@@ -12,6 +12,7 @@ use ouro_core::telemetry::{BeforeReady, Late};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::host::Say;
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::steer::QUEUE_MODE;
 use ouro_sense_sdk::{BargeIn, InboundParams, SenseClient};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -40,8 +41,8 @@ struct Readies {
 impl TurnRunner for Readies {
     fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
         self.readied.lock().unwrap().push(req.text.clone());
-        let before = req.cancel.before_ready().unwrap();
-        self.before.lock().unwrap().push(before);
+        let before = req.cancel.before_ready();
+        self.before.lock().unwrap().extend(before);
         if let Some(ended) = (self.prepare)(req) {
             return ended;
         }
@@ -495,14 +496,11 @@ fn a_turn_that_gets_ready_late_says_why() {
 }
 
 #[test]
-fn a_reaction_and_a_host_or_sense_that_waits_for_nobody_say_so() {
-    let mut loved = dm("k1", "");
-    loved.content_blocks = vec![ouro_sense_sdk::ContentBlock::Reaction {
-        target_external_id: "earlier".into(),
-        name: "loved".into(),
-    }];
+fn a_queued_message_and_a_host_or_sense_that_waits_for_nobody_say_so() {
+    let mut queued = dm("k1", "one");
+    queued.transport_meta = json!({"mode": QUEUE_MODE});
     for (settle_ms, caps, message, late) in [
-        (10, typing_caps(), loved, Late::OnItsOwn),
+        (10, typing_caps(), queued, Late::OnItsOwn),
         (10, text_caps(), dm("k1", "one"), Late::NoTyping),
         (0, typing_caps(), dm("k1", "one"), Late::NoWait),
     ] {
