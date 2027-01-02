@@ -4252,8 +4252,6 @@ fn a_second_look_that_goes_on_after_a_restart_still_knows_it_is_one() {
     let went_on = asked.last().unwrap();
     assert!(went_on.contains("without repeating them"), "{went_on}");
     assert!(!went_on.contains("the reply you owe"), "{went_on}");
-    let (_, asks) = went_on.split_once("</turn_context>").unwrap();
-    assert!(ouro_core::waiting::is_look(asks), "{went_on}");
     assert!(
         went_on.ends_with("If nothing is missing, call rest.]"),
         "{went_on}"

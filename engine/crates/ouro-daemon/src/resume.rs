@@ -655,6 +655,19 @@ fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
     Ok(left)
 }
 
+/// Whether a message somebody wrote joined turn `key`: news and what other sessions hand over join
+/// it too.
+fn they_joined(store: &ArcStore, key: &str) -> ouro_arc::Result<bool> {
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    for joined in store.joined_to(key)? {
+        let payload = store.find_payload(sql, &[&joined])?;
+        if !payload.is_some_and(|p| relay::is_relay(&p["params"]["transport_meta"])) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether other turns ran in this conversation since one left off, given what follows its steps.
 /// It is then told again which message it is about.
 fn others_ran(since: &[Message]) -> bool {
@@ -784,8 +797,8 @@ pub(crate) fn find_with(
         return Ok(Found::Reply(reply));
     }
     let opens = if whole { LET_GO } else { GO_ON };
-    // A second look owes no reply, unless a message joined it.
-    let looks = ouro_core::waiting::is_look(&req.message) && store.joined_to(key)?.is_empty();
+    // A second look owes no reply, unless they wrote while it ran.
+    let looks = ouro_core::waiting::is_look(&req.message) && !they_joined(store, key)?;
     let mut ask = format!("{opens}{}", if looks { ".]" } else { UNTIL_REPLIED });
     // Only this line depends on it, so a turn goes on without it when it can't be read.
     let ran_on = store.turn_ran_on(key).ok().flatten();
@@ -1458,7 +1471,7 @@ mod tests {
     #[test]
     fn a_look_that_goes_on_is_told_it_is_one_until_a_message_of_theirs_joins_it() {
         let (_dir, store) = store();
-        let look = ouro_core::waiting::look_again("Nora", &["book it".into()]);
+        let look = ouro_core::waiting::look_again("Nora", &["book it".into()], None);
         let req = TurnRequest::new("desk", &look);
         let ask = || {
             let mut history = vec![opening(&look, "k"), call("call_0", "note", json!({}))];
@@ -1469,7 +1482,18 @@ mod tests {
         };
         assert!(ask().ends_with(&look), "{}", ask());
         assert!(!ask().contains(UNTIL_REPLIED), "{}", ask());
-        store.join_turn("k", "theirs", 1).unwrap();
+        let joins = |key: &str, meta: Value| {
+            let event = ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &json!({"params": {"transport_meta": meta}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.join_turn("k", key, 1).unwrap();
+        };
+        joins("news", json!({relay::RELAY_META: {"from": "cli"}}));
+        assert!(ask().ends_with(&look), "{}", ask());
+        joins("theirs", json!({}));
         assert!(ask().contains(UNTIL_REPLIED), "{}", ask());
         assert!(!ask().contains(&look), "{}", ask());
     }
