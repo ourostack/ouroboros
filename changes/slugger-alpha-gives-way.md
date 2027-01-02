@@ -1,0 +1,1 @@
+When many changes land close together, `ouro` updates arrive sooner: one release carries them all, with every change's notes, instead of each waiting for the ones before it. Some version numbers are skipped.

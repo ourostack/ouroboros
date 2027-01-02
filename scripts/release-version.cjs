@@ -24,8 +24,11 @@
 // switch come from main's changelog.json as committed.
 //
 //   node scripts/release-version.cjs version              prints HEAD's version
-//   node scripts/release-version.cjs push <before>        for the push before..HEAD, prints version=<v> and
-//                                                          release=true|false, for GITHUB_OUTPUT
+//   node scripts/release-version.cjs push <before> [--main <ref>]
+//                                                          for the push before..HEAD, prints version=<v> and
+//                                                          release=true|false, for GITHUB_OUTPUT. With --main, false
+//                                                          too when a commit that landed after HEAD releases: its
+//                                                          push publishes this one's changes and notes with its own
 //   node scripts/release-version.cjs dispatch             the same for a manual run on HEAD; fails unless npm
 //                                                          published HEAD's version from HEAD, so an image never
 //                                                          carries code npm did not ship
@@ -596,6 +599,24 @@ function planRelease(input = {}) {
   }
 }
 
+// How many commits may wait for a release before a push publishes its own, so that none waits for ever while main moves
+// on. 30: chosen 2027-01-02 by Slugger (ourostack/.github#922), a guess, about five landings.
+const MOST_WAITING = 30
+
+// The newest commit on `main` after HEAD that releases something, when this push can leave publishing to it, or null. Publishes run
+// one at a time, so in a burst every push would wait for all before it, and the updater takes only the newest. A number that is
+// skipped leaves its notes to the next one npm gets.
+function carriedBy({ root, main, plan, registry, most = MOST_WAITING, execFileSyncImpl = execFileSync }) {
+  const git = gitRunner(path.resolve(root), execFileSyncImpl)
+  // A run of it again: what follows the publish still has to be done.
+  if ([...registry.gitHeads().values()].includes(plan.head)) return null
+  const waiting = Number(git("rev-list", "--first-parent", "--count", `${plan.publishedCommit ?? plan.anchor}..HEAD`))
+  if (waiting >= most) return null
+  git("merge-base", "--is-ancestor", "HEAD", main)
+  const newer = firstParentCommits(git, `HEAD..${main}`).filter((commit) => isReleasableCommit(releasingFiles(commit.changes)))
+  return newer.length > 0 ? newer[newer.length - 1] : null
+}
+
 function applyRelease(input) {
   const { readJson, writeJson, prepareReleaseVersion } = require("./release-bump.cjs")
   const semver = require("semver")
@@ -656,13 +677,16 @@ function runReleaseVersionCli(argv = process.argv.slice(2), deps = {}) {
   if (npmChangelogFlag >= 0) args.splice(npmChangelogFlag, 1)
   const flag = args.indexOf("--version")
   const versionFlag = flag >= 0 ? args.splice(flag, 2)[1] : undefined
+  const mainFlag = args.indexOf("--main")
+  const main = mainFlag >= 0 ? args.splice(mainFlag, 2)[1] : undefined
   const [command, argument] = args
   if (!["version", "push", "dispatch", "apply", "assert-new", "wait-published"].includes(command) ||
     (["push", "assert-new"].includes(command) && !argument) ||
     (flag >= 0 && (command !== "apply" || !versionFlag || !SEMVER.test(versionFlag))) ||
+    (mainFlag >= 0 && (command !== "push" || !main)) ||
     (npmChangelogFlag >= 0 && (command !== "apply" || flag < 0))) {
     error(
-      "usage: node scripts/release-version.cjs version | push <before> | dispatch | " +
+      "usage: node scripts/release-version.cjs version | push <before> [--main <ref>] | dispatch | " +
       "apply [<before>] [--version <v> [--npm-changelog]] | assert-new <version> | wait-published",
     )
     return 2
@@ -744,6 +768,19 @@ function runReleaseVersionCli(argv = process.argv.slice(2), deps = {}) {
       }
       log(`version=${plan.version}\nrelease=true`)
     } else {
+      let newer = null
+      if (plan.release && main) {
+        try {
+          newer = carriedBy({ root, main, plan, registry, most: deps.mostWaiting, execFileSyncImpl: deps.execFileSyncImpl })
+        } catch (failure) {
+          error(`couldn't see what landed after this push, so it publishes: ${failure instanceof Error ? failure.message : String(failure)}`)
+        }
+      }
+      if (newer) {
+        error(`this push publishes nothing: ${newer.sha.slice(0, 12)} landed after it, and its push publishes these changes with its own`)
+        log(`version=${plan.version}\nrelease=false`)
+        return 0
+      }
       error(plan.release
         ? `this push releases ${plan.version}`
         : `this push releases nothing; ${plan.version} came from an earlier push`)
