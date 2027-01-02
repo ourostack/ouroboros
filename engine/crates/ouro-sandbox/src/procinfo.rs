@@ -1223,7 +1223,7 @@ mod tests {
                     128,
                     || ids.next().flatten(),
                     || Ok(listing.to_owned()),
-                    |_| None,
+                    |_| Some(false),
                 );
                 assert_eq!(held, None);
             }
