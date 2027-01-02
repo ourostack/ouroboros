@@ -72,7 +72,10 @@ impl ModelExecutor for StoodIn<'_> {
     ) -> Result<ModelStream, ModelError> {
         if request.fallback.is_some() {
             let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-            *asked = Some((request.clone(), cancel.clone()));
+            // One asked beside the usual model can start late, once another has stood in.
+            if asked.is_none() || !request.is_beside_usual() {
+                *asked = Some((request.clone(), cancel.clone()));
+            }
         }
         self.inner.complete(request, cancel)
     }

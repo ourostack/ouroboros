@@ -640,6 +640,8 @@ enum Answer {
     /// The same, once it has thought for twice as long as they wait for a word.
     SaysSlowly(Duration, Vec<ModelEvent>),
     Fails(ModelError),
+    /// Thinks aloud, and then fails.
+    ThinksAndFails(ModelError),
     /// Begins to say it, and is blocked once they have sent another message.
     BlockedAsTheyWrite(Vec<ModelEvent>),
     /// Somebody stops the turn.
@@ -657,7 +659,8 @@ enum Answer {
 }
 use Answer::{
     BlockedAsTheyWrite, Fails, IsStopped, OnceAsked, OnceEarlyEnded, OnceStepsBegan, OnceWordBegan,
-    Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence, TakenAsTheyWrite, ThinksAsTheyWrite,
+    Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence, TakenAsTheyWrite, ThinksAndFails,
+    ThinksAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -679,7 +682,7 @@ struct Thinker {
     read: Mutex<Vec<String>>,
     /// What whoever is asked beside the usual model answers.
     early: Mutex<VecDeque<Answer>>,
-    early_ended: AtomicUsize,
+    early_ended: Arc<AtomicUsize>,
     early_token: Mutex<Option<CancelToken>>,
     /// Which model each request went to.
     who: Mutex<Vec<String>>,
@@ -725,6 +728,14 @@ impl Thinker {
                 events
             }
             Fails(error) => return Err(error),
+            ThinksAndFails(error) => {
+                let thought = ModelEvent::Block(ContentBlock::Thinking {
+                    provider: "test".into(),
+                    thinking: "Hm.".into(),
+                    signature: None,
+                });
+                return Ok(Box::new([Ok(thought), Err(error)].into_iter()));
+            }
             BlockedAsTheyWrite(mut events) => {
                 // Blocked before its end.
                 events.retain(|event| !matches!(event, ModelEvent::Stop(_)));
@@ -759,7 +770,9 @@ impl Thinker {
                 return self.answer(*then, asked, req, token);
             }
             OnceEarlyEnded(then) => {
-                think_until(&|| self.early_ended.load(Ordering::SeqCst) > 0)?;
+                crate::patience::until("the end of who is asked beside it", || {
+                    self.early_ended.load(Ordering::SeqCst) > 0
+                });
                 return self.answer(*then, asked, req, token);
             }
             OnceWordBegan(then) => {
@@ -827,8 +840,18 @@ impl ModelExecutor for Thinker {
             *self.early_token.lock().unwrap() = Some(token.clone());
             let answer = self.early.lock().unwrap().pop_front();
             let said = self.answer(answer.expect("asked early again"), false, req, token);
-            self.early_ended.fetch_add(1, Ordering::SeqCst);
-            return said;
+            let ended = Arc::clone(&self.early_ended);
+            let end = std::iter::from_fn(move || {
+                ended.fetch_add(1, Ordering::SeqCst);
+                None
+            });
+            return match said {
+                Ok(stream) => Ok(Box::new(stream.chain(end))),
+                Err(error) => {
+                    self.early_ended.fetch_add(1, Ordering::SeqCst);
+                    Err(error)
+                }
+            };
         }
         if req.beside_another
             && let Some(early) = &*self.early_token.lock().unwrap()
@@ -1018,7 +1041,7 @@ fn speak_in(
         stepped: Mutex::default(),
         read: Mutex::default(),
         early: Mutex::new(early.into()),
-        early_ended: AtomicUsize::default(),
+        early_ended: Arc::default(),
         early_token: Mutex::default(),
         who: Mutex::default(),
     };
@@ -3325,10 +3348,13 @@ fn times(ran: &Ran, model: &str) -> usize {
 
 #[test]
 fn who_stood_in_a_moment_ago_is_asked_beside_the_usual_model_and_answers_once_that_is_stopped() {
-    for next in [&["second", "third"][..], &["third", "second"]] {
+    for (next, ends) in [
+        (&["second", "third"][..], Fails as fn(ModelError) -> Answer),
+        (&["third", "second"], ThinksAndFails),
+    ] {
         let ran = beside_second(
             vec![Says(says("At 4."))],
-            vec![OnceEarlyEnded(Box::new(Fails(stopped("test-model", next))))],
+            vec![OnceEarlyEnded(Box::new(ends(stopped("test-model", next))))],
         );
         assert!(ran.shown.starts_with("At 4.\n\n["), "{}", ran.shown);
         assert!(ran.shown.contains("Answered by Second"), "{}", ran.shown);
