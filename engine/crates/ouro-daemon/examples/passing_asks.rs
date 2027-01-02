@@ -252,7 +252,10 @@ impl ModelExecutor for Watched {
             state.look = Some((look, self.done(&state)));
         }
         let answer = (self.model.complete(request, cancel)).and_then(collect_response);
-        state.error = answer.as_ref().err().map(ToString::to_string);
+        // A call the engine let go of, as it does with a slow answer in a chat, is no failure.
+        if !matches!(answer, Err(ModelError::Cancelled)) {
+            state.error = answer.as_ref().err().map(ToString::to_string);
+        }
         let answer = answer?;
         state.asked += 1;
         for block in &answer.blocks {
