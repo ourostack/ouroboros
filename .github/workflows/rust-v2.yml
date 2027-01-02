@@ -292,7 +292,7 @@ jobs:
     timeout-minutes: &rust-timeout-minutes ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env: &rust-env
       RUSTFLAGS: "-C debuginfo=0"
-      SLICES: ${{ matrix.os == 'windows-latest' && 11 || matrix.os == 'ubuntu-latest' && 4 || 1 }}
+      SLICES: ${{ matrix.os == 'windows-latest' && 11 || matrix.os == 'ubuntu-latest' && 5 || 1 }}
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
       # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
@@ -315,7 +315,6 @@ jobs:
         # SLICES above says how many each system has.
         slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         exclude:
-          - { os: ubuntu-latest, slice: 5 }
           - { os: ubuntu-latest, slice: 6 }
           - { os: ubuntu-latest, slice: 7 }
           - { os: ubuntu-latest, slice: 8 }
@@ -414,9 +413,9 @@ jobs:
         if: steps.mine.outputs.engine != 'false' && matrix.slice == (matrix.os == 'windows-latest' && 8 || 1)
         run: cargo fmt --all --check
 
-      # Windows's runs on Linux, below.
+      # Linux's and Windows's run in a job of their own, below.
       - name: Clippy
-        if: steps.mine.outputs.engine != 'false' && matrix.os != 'windows-latest' && matrix.slice == 1
+        if: steps.mine.outputs.engine != 'false' && matrix.os == 'macos-latest' && matrix.slice == 1
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
@@ -497,25 +496,6 @@ jobs:
       - name: Set the login keychain aside, as macOS can at a restart
         if: steps.mine.outputs.engine != 'false' && matrix.os == 'macos-latest'
         run: cargo test -p ouro-vault --locked -- --ignored
-
-      # Alone, so no other crate turns ouro-core's machine-id on: an app that has its own SQLite can use both.
-      - name: The turn loop and the model clients build without SQLite
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'ubuntu-latest' && matrix.slice == 1
-        run: |
-          cargo check --locked -p ouro-providers
-          cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"
-          if grep -E 'rusqlite|libsqlite3-sys' "$RUNNER_TEMP/tree.txt"; then exit 1; fi
-
-      - name: Check which change notes a release carries
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'ubuntu-latest' && matrix.slice == 1
-        run: python3 tools/test_release_changes.py
-
-      - name: Acyclic layer & public lockfile check
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'ubuntu-latest' && matrix.slice == 1
-        run: |
-          cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
-          python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
-          test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
       # The slice that opens databases at once, above, or that test's own target folder would be missing from the cache.
       - name: Leave out of the cache what no run can use
@@ -616,10 +596,11 @@ jobs:
     env: *mac-code-env
     steps: *mac-code-steps
 
-  # Clippy never links or runs the code, so Linux can read what only Windows compiles too. On Windows it took over a minute of
-  # the slice whose tests it shared a machine with, which came close to ten minutes (#6620).
+  # Clippy never links or runs the code, so Linux can read what only Windows compiles too. On each system it took about a minute of
+  # the slice whose tests it shared a machine with, which came to ten minutes (#6620). The short checks that need no test
+  # program are here for the same reason.
   windows-clippy:
-    name: rust (Clippy for Windows)
+    name: rust (Clippy for Linux and Windows)
     needs: changes
     if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'
     runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
@@ -643,8 +624,31 @@ jobs:
         if: steps.mine.outputs.engine != 'false'
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 
+      - name: Clippy for Linux
+        if: steps.mine.outputs.engine != 'false'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Alone, so no other crate turns ouro-core's machine-id on: an app that has its own SQLite can use both.
+      - name: The turn loop and the model clients build without SQLite
+        if: steps.mine.outputs.engine != 'false'
+        run: |
+          cargo check --locked -p ouro-providers
+          cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"
+          if grep -E 'rusqlite|libsqlite3-sys' "$RUNNER_TEMP/tree.txt"; then exit 1; fi
+
+      - name: Check which change notes a release carries
+        if: steps.mine.outputs.engine != 'false'
+        run: python3 tools/test_release_changes.py
+
+      - name: Acyclic layer & public lockfile check
+        if: steps.mine.outputs.engine != 'false'
+        run: |
+          cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
+          python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
+          test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
+
   windows-clippy-at-once:
-    name: rust (Clippy for Windows, at once)
+    name: rust (Clippy for Linux and Windows, at once)
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
