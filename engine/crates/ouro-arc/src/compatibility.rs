@@ -264,7 +264,7 @@ impl Installation {
             let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if found < schema {
                 return Err(invalid(format!(
-                    "the updater has not prepared schema {schema}; the existing database remains at schema {found}. Run `ouro-v2 update --version <this-release-tag>` with this guarded engine before retrying. No database was opened for writing or migrated"
+                    "the updater has not prepared schema {schema}; the existing database remains at schema {found}. Run `ouro update --version <this-release-tag>` with this guarded engine before retrying. No database was opened for writing or migrated"
                 )));
             }
         }
@@ -309,7 +309,7 @@ impl Installation {
         })?;
         let refuse = |required: u32, database: &str| {
             invalid(format!(
-                "{database} needs schema {required}, but the selected engine supports only {supported}; the installed and kept builds and all data were left in place. Install a fixed release supporting schema {required} or later with `ouro-v2 update --version <compatible-tag>`; if none is published, report this failure and wait for one, rather than retrying this downgrade"
+                "{database} needs schema {required}, but the selected engine supports only {supported}; the installed and kept builds and all data were left in place. Install a fixed release supporting schema {required} or later with `ouro update --version <compatible-tag>`; if none is published, report this failure and wait for one, rather than retrying this downgrade"
             ))
         };
         if supported < registry.untracked_schema {
