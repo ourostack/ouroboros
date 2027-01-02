@@ -1,9 +1,9 @@
 use crate::common::*;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{
-    AttachmentRef, ComposedUi, HostMeta, MemorySink, OutboundKind, OutboundParams, RpcError,
-    SenseHandler, TakeOverParams, TypingParams, TypingState, UiAction, UiFact, UiStyle, code,
-    now_ms,
+    ActionName, ActionRequest, ActionResult, ActionStatus, AttachmentRef, ComposedUi, HostMeta,
+    MemorySink, OutboundKind, OutboundParams, RpcError, SenseHandler, TakeOverParams, TypingParams,
+    TypingState, UiAction, UiFact, UiStyle, code, now_ms,
 };
 use sense_teams::activity::Account;
 use sense_teams::connector::ConversationRef;
@@ -2206,4 +2206,54 @@ fn words_left_open_by_a_try_that_was_cut_off_do_not_come_back_over_the_answer() 
     }
     here.flush_all();
     assert_eq!(r.chat(), [(whole.to_string(), false)]);
+}
+
+fn who_is_in(r: &Rig, chat: &str) -> ActionResult {
+    r.handler.execute_action(&ActionRequest {
+        meta: HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        request_id: "r1".into(),
+        action: ActionName::PlacePeople,
+        args: json!({"conversation_id": chat}),
+        deadline: 0,
+    })
+}
+
+#[test]
+fn a_chat_names_everyone_in_it_but_the_agent() {
+    let r = rig(4000);
+    let pages = "/v3/conversations/19%3Aconv-1%40thread.v2/pagedmembers?pageSize=500";
+    let first = json!({"continuationToken": "a b", "members": [
+        {"id": "28:bot-1", "name": "Agent"},
+        {"id": "29:pat", "aadObjectId": "aad-pat", "name": "Pat Example", "tenantId": "t1"},
+    ]});
+    r.fake.serve_file(pages, first.to_string().as_bytes());
+    // Half a list is no answer.
+    assert_eq!(who_is_in(&r, CONV).status, ActionStatus::Error);
+    let second = json!({"members": [{"id": "29:sam", "name": "Sam"}]});
+    let next = format!("{pages}&continuationToken=a%20b");
+    r.fake.serve_file(&next, second.to_string().as_bytes());
+    let answer = who_is_in(&r, CONV).result.unwrap();
+    assert_eq!(
+        answer,
+        json!({"people": [
+            {"account": "aad-pat", "name": "Pat Example", "tenant_id": "t1"},
+            {"account": "29:sam", "name": "Sam", "tenant_id": null},
+        ]})
+    );
+}
+
+#[test]
+fn a_channel_and_an_unknown_chat_name_nobody() {
+    let r = rig(4000);
+    let channel = "19:room@thread.tacv2";
+    r.hub.remember(channel, r.hub.conversation(CONV).unwrap());
+    let thread = format!("{channel};messageid=1");
+    r.hub.remember(&thread, r.hub.conversation(CONV).unwrap());
+    for chat in [channel, &thread, "19:elsewhere@thread.v2"] {
+        assert_eq!(who_is_in(&r, chat).status, ActionStatus::Error, "{chat}");
+    }
+    assert!(r.fake.requests.lock().unwrap().is_empty());
 }
