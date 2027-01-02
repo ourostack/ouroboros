@@ -254,12 +254,20 @@ impl Check {
     }
 
     fn codeworthy(&self) -> bool {
+        let words = self.says.iter().chain(&self.never_says).map(String::as_str);
+        let inputs = self
+            .calls
+            .iter()
+            .chain(&self.never_calls)
+            .map(|call| call.with.as_str());
+        // A matching phrase cannot establish a numeric value.
         !self.is_empty()
-            && !self.says.iter().chain(&self.never_says).any(|text| {
-                !text.is_empty()
-                    && text.chars().all(|c| {
-                        c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()
-                    })
+            && !words.chain(inputs).any(|text| {
+                text.chars().any(char::is_numeric)
+                    || (!text.is_empty()
+                        && text.chars().all(|c| {
+                            c.is_ascii_punctuation() || c.is_whitespace()
+                        }))
             })
     }
 }
@@ -476,30 +484,6 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
     Ok(Written::NoCase)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_numeric_substring_cannot_approve_a_wrong_total() {
-        let check = Check {
-            says: vec!["10".into()],
-            ..Check::default()
-        };
-        let good = Did {
-            says: "The total is 10.".into(),
-            ..Did::default()
-        };
-        let wrong = Did {
-            says: "I counted everything ten times; the total is 100.".into(),
-            ..Did::default()
-        };
-        assert!(check.good(&good));
-        assert!(!check.good(&wrong));
-        assert!(!check.codeworthy());
-    }
-}
-
 /// One session of its own in the moment. `None` when it didn't come to an end.
 fn play(
     models: &Models,
@@ -550,4 +534,47 @@ fn play(
         request.messages.extend([said, answered]);
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_numeric_substring_cannot_approve_a_wrong_total() {
+        let check = Check {
+            says: vec!["10".into()],
+            ..Check::default()
+        };
+        let good = Did {
+            says: "The total is 10.".into(),
+            ..Did::default()
+        };
+        let wrong = Did {
+            says: "I counted everything ten times; the total is 100.".into(),
+            ..Did::default()
+        };
+        assert!(check.good(&good));
+        assert!(!check.good(&wrong));
+        assert!(!check.codeworthy());
+    }
+
+    #[test]
+    fn numeric_phrases_and_tool_arguments_need_a_model_judge() {
+        for words in ["the total is 10", "the total is 10.5", "the total is -10"] {
+            let check = Check {
+                says: vec![words.into()],
+                ..Check::default()
+            };
+            assert!(!check.codeworthy());
+            let check = Check {
+                calls: vec![Made {
+                    tool: "stand_in".into(),
+                    with: words.into(),
+                }],
+                ..Check::default()
+            };
+            assert!(!check.codeworthy());
+        }
+    }
 }

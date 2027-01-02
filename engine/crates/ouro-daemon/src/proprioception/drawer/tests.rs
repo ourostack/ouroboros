@@ -523,6 +523,18 @@ fn a_page_is_read_by_the_paragraph_and_goes_back_together() {
 }
 
 #[test]
+fn a_wait_cannot_hide_the_lesson_after_its_continuation() {
+    let wait = "Drop this line once owner/repo#12 merges, until then wait.\n  Keep this hold until then.\n";
+    for wait in [wait.to_owned(), wait.replace('\n', "\r\n")] {
+        let page = format!("{wait}Short one.\n");
+        let found = paragraphs(&page);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&page[found[0].clone()], "Short one.");
+        assert_eq!(without(&page, &found[0]), wait);
+    }
+}
+
+#[test]
 fn protected_classifications_survive_every_removal_path() {
     for (lesson, topic) in [
         (
@@ -722,6 +734,38 @@ fn identical_short_diary_corrections_on_different_days_are_distinct() {
         assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 1);
     }
     assert!(pip.page().contains("Not working:"));
+}
+
+#[test]
+fn a_ruling_already_in_notes_can_be_taken_back_or_disproved() {
+    let ruling = "Nora takes tea without sugar.";
+    for wrong in [false, true] {
+        let pip = Pip::new(&[ruling]);
+        let before = format!("- 2026-12-26: {ruling}\n- 2026-12-26: Nora likes a blue mug.");
+        DeskRecord::new(pip.root())
+            .append(DeskKind::Notes, "friend-nora", &before)
+            .unwrap();
+        pip.model
+            .sorted
+            .lock()
+            .unwrap()
+            .insert("Nora", r#"{"topic":"other","ruling_of":"Nora"}"#);
+        pip.try_all();
+        let path = pip.root().join("desk/_record/notes/friend-nora.md");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches(ruling).count(), 1);
+        let id = id_of(&format!("- {ruling}"));
+        let input = if wrong {
+            json!({"never_right":id,"why":"Nora never said this."})
+        } else {
+            json!({"take_back":id})
+        };
+        pip.drawer(input, Trust::Own).unwrap();
+        let note = std::fs::read_to_string(path).unwrap();
+        assert!(!note.contains(ruling));
+        assert!(note.contains("Nora likes a blue mug."));
+        assert_eq!(pip.page().contains(ruling), !wrong);
+        assert!(pip.diary().contains(if wrong { "never right." } else { "took back" }));
+    }
 }
 
 #[test]

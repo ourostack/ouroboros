@@ -207,7 +207,7 @@ static SAFETY: LazyLock<Regex> = LazyLock::new(|| {
 fn paragraphs(page: &str) -> Vec<Range<usize>> {
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut open: Option<Range<usize>> = None;
-    let (mut at, mut fenced, mut gap) = (0, false, false);
+    let (mut at, mut fenced, mut gap, mut waiting) = (0, false, false, false);
     for line in page.split_inclusive('\n') {
         let (start, end) = (at, at + line.trim_end().len());
         at += line.len();
@@ -218,15 +218,19 @@ fn paragraphs(page: &str) -> Vec<Range<usize>> {
             continue;
         }
         let heading = !fenced && line.starts_with('#');
-        let goes_on =
-            fenced || indented || (!gap && !heading && !item(line)) || (fence && !gap && !heading);
+        let goes_on = fenced
+            || indented
+            || (!gap && !heading && !item(line) && !waiting)
+            || (fence && !gap && !heading && !waiting);
         if !goes_on || open.is_none() {
             found.extend(open.take());
+            waiting = false;
         }
         if !heading {
             let begun = open.as_ref().map_or(start, |open| open.start);
             open = Some(begun..end);
         }
+        waiting |= !fenced && heart::notes::waits(line);
         fenced ^= fence;
         gap = false;
     }
@@ -992,12 +996,36 @@ fn note_down(root: &Path, friend: &str, text: &str, now_ms: u64) -> Result<(), S
     );
     let text = text.trim_start_matches(['-', '*', '+', ' ']);
     let path = root.join(format!("desk/_record/notes/{name}.md"));
-    if std::fs::read_to_string(path).is_ok_and(|note| note.contains(text)) {
-        return Ok(());
+    match std::fs::read_to_string(path) {
+        Ok(note) if !ruling_entries(&note.replace("\r\n", "\n"), text).is_empty() => {
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not read the person's note: {e}")),
     }
     let line = format!("- {}, from TACIT.md: {text}", day_from_ms(now_ms));
     let added = desk.append(DeskKind::Notes, &name, &line);
     added.map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[allow(clippy::expect_used)] // A fixed pattern; the tests run it.
+static NOTE_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^- \d{4}-\d{2}-\d{2}(?:, from TACIT\.md)?: ")
+        .expect("a valid pattern")
+});
+
+/// Exact dated entries, including a ruling already recorded before its move from TACIT.
+fn ruling_entries(note: &str, text: &str) -> Vec<Range<usize>> {
+    NOTE_ENTRY
+        .find_iter(note)
+        .filter_map(|prefix| {
+            let rest = &note[prefix.end()..];
+            let after = rest.strip_prefix(text)?;
+            (after.is_empty() || after.starts_with('\n'))
+                .then_some(prefix.start()..prefix.end() + text.len())
+        })
+        .collect()
 }
 
 /// Matches `new` with the lessons there are, and does what follows.
@@ -1234,22 +1262,17 @@ fn forget_ruling(root: &Path, record: &Record) -> Result<(), String> {
     let note = std::fs::read_to_string(&path)
         .map_err(|e| format!("Could not read the moved ruling: {e}"))?;
     let text = record.text.trim_start_matches(['-', '*', '+', ' ']);
-    let line = format!("- {}, from TACIT.md: {text}", day_from_ms(record.at_ms));
-    let normalized = note.replace("\r\n", "\n");
-    let at = normalized.match_indices(&line).find_map(|(at, _)| {
-        let before = &normalized[..at];
-        let after = &normalized[at + line.len()..];
-        (before.is_empty() || before.ends_with('\n'))
-            .then_some(())
-            .and_then(|()| (after.is_empty() || after.starts_with('\n')).then_some(at))
-    });
-    let Some(at) = at else {
+    let mut normalized = note.replace("\r\n", "\n");
+    let entries = ruling_entries(&normalized, text);
+    if entries.is_empty() {
         return Err("The moved ruling has changed. Correct it in the person's note.".into());
-    };
+    }
     let end = if note.contains("\r\n") { "\r\n" } else { "\n" };
-    let after = &normalized[at + line.len()..];
-    let after = after.strip_prefix('\n').unwrap_or(after);
-    let note = format!("{}{}", &normalized[..at], after).replace('\n', end);
+    for mut entry in entries.into_iter().rev() {
+        entry.end += usize::from(normalized[entry.end..].starts_with('\n'));
+        normalized.replace_range(entry, "");
+    }
+    let note = normalized.replace('\n', end);
     write(&path, &note).map_err(|e| format!("Could not remove the moved ruling: {e}"))
 }
 
