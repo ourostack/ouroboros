@@ -4791,6 +4791,25 @@ mod turn_tests {
                 .unwrap_err()
                 .contains("answer_to")
         );
+        // History restored the earlier request after the new turn opened with its correction.
+        record("friday", "west", "Check Friday.");
+        record("sunday", "west", "Actually, Sunday instead.");
+        look["params"]["transport_meta"]["relay"] =
+            json!({"from":"imessage:room","look":"sunday","also_look":["friday"]});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "sunday#look",
+                payload: &look,
+            },
+            5,
+        )
+        .unwrap();
+        let (words, _) = request_words(&arc, "sunday#look", None, false).unwrap();
+        assert_eq!(
+            words.as_deref(),
+            Some("Check Friday.\nActually, Sunday instead.")
+        );
     }
 
     #[test]
