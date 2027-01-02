@@ -923,6 +923,7 @@ struct Asked {
     /// Whether the first question has more in it than the model takes.
     too_long: Mutex<bool>,
     questions: Mutex<Vec<String>>,
+    question_messages: Mutex<Vec<Vec<Message>>>,
     last: Mutex<String>,
 }
 
@@ -935,6 +936,7 @@ impl Asked {
             then: Mutex::new(None),
             too_long: Mutex::new(false),
             questions: Mutex::default(),
+            question_messages: Mutex::default(),
             last: Mutex::default(),
         }
     }
@@ -949,6 +951,10 @@ impl ModelExecutor for Asked {
         let sent = serde_json::to_string(&req.messages).unwrap();
         if is_still_asked(req) {
             self.questions.lock().unwrap().push(sent);
+            self.question_messages
+                .lock()
+                .unwrap()
+                .push(req.messages.clone());
             if std::mem::take(&mut *self.too_long.lock().unwrap()) {
                 return Err(ModelError::ContextOverflow("too long".into()));
             }
@@ -1465,9 +1471,37 @@ fn an_approved_call_requires_file_contents_in_the_actual_trimmed_request() {
         assert!(questions.first().unwrap().contains(CONTENT));
         if overflow {
             assert!(questions.len() > 1);
-            assert!(!questions.last().unwrap().contains(CONTENT));
             assert!(questions.last().unwrap().contains("terms.txt"));
             assert_eq!(report.overflow_retries, 1);
+            assert_eq!(report.trimmed_messages, 0);
+            let messages = model.question_messages.lock().unwrap();
+            let first = messages.first().unwrap();
+            let last = messages.last().unwrap();
+            assert_eq!(first.len(), last.len());
+            let (read_id, _) = first
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => Some((tool_use_id, content)),
+                    _ => None,
+                })
+                .find(|(_, content)| content.ends_with("[lines 1-100 of 100]"))
+                .unwrap();
+            assert!(
+                last.iter()
+                    .flat_map(|message| &message.content)
+                    .any(|block| {
+                        matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
+                    if tool_use_id == read_id && !content.contains(CONTENT))
+                    })
+            );
+            assert!(last.iter().any(|message| {
+                message.role == ouro_core::Role::Assistant && message.text().contains(CONTENT)
+            }));
         }
         assert_eq!(ran.load(Ordering::SeqCst), usize::from(!overflow));
         assert_eq!(report.call_ran, Some(!overflow));

@@ -10,7 +10,7 @@ use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::host::{bears_on_a_yes, session_of_message};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A message of the chat.
 #[derive(Debug, Deserialize)]
@@ -158,7 +158,7 @@ struct Shown<'a> {
     lines: Vec<String>,
     pictures: Vec<&'a str>,
     calls: Vec<(&'a str, &'a str, &'a Value)>,
-    answered: Vec<(&'a str, &'a str)>,
+    answered: Vec<(&'a str, Option<&'a str>)>,
 }
 
 /// The lines of `text` that say something, as they are compared. What a later turn quotes of a
@@ -194,9 +194,11 @@ impl<'a> Shown<'a> {
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
-                    is_error: false,
+                    is_error,
                     ..
-                } => shown.answered.push((tool_use_id, content)),
+                } => shown
+                    .answered
+                    .push((tool_use_id, (!*is_error).then_some(content.as_str()))),
                 _ => {}
             }
         }
@@ -316,14 +318,26 @@ fn is_opened(key: &str, file: &Value, shown: &[Shown<'_>]) -> bool {
     paths.retain(|path| !path.is_empty());
     let mut total = None;
     let mut read = HashSet::new();
+    let mut resolved = HashMap::new();
     for (at, message) in shown.iter().enumerate() {
         for (id, content) in &message.answered {
-            let call = shown[..at]
+            let batch = shown[..at]
                 .iter()
-                .rev()
-                .flat_map(|message| message.calls.iter().rev())
-                .find(|(call, _, _)| call == id);
+                .rposition(|message| message.calls.iter().any(|(call, _, _)| call == id));
+            let Some(batch) = batch else {
+                continue;
+            };
+            let occurrence = resolved.entry((batch, *id)).or_insert(0);
+            let call = shown[batch]
+                .calls
+                .iter()
+                .filter(|(call, _, _)| call == id)
+                .nth(*occurrence);
+            *occurrence += 1;
             let Some((_, name, input)) = call else {
+                continue;
+            };
+            let Some(content) = content else {
                 continue;
             };
             if *name != "read_file"
@@ -555,6 +569,21 @@ mod tests {
                 done(false)
             ]
         ));
+        for succeeds in [false, true] {
+            let calls = Message::assistant(vec![
+                ContentBlock::tool_use("c", "read_file", json!({"path": "/kept/2.pdf"})),
+                ContentBlock::tool_use("c", "read_file", json!({"path": "/kept/1.pdf"})),
+            ]);
+            let results = Message::user(vec![
+                ContentBlock::tool_result("c", "     1\tother terms\n[lines 1-1 of 1]", false),
+                ContentBlock::tool_result(
+                    "c",
+                    "     1\tupdated terms\n[lines 1-1 of 1]",
+                    !succeeds,
+                ),
+            ]);
+            assert_eq!(holds(&sent, &[only(&text), calls, results]), succeeds);
+        }
         let heard = "voice note (machine transcript; may mishear words): four";
         assert!(holds(&sent, &[only(&format!("{text}\n{heard}"))]));
         let picture = ContentBlock::media("data:x", "image/png", Some("terms.pdf".into()));

@@ -1996,12 +1996,20 @@ fn a_family_groups_approval_answered_after_a_guest_joined_is_kept_from_the_guest
     check_group_approval(true, Since::GuestJoined);
 }
 
+#[test]
+fn a_groups_approval_requires_attachment_contents_visible_to_its_current_audience() {
+    check_group_approval(true, Since::File);
+    check_group_approval(true, Since::FileThenGuest);
+}
+
 /// What came between a request for approval and its answer.
 #[derive(Clone, Copy, PartialEq)]
 enum Since {
     Nothing,
     Message,
     GuestJoined,
+    File,
+    FileThenGuest,
 }
 
 fn check_group_approval(family_only: bool, since: Since) {
@@ -2040,12 +2048,35 @@ fn check_group_approval(family_only: bool, since: Since) {
         approved: true,
         actor_trust: Trust::Family,
     };
+    let has_file = matches!(since, Since::File | Since::FileThenGuest);
+    let guest_joined = matches!(since, Since::GuestJoined | Since::FileThenGuest);
+    if has_file {
+        let contents = format!(
+            "{}{PRIVATE}\n",
+            "The order's fictional terms apply.\n".repeat(99)
+        );
+        let path = write(&w.root, "terms.txt", &contents);
+        let mut read = turn.clone();
+        read.message = format!("/tool read_file {}", json!({"path": path}));
+        read.inbound_key = Some("private-terms".into());
+        read.media = vec![ouro_sense_host::media::StagedMedia {
+            handle: "attachment:chat:private-terms".into(),
+            mime: "text/plain".into(),
+            bytes: contents.len() as u64,
+            name: Some("terms.txt".into()),
+            original: path,
+            vlm_safe: false,
+        }];
+        w.clock.advance(10);
+        let read = w.daemon.run_turn(&read, &SyntheticModel).unwrap();
+        assert!(read.text.contains("fictional terms"), "{}", read.text);
+    }
     match since {
-        Since::Nothing => {}
+        Since::Nothing | Since::File => {}
         Since::Message => {
             in_the_group(&w, Trust::Family, "Is it raining?", None, "It is dry.");
         }
-        Since::GuestJoined => {
+        Since::GuestJoined | Since::FileThenGuest => {
             let robin = json!({"id":"robin","name":"Robin","trustLevel":"friend"});
             write(&w.root, "friends/robin.json", &robin.to_string());
             let mut later = turn.clone();
@@ -2085,19 +2116,38 @@ fn check_group_approval(family_only: bool, since: Since) {
         .unwrap()
         .with_clock(clock)
         .with_extra_tools(Arc::new(SendMoney));
-    daemon
+    let report = daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();
     let requests = model.requests();
-    let asked = usize::from(since != Since::Nothing);
+    let runs = !(has_file && guest_joined);
+    assert_eq!(report.call_ran, Some(runs));
+    let asked = usize::from(since != Since::Nothing && runs);
     assert_eq!(requests.len(), 1 + asked);
+    if has_file {
+        let deciding: Vec<_> = requests
+            .iter()
+            .filter(|request| crate::boot::is_still_asked(request))
+            .collect();
+        assert_eq!(deciding.len(), usize::from(runs));
+        if let Some(request) = deciding.first() {
+            let sent = serde_json::to_string(&request.messages).unwrap();
+            assert!(sent.contains("[lines 1-100 of 100]"), "{sent}");
+        }
+    }
     let messages = &requests[asked].messages;
     let sent = serde_json::to_string(messages).unwrap();
     assert!(messages.iter().all(|m| m.group_all_family.is_none()));
     assert!(sent.contains("It is in."), "{sent}");
-    let private = family_only && since != Since::GuestJoined;
+    let private = family_only && !guest_joined;
     assert_eq!(sent.contains(PRIVATE), private, "{sent}");
-    let later = since != Since::Nothing;
+    if has_file {
+        assert_eq!(sent.contains("[lines 1-100 of 100]"), runs, "{sent}");
+    }
+    let later = matches!(
+        since,
+        Since::Message | Since::GuestJoined | Since::FileThenGuest
+    );
     assert_eq!(sent.contains("Is it raining?"), later, "{sent}");
     for field in [
         "reply_to:",
@@ -2107,10 +2157,8 @@ fn check_group_approval(family_only: bool, since: Since) {
     ] {
         assert!(sent.contains(field), "{field}: {sent}");
     }
-    assert!(
-        messages.iter().any(Message::has_tool_use) && sent.contains("sent at family"),
-        "{sent}"
-    );
+    assert!(messages.iter().any(Message::has_tool_use), "{sent}");
+    assert_eq!(sent.contains("sent at family"), runs, "{sent}");
 }
 
 #[test]

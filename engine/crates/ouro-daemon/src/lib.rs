@@ -2843,6 +2843,27 @@ impl<'a> TrimmingExecutor<'a> {
         saved
     }
 
+    fn for_viewer<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
+        let (trust, room, sends) = &self.viewer;
+        recent_exchange::left_in(
+            *trust,
+            *room,
+            history,
+            self.guard.start,
+            sends,
+            &self.guard.attempts,
+        )
+    }
+
+    fn shown(&self, history: &[Message]) -> Vec<Message> {
+        let guarded = self.guard.apply(history);
+        let mut shown = self.for_viewer(&guarded);
+        if self.viewer.0.is_guest() {
+            outbound_record::hide_sessions(&mut shown, self.viewer.1);
+        }
+        self.trimmed(&self.state(), &shown)
+    }
+
     /// Marks the turn's saved `opening` with a cut that no model has answered since, for the next
     /// turn to tell. `history` is the loop's own.
     fn keep_untold(&self, history: &[Message], opening: Option<&mut Message>) {
@@ -3047,15 +3068,8 @@ impl TrimmingExecutor<'_> {
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
-        let (trust, room, sends) = &self.viewer;
-        let mut history = recent_exchange::left_in(
-            *trust,
-            *room,
-            &guarded,
-            self.guard.start,
-            sends,
-            &self.guard.attempts,
-        );
+        let (trust, room, _) = &self.viewer;
+        let mut history = self.for_viewer(&guarded);
         // Added evidence and a hidden name leave nothing out, so such a request still measures the
         // history.
         state.partial = matches!(history, Cow::Owned(_));
@@ -10780,8 +10794,8 @@ impl Daemon {
             let since = in_front::said_since(arc, chat, asked_ms, asked_by);
             let mut since = since.map_err(|e| e.to_string())?;
             let clean = in_front::as_shown(|words| self.redactor.redact(words));
-            let kept = looped.saved(&asked_over);
-            let sent = &*kept;
+            let kept = looped.shown(&asked_over);
+            let sent = &kept;
             // What joined the turn before it asked has no answer yet either.
             since.retain(|said| {
                 let one = std::slice::from_ref(said);
