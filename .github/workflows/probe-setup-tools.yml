@@ -1,0 +1,96 @@
+name: probe setup-tools with the real programs
+on:
+  push:
+    branches: [probe/setup-tools-real-programs]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: "-C debuginfo=0"
+jobs:
+  coding-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { ref: ouro-one-command-2/setup-tools-setup }
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: engine
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: cargo build -p ouro-cli
+        working-directory: engine
+      - run: npm install -g @anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0
+      - name: connect both
+        run: |
+          set -x
+          export HOME=$RUNNER_TEMP/home; mkdir -p $HOME/.claude $HOME/.codex $HOME/bin $HOME/AgentBundles/ada.ouro/psyche
+          cp engine/target/debug/ouro-v2 $HOME/bin/; export PATH=$HOME/bin:$PATH
+          cd $HOME/AgentBundles/ada.ouro
+          echo '{"name":"ada","desk":false,"outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}' > agent.json
+          echo '{"engine":"rust-v2"}' > bundle-meta.json; echo 'Keep promises.' > psyche/SOUL.md; cd $HOME
+          echo '{"numStartups":3,"mcpServers":{"other":{"type":"stdio","command":"true","args":["y"],"env":{"K":"v"}}},"projects":{"/x":{"allowedTools":["Bash"]}}}' > .claude.json
+          printf '{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"ouro hook stop --agent ada"}]}]}}' > .claude/settings.json; cp .claude/settings.json s.before
+          printf '# mine' > .claude/CLAUDE.md
+          printf '# my notes\nmodel = "gpt-x"\n\n[mcp_servers.other]\ncommand = "true" # keep\nstartup_timeout_sec = 40\n' > .codex/config.toml
+          ouro-v2 up --agent ada --synthetic
+          ouro-v2 setup --tool claude-code --agent ada
+          ouro-v2 setup --tool claude-code --agent ada
+          cmp .claude/settings.json s.before; cat .claude.json .claude/CLAUDE.md
+          claude mcp list || true
+          ouro-v2 setup --tool codex --agent ada; cat .codex/config.toml; cp .codex/config.toml c.before
+          ouro-v2 setup --tool codex --agent ada; cmp .codex/config.toml c.before
+          codex mcp list
+          echo '--- a program that is gone'
+          sed -i 's#"command": "ouro-v2"#"command": "/gone/ouro", "timeout": 9#' .claude.json
+          ouro-v2 setup --tool claude-code --agent ada; jq .mcpServers .claude.json
+          sed -i 's#command = "ouro-v2"#command = "/gone/ouro"\nstartup_timeout_sec = 50#' .codex/config.toml
+          ouro-v2 setup --tool codex --agent ada || echo "exit $?"; cat .codex/config.toml
+          ouro-v2 mcp doctor --agent ada; ouro-v2 mcp canary --agent ada --json
+          time ouro-v2 hook post-tool-use --agent ada
+          ouro-v2 down --agent ada
+  bluebubbles:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { ref: ouro-one-command-2/setup-tools-bluebubbles }
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: engine
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-macos-latest-
+      - run: cargo build -p ouro-cli && cargo test -p ouro-cli -- bluebubbles
+        working-directory: engine
+      - run: cargo clippy -p ouro-cli --all-targets -- -D warnings
+        if: always()
+        working-directory: engine
+      - name: a stand-in app under the real launchd
+        if: always()
+        run: |
+          set -x
+          O=$PWD/engine/target/debug/ouro-v2; A=/Applications/BlueBubbles.app/Contents/MacOS
+          $O bluebubbles host status || true
+          if $O bluebubbles host install; then exit 1; fi
+          mkdir -p ~/AgentBundles/ada.ouro; echo "{\"senses\":{\"imessage\":{\"enabled\":true,\"hostUsername\":\"$(id -un)\"}}}" > ~/AgentBundles/ada.ouro/agent.json
+          if $O bluebubbles host install; then exit 1; fi
+          sudo mkdir -p $A; printf '#!/bin/sh\nexec /usr/bin/python3 -m http.server 1234 --bind 127.0.0.1\n' | sudo tee $A/BlueBubbles; sudo chmod 755 $A/BlueBubbles
+          $O bluebubbles host install; sleep 8; $O bluebubbles host status; $O bluebubbles host install --json
+          launchctl print gui/$(id -u)/com.bluebubbles.server > job.txt; head -20 job.txt
+          plutil -lint ~/Library/LaunchAgents/com.bluebubbles.server.plist
+          echo old > ~/Library/LaunchAgents/com.bluebubbles.server.plist; $O bluebubbles host status; $O bluebubbles host repair
+          $O bluebubbles host remove; ls ~/Library/LaunchAgents
+          $O bluebubbles host install --username $(id -un) --uid $(id -u) --home $HOME --json > ask.json; cat ask.json
+          ls -la /Users/Shared/Ouro
+          id=$(jq -r .data.requestId ask.json)
+          $O bluebubbles host collect --request-id $id || true
+          env -i PATH=/usr/bin:/bin HOME=$HOME sh -c "$(jq -r .data.helperCommand ask.json)"
+          $O bluebubbles host collect --request-id $id; $O bluebubbles host status; $O bluebubbles host remove
