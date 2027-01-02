@@ -60,6 +60,8 @@ const QUIET: f64 = 25.0;
 const QUIET_AFTER_A_FAILURE: f64 = 90.0;
 /// Longer than the 300 s a provider's read may be silent, so a stall has its real end. A guess.
 const SCENE: f64 = 540.0;
+/// 3 replays: the trial's author 2027-01-01, a minute apart they outlast a provider's short trouble,
+/// and a longer one leaves the scene out; guess, not measured.
 const MAX_REPLAYS: u32 = 3;
 /// No scene is played again after this, so the run ends within its job's time. A guess, not measured.
 const REPLAYS_UNTIL: Duration = Duration::from_secs(120 * 60);
