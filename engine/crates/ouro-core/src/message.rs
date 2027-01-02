@@ -1007,6 +1007,9 @@ pub struct ToolDescriptor {
     pub family_requirement: FamilyRequirement,
     pub description: String,
     pub input_schema: Value,
+    /// Local identity of a replaceable destination. Never part of the model's tool schema.
+    #[serde(skip)]
+    pub binding: Option<String>,
     #[serde(default)]
     pub effect: Effect,
     /// Consequential calls with `confirm` suspend for a digest-bound approval.
@@ -1125,6 +1128,7 @@ impl ToolDescriptor {
             family_requirement: FamilyRequirement::None,
             description: description.into(),
             input_schema: schema,
+            binding: None,
             effect: Effect::Read,
             confirm: false,
             defer_loading: false,

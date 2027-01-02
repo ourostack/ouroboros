@@ -19,7 +19,7 @@ use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
 use crate::{PSYCHE, STATIC_INSTRUCTIONS};
 use ouro_hands::plugins::{Plugin, fetch_pinned_git, git, is_kebab_name};
 use ouro_hands::skills::{Source, load_skills_dir};
-use ouro_mind::bundle::desk_roots;
+use ouro_mind::Bundle;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -340,7 +340,7 @@ pub fn load(home: &Path) -> Result<Plugin, String> {
 
 /// A server for the agent's own desk, one for each other desk that is on this machine and the
 /// browser's, run from the Desk at `root`, which [`restore`] gets if it is gone when one starts.
-pub(crate) fn servers(root: &Path, bundle: &Path) -> Vec<McpServerEntry> {
+pub(crate) fn servers(root: &Path, bundle: &Bundle) -> Vec<McpServerEntry> {
     let entry = |name: String, args: &[&Path]| McpServerEntry {
         name,
         transport: McpEntryTransport::Stdio {
@@ -356,7 +356,8 @@ pub(crate) fn servers(root: &Path, bundle: &Path) -> Vec<McpServerEntry> {
         sampling: false,
     };
     let boot = root.join("mcp/bootstrap.cjs");
-    let mut servers: Vec<_> = desk_roots(bundle)
+    let mut servers: Vec<_> = bundle
+        .desk_roots()
         .into_iter()
         .filter(|(_, folder)| folder.is_dir())
         .map(|(name, folder)| {
@@ -433,8 +434,17 @@ mod tests {
             system.iter().any(|block| block.text.contains("mcp__desk"))
         };
         assert!(!told(ouro_core::Trust::Friend));
-        assert!(daemon.instructions.contains(PSYCHE));
-        told(ouro_core::Trust::Family)
+        assert!(daemon.versions.latest().base_instructions.contains(PSYCHE));
+        let told = told(ouro_core::Trust::Family);
+        assert_eq!(
+            told,
+            daemon
+                .versions
+                .latest()
+                .base_instructions
+                .contains("mcp__desk")
+        );
+        told
     }
 
     fn server_names(daemon: &Daemon) -> Vec<String> {
@@ -503,6 +513,20 @@ mod tests {
         assert_eq!(server_names(&daemon), ["desk", "desk-web"]);
         assert!(matches!(&entries[0].transport,
             McpEntryTransport::Stdio { command, .. } if command == "my-desk"));
+
+        let path = bundle.path().join("agent.json");
+        fs::write(&path, r#"{"name":"a"}"#).unwrap();
+        daemon.refresh_bundle();
+        assert!(told_of_desk(&daemon));
+        assert_eq!(daemon.mcp_tools().configured_count(), 2);
+        fs::write(
+            path,
+            r#"{"name":"a","mcpServers":{"desk":{"command":"my-desk"}}}"#,
+        )
+        .unwrap();
+        daemon.refresh_bundle();
+        assert!(!told_of_desk(&daemon));
+        assert_eq!(daemon.mcp_tools().configured_count(), 2);
     }
 
     #[test]
@@ -576,7 +600,7 @@ mod tests {
         state.arc.set_machine("here").unwrap();
         daemon.steering.look(("cli:kit", true), &[], (0, 1), true);
         let call_tool = |name: &str, input| {
-            let out = state.base_tools.execute(
+            let out = (state.base_tools)().execute(
                 &ToolCall {
                     id: "test".into(),
                     name: name.into(),
@@ -922,7 +946,7 @@ mod tests {
             daemon
         };
         let call = |daemon: &Daemon, name: &str, input: Value| {
-            let out = daemon.ensure_state().unwrap().base_tools.execute(
+            let out = (daemon.ensure_state().unwrap().base_tools)().execute(
                 &ToolCall {
                     id: "test".into(),
                     name: name.into(),

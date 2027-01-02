@@ -3597,7 +3597,6 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) picker: Arc<crate::hands::memory_reader::MemoryReader>,
     /// The daemon's own, so a habit runs on the bundle as it is now.
     pub(crate) versions: Arc<crate::BundleVersion>,
-    pub(crate) instructions: Arc<str>,
     pub(crate) store: Arc<ArcStore>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) redactor: Arc<SecretRedactor>,
@@ -3607,7 +3606,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) policy: PolicyEngine,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
-    pub(crate) base_tools: Weak<dyn ToolExecutor>,
+    pub(crate) base_tools: Weak<crate::TurnTools>,
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
     pub(crate) steering: Arc<crate::proprioception::steering::Steering>,
     pub(crate) copies: crate::hands::tools::CopiesSlot,
@@ -3669,7 +3668,7 @@ impl HabitRunner for LiveHabitRunner {
             .base_tools
             .upgrade()
             .ok_or_else(|| "daemon toolset is no longer active".to_string())?;
-        let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
+        let tools = self.versions.live_tools(tools(), &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
         let _turn = Turn::enter(Some(Turn::new(&session, self.clock.now_ms())));
@@ -3803,7 +3802,7 @@ impl HabitRunner for LiveHabitRunner {
         let offered_names: Vec<String> = (crate::offered_tools(tools.as_ref(), trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
-        let instructions = crate::instructions_for(&self.instructions, trust);
+        let instructions = crate::instructions_for(&version.base_instructions, trust);
         let instructions = crate::with_skills(&instructions, &version.extensions.skills);
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,

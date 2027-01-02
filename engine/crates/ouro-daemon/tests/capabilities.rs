@@ -106,7 +106,9 @@ impl ServerBackend for FakeMcpBackend {
                 let opt = std::env::var("OPT_PRESENT").unwrap_or_default();
                 ToolCallResult::text(format!("leaked={s} opt={opt}"))
             }
-            "health" => ToolCallResult::text("ok"),
+            "health" => {
+                ToolCallResult::text(std::env::var("HEALTH_REPLY").unwrap_or_else(|_| "ok".into()))
+            }
             "browser_tabs" => ToolCallResult::text("tabs: [0]"),
             other => ToolCallResult::error(format!("unknown fake tool `{other}`")),
         }
@@ -160,6 +162,68 @@ fn tool_ctx(trust: Trust) -> ToolContext {
         action_key: None,
         room_bytes: None,
     }
+}
+
+#[test]
+fn mcp_server_edits_reach_the_next_turn_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = base_bundle(dir.path(), json!({}));
+    let daemon = Daemon::open(&root).unwrap().with_machine("test");
+    let turn = |message: &str| {
+        let mut request = TurnRequest::new("cli", message);
+        request.trust = Trust::Own;
+        let report = daemon.run_turn(&request, &SyntheticModel).unwrap();
+        println!("{message}\n{}", report.text);
+        report.text
+    };
+    let mut agent: Value =
+        serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
+    let mut configure = |servers: Value| {
+        agent["mcpServers"] = servers;
+        write(&root, "agent.json", &agent.to_string());
+    };
+    let health = "/tool mcp__sample__health {}";
+    let result = |server: &str, text: &str| {
+        format!(
+            "synthetic: tool result: {}",
+            ouro_core::outside::mark(&format!("the {server} tool server"), text)
+        )
+    };
+    assert!(turn(health).contains("unknown tool"));
+    let server = json!({
+        "command": current_exe(),
+        "args": helper_args("serve_fake_mcp_child"),
+        "env": {"HEALTH_REPLY": "ok"},
+    });
+    configure(json!({"sample": server}));
+    assert_eq!(turn(health), result("sample", "ok"));
+    let mut edited = server.clone();
+    edited["env"]["HEALTH_REPLY"] = json!("new settings");
+    configure(json!({"sample": edited, "peer": server}));
+    assert_eq!(turn(health), result("sample", "new settings"));
+    let pid = daemon.mcp_tools().status_snapshot()["servers"][0]["pid"]
+        .as_u64()
+        .unwrap();
+
+    write(&root, "agent.json", "{");
+    assert_eq!(turn(health), result("sample", "new settings"));
+    configure(json!({"sample": {"command": "missing-test-process"}, "peer": server}));
+    assert_eq!(turn("/tool mcp__peer__health {}"), result("peer", "ok"));
+    let snapshot = daemon.status().unwrap();
+    let servers = &snapshot["mcp_servers"];
+    assert_eq!(servers["servers"][0]["pid"], pid);
+    assert_eq!(servers["failed"], 1);
+    assert_eq!(servers["servers"][1]["tools_count"], 0);
+    let why = servers["diagnostics"][0].as_str().unwrap();
+    println!("{why}");
+    assert!(why.starts_with("mcpServers.sample: cannot start the MCP server process"));
+    assert!(turn(health).contains("did not run, because its MCP server hasn't started."));
+    configure(json!({"sample": server}));
+    assert_eq!(turn(health), result("sample", "ok"));
+    assert!(daemon.mcp_tools().diagnostics().is_empty());
+    configure(json!({}));
+    assert!(turn(health).contains("unknown tool"));
+    assert_eq!(daemon.mcp_tools().configured_count(), 0);
 }
 
 #[test]

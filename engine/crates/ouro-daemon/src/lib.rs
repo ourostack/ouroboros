@@ -61,7 +61,7 @@ use crate::hands::tools::child_registry::{ChildRegistry, Left};
 use crate::hands::tools::child_steps::Steps;
 use crate::hands::tools::{
     AskedBy, BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
-    build_base_tools_with_credentials,
+    build_tool_set,
 };
 use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
@@ -1145,6 +1145,8 @@ pub fn end_commands(bundle: &Path) {
     Apart::discard_all(&bundle.join(APART));
 }
 
+type TurnTools = dyn Fn() -> Arc<dyn ToolExecutor> + Send + Sync;
+
 struct SharedState {
     /// Picks what was said before that applies now. Its rests are its own, not those of searches.
     picker: Arc<hands::memory_reader::MemoryReader>,
@@ -1155,7 +1157,7 @@ struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
-    base_tools: Arc<dyn ToolExecutor>,
+    base_tools: Arc<TurnTools>,
 }
 
 /// One version of the bundle the daemon has run on, with the extensions loaded from it.
@@ -1164,6 +1166,8 @@ struct SharedState {
 /// (a bundle is its text files, typically tens of kilobytes) until the daemon restarts.
 struct BundleVersion {
     bundle: Bundle,
+    /// Includes Desk guidance only when its own server isn't shadowed by `mcpServers`.
+    base_instructions: Arc<str>,
     /// Shared with the version before when no skill or plugin changed.
     extensions: Arc<BundleExtensions>,
     /// `list_skills` and `load_skill` over `extensions`, built when a turn first needs them.
@@ -1198,7 +1202,7 @@ fn instructions_for(instructions: &str, trust: Trust) -> std::borrow::Cow<'_, st
 }
 
 impl BundleVersion {
-    fn new(bundle: Bundle, extensions: Arc<BundleExtensions>) -> Self {
+    fn new(bundle: Bundle, extensions: Arc<BundleExtensions>, base_instructions: Arc<str>) -> Self {
         Self {
             bundle,
             prompt: Arc::new(SkillsPrompt {
@@ -1206,14 +1210,16 @@ impl BundleVersion {
                 instructions: OnceLock::new(),
                 guest_instructions: OnceLock::new(),
             }),
+            base_instructions,
             extensions,
             skill_tools: OnceLock::new(),
             next: OnceLock::new(),
         }
     }
 
-    /// Keeps the skills list of `before` in the instructions if a turn was already sent it and
-    /// each skill `before` had is still here with the same description.
+    /// Keeps the skills list of `before` in the instructions if a turn was already sent it, each
+    /// skill `before` had is still here with the same description, and what comes before the list
+    /// is unchanged: it isn't once Desk's own server has come or gone.
     fn keeping_prompt_of(mut self, before: &BundleVersion) -> Self {
         let now = &self.extensions.skills;
         let same = |had: &ouro_hands::skills::Skill| {
@@ -1222,7 +1228,10 @@ impl BundleVersion {
         };
         let kept = &before.prompt;
         let sent = kept.instructions.get().or(kept.guest_instructions.get());
-        if sent.is_some() && before.extensions.skills.list().all(same) {
+        if sent.is_some()
+            && self.base_instructions == before.base_instructions
+            && before.extensions.skills.list().all(same)
+        {
             self.prompt = Arc::clone(kept);
         }
         self
@@ -1312,14 +1321,14 @@ impl BundleVersion {
     }
 
     /// [`instructions_for`] a turn at `trust`, then what the agent's skills are and when each is for.
-    fn instructions(&self, instructions: &str, trust: Trust) -> &str {
+    fn instructions(&self, trust: Trust) -> &str {
         let prompt = &self.prompt;
         let kept = if trust.is_guest() {
             &prompt.guest_instructions
         } else {
             &prompt.instructions
         };
-        let instructions = instructions_for(instructions, trust);
+        let instructions = instructions_for(&self.base_instructions, trust);
         kept.get_or_init(|| with_skills(&instructions, &prompt.extensions.skills))
     }
 
@@ -1618,8 +1627,6 @@ pub struct Daemon {
     on_cards: Mutex<Vec<String>>,
     /// Downloads plugins; tests put their own here. A download that runs holds a second count.
     plugin_fetcher: PluginFetcher,
-    /// [`STATIC_INSTRUCTIONS`], [`PSYCHE`], and how to use Desk when the agent has its tools.
-    instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     sink: Arc<surface_usage::LedgerSink>,
@@ -3625,9 +3632,12 @@ impl Daemon {
         let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
         let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
+        let (entries, diagnostics) = hands::mcp_client::configured_entries(&bundle.mcp_servers);
         let mcp_tools = Arc::new(
-            McpClientTools::from_bundle(
+            McpClientTools::from_entries(
                 bundle.root(),
+                entries,
+                diagnostics,
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
@@ -3639,14 +3649,17 @@ impl Daemon {
         Ok(Self {
             live_lanes,
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
-            versions: Arc::new(BundleVersion::new(bundle, extensions)),
+            versions: Arc::new(BundleVersion::new(
+                bundle,
+                extensions,
+                hands::desk::instructions(&[]),
+            )),
             workspace_root,
             desk_home: None,
             work_home: heart::work_home(),
             starters: Mutex::default(),
             on_cards: Mutex::default(),
             plugin_fetcher: Arc::new(hands::desk::fetch_plugins),
-            instructions: hands::desk::instructions(&[]),
             clock,
             redactor,
             sink: Arc::clone(&sink),
@@ -3861,17 +3874,22 @@ impl Daemon {
 
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
         self.credentials = credentials;
-        self.with_configured_mcp()
+        let (entries, diagnostics, _) = self.configured_mcp(self.bundle());
+        self.with_configured_mcp(entries, diagnostics)
     }
 
     /// Gives the agent the Desk that `home` holds: its skills, and a server for each of its
     /// desks, then the plugins `agent.json` names. An agent that turned Desk off gets only those.
     pub fn with_desk(mut self, home: Option<PathBuf>) -> Self {
         self.desk_home = home;
-        let bundle = self.bundle().clone();
-        let extensions = self.load_extensions(&bundle);
-        self.versions = Arc::new(BundleVersion::new(bundle, extensions));
-        self.with_configured_mcp()
+        let extensions = self.load_extensions(self.bundle());
+        let (entries, diagnostics, instructions) = self.configured_mcp(self.bundle());
+        self.versions = Arc::new(BundleVersion::new(
+            self.bundle().clone(),
+            extensions,
+            instructions,
+        ));
+        self.with_configured_mcp(entries, diagnostics)
     }
 
     pub fn desk_home(&self) -> Option<PathBuf> {
@@ -3942,8 +3960,10 @@ impl Daemon {
     /// The MCP servers `agent.json` configures, then Desk's, and what is wrong with the former.
     /// A server the agent configured under one of Desk's names is the one it gets.
     pub fn mcp_entries(&self) -> (Vec<McpServerEntry>, Vec<String>) {
-        let (mut entries, diagnostics) = load_bundle_mcp_entries(self.bundle().root());
-        entries.extend(self.desk_servers(&entries));
+        // As the file is now: an edit may not have met a turn yet.
+        let current = Bundle::load(self.bundle().root());
+        let bundle = current.as_ref().unwrap_or_else(|_| self.bundle());
+        let (entries, diagnostics, _) = self.configured_mcp(bundle);
         (entries, diagnostics)
     }
 
@@ -3987,22 +4007,23 @@ impl Daemon {
         })
     }
 
-    /// Desk's servers, without any whose name one of the `configured` servers has.
-    fn desk_servers(&self, configured: &[McpServerEntry]) -> Vec<McpServerEntry> {
-        let home = self.desk_home.as_deref();
-        let Some(home) = home.filter(|_| self.versions.latest().bundle.agent.desk) else {
-            return Vec::new();
-        };
-        let mut servers = hands::desk::servers(&hands::desk::root(home), self.bundle().root());
-        servers.retain(|s| configured.iter().all(|e| e.name != s.name));
-        servers
+    fn configured_mcp(&self, bundle: &Bundle) -> (Vec<McpServerEntry>, Vec<String>, Arc<str>) {
+        let (mut entries, diagnostics) = hands::mcp_client::configured_entries(&bundle.mcp_servers);
+        let mut desk = Vec::new();
+        if let Some(home) = self.desk_home.as_deref().filter(|_| bundle.agent.desk) {
+            desk = hands::desk::servers(&hands::desk::root(home), bundle);
+            desk.retain(|s| entries.iter().all(|e| e.name != s.name));
+        }
+        let instructions = hands::desk::instructions(&desk);
+        entries.extend(desk);
+        (entries, diagnostics, instructions)
     }
 
-    fn with_configured_mcp(mut self) -> Self {
-        let (mut entries, diagnostics) = load_bundle_mcp_entries(self.bundle().root());
-        let desk = self.desk_servers(&entries);
-        self.instructions = hands::desk::instructions(&desk);
-        entries.extend(desk);
+    fn with_configured_mcp(
+        mut self,
+        entries: Vec<McpServerEntry>,
+        diagnostics: Vec<String>,
+    ) -> Self {
         self.mcp_tools = Arc::new(
             McpClientTools::from_entries(
                 self.bundle().root(),
@@ -4184,7 +4205,7 @@ impl Daemon {
             dirty_exporter.mark_dirty();
         });
         let extensions = Arc::clone(&self.versions.latest().extensions);
-        let (built_tools, jobs) = build_base_tools_with_credentials(
+        let (built, jobs) = build_tool_set(
             BaseToolsSpec {
                 bundle_root: self.bundle().root(),
                 desk_home: self.desk_home.clone().map(|home| {
@@ -4228,7 +4249,11 @@ impl Daemon {
         // Reconcile orphaned background jobs and interrupted sub-agents on first live boot.
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
-        let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
+        let mcp = Arc::clone(&self.mcp_tools);
+        let base_tools: Arc<TurnTools> = match self.custom_tools.clone() {
+            Some(custom) => Arc::new(move || Arc::clone(&custom)),
+            None => Arc::new(move || built.with_mcp(mcp.for_turn())),
+        };
         let reader = || {
             Arc::new(hands::memory_reader::MemoryReader::new(
                 lane_sampler(
@@ -4244,7 +4269,6 @@ impl Daemon {
         let runner = Arc::new(LiveHabitRunner {
             picker: Arc::clone(&picker),
             versions: Arc::clone(&self.versions),
-            instructions: Arc::clone(&self.instructions),
             store: Arc::clone(&arc),
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
@@ -4510,7 +4534,7 @@ impl Daemon {
             input,
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
-        let out = state.base_tools.execute(&made, &ctx);
+        let out = (state.base_tools)().execute(&made, &ctx);
         if out.is_error {
             Err(out.content)
         } else {
@@ -4520,7 +4544,7 @@ impl Daemon {
 
     /// The base tools a child can be given, without turn-local tools like rest and find_tools.
     pub fn tool_descriptors(&self) -> Result<Vec<ouro_core::ToolDescriptor>> {
-        let mut descs = self.ensure_state()?.base_tools.descriptors();
+        let mut descs = (self.ensure_state()?.base_tools)().descriptors();
         sort_tool_descriptors(&mut descs);
         Ok(descs)
     }
@@ -6799,6 +6823,7 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         read_only: Option<&[&str]>,
     ) -> Result<Value> {
+        self.refresh_bundle();
         let (model_name, pinned) = self.pin_turn(lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
@@ -6812,8 +6837,8 @@ impl Daemon {
         let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms, &mut Default::default());
         let turn = self.lane_turn_config(&req, &model_name);
         let cfg = self.subagent_turn_config(&req, &turn, &evidence);
-        let allowed_tools: Vec<String> = shared
-            .base_tools
+        let tools = self.live_tools(shared);
+        let allowed_tools: Vec<String> = tools
             .descriptors()
             .into_iter()
             .filter(|d| d.name != "shell" || trust >= Trust::Friend)
@@ -6825,7 +6850,6 @@ impl Daemon {
             .map(|d| d.name)
             .collect();
         let asked = AskedBy::default();
-        let tools = self.live_tools(shared);
         let whose = (asked, None);
         let spawner = self.spawner(shared, hooks, (cfg, turn_clock), model, tools, whose);
         let parent_ctx = ToolContext {
@@ -7540,6 +7564,7 @@ impl Daemon {
                 .any(|(home, name)| hands::desk::missing(home, name).is_none())
             || latest.extensions.plugins.iter().all(|p| p.name != "desk")
                 && self.desk().is_some_and(|desk| desk.is_ok());
+        let mut instructions = Arc::clone(&latest.base_instructions);
         let extensions = match reload {
             BundleReload::Unchanged if came => self.load_extensions(watcher.bundle()),
             BundleReload::Unchanged => return,
@@ -7555,9 +7580,22 @@ impl Daemon {
                     TelemetryEvent::new("daemon", "bundle_reloaded", Level::Info, now)
                         .attr("changed", changed.join(", ")),
                 );
-                if changed.iter().any(|path| path.starts_with("habits/"))
-                    && let Some(state) = self.state.get()
+                let mut sync_habits = changed.iter().any(|path| path.starts_with("habits/"));
+                let bundle = watcher.bundle();
+                if bundle.mcp_servers != latest.bundle.mcp_servers
+                    || bundle.agent.desk != latest.bundle.agent.desk
+                    || bundle.agent.desks != latest.bundle.agent.desks
+                    // Turned off, it no longer holds back a Friends version saved by hand.
+                    || bundle.agent.auto_update != latest.bundle.agent.auto_update
                 {
+                    let (entries, diagnostics, updated) = self.configured_mcp(bundle);
+                    instructions = updated;
+                    let friends = self.mcp_tools.has_server(friends_living::FRIENDS_SERVER);
+                    self.mcp_tools.reconcile(entries, diagnostics);
+                    sync_habits |=
+                        friends != self.mcp_tools.has_server(friends_living::FRIENDS_SERVER);
+                }
+                if sync_habits && let Some(state) = self.state.get() {
                     self.sync_habit_store(state, watcher.bundle());
                 }
                 if came
@@ -7581,8 +7619,8 @@ impl Daemon {
                 }
             }
         };
-        let version =
-            BundleVersion::new(watcher.bundle().clone(), extensions).keeping_prompt_of(latest);
+        let version = BundleVersion::new(watcher.bundle().clone(), extensions, instructions)
+            .keeping_prompt_of(latest);
         let configured = version.bundle.agent.clone();
         // Only this method appends, under the watcher's lock, so `latest` has no successor yet.
         let _ = latest.next.set(Box::new(version));
@@ -8434,7 +8472,7 @@ impl Daemon {
         let version = self.versions.latest();
         ouro_mind::PromptInput::new(
             &version.bundle,
-            version.instructions(&self.instructions, cfg.trust),
+            version.instructions(cfg.trust),
             Vec::new(),
             &[],
             self.budget(cfg),
@@ -8560,7 +8598,7 @@ impl Daemon {
             .collect();
         sections.push((
             "instructions".into(),
-            instructions_for(&self.instructions, trust).len(),
+            instructions_for(&self.versions.latest().base_instructions, trust).len(),
         ));
         let listed = &self.versions.latest().prompt.extensions.skills;
         sections.push(("skills".into(), listed.for_prompt().len()));
@@ -8590,8 +8628,9 @@ impl Daemon {
         cfg.cause.clone_from(&turn.cause);
         cfg.message.clone_from(&turn.message);
         cfg.remind.clone_from(&turn.remind);
-        let instructions = instructions_for(&self.instructions, cfg.trust);
-        let now = with_skills(&instructions, &self.extensions().skills);
+        let version = self.versions.latest();
+        let instructions = instructions_for(&version.base_instructions, cfg.trust);
+        let now = with_skills(&instructions, &version.extensions.skills);
         let evidence: Vec<&str> = evidence.lines().filter(|line| *line != REMARK).collect();
         let evidence = evidence.join("\n");
         let mut input = self.prompt_input(&cfg);
@@ -10782,7 +10821,7 @@ impl Daemon {
         (turn, on_backup): (&CancelToken, Option<ouro_core::BackupTeller>),
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
-            return Arc::clone(&shared.base_tools);
+            return (shared.base_tools)();
         }
         let AskedBy {
             habit: origin,
@@ -10892,7 +10931,7 @@ impl Daemon {
     }
 
     fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
-        let tools = Arc::clone(&shared.base_tools);
+        let tools = (shared.base_tools)();
         self.versions.live_tools(tools, &self.sink, &self.clock)
     }
 
