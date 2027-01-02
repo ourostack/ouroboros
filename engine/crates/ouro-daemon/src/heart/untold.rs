@@ -25,7 +25,7 @@ pub(super) fn is_turn(id: &str) -> bool {
     id.starts_with(TASK)
 }
 
-struct Step {
+pub(super) struct Step {
     name: String,
     depends_on: Vec<String>,
     state: String,
@@ -33,11 +33,11 @@ struct Step {
 }
 
 impl Step {
-    fn settled(&self) -> bool {
+    pub(super) fn settled(&self) -> bool {
         matches!(&*self.state, "delivered" | "dropped")
     }
 
-    fn tells(&self) -> bool {
+    pub(super) fn tells(&self) -> bool {
         let more = self.name.strip_prefix(TELL);
         more.is_some_and(|more| {
             more.is_empty()
@@ -56,7 +56,7 @@ fn cells(row: &str) -> Option<Vec<String>> {
 }
 
 /// The rows of the card's `## Steps` table. None when one can't be read, as it may be open work.
-fn steps(card: &str) -> Option<Vec<Step>> {
+pub(super) fn steps(card: &str) -> Option<Vec<Step>> {
     let mut rows = card
         .lines()
         .skip_while(|l| l.trim_end() != "## Steps")
@@ -197,7 +197,9 @@ fn prompt(untold: &Untold, turn: u64) -> String {
          it, so don't send it there again either. Leave the step `pending` and say so on it, but \
          don't give it a new `Look again by:`, or the looks would never end.\n\n\
          Otherwise, if they don't know, tell them there with `send_message`, in your own words: \
-         what came of what they asked, and whatever they need to use it. If the result says it \
+         what came of what they asked, and whatever they need to use it. If the card has a \
+         `## Keep checking` section, tell them too that you go on checking it until they say \
+         stop. If the result says it \
          was sent, set the step to `delivered`, with when and where you told them. If it says the \
          message isn't confirmed, or doesn't show whether it arrived, look in the chat before you \
          settle the step or send it again.\n\n\

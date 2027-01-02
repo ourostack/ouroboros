@@ -1007,7 +1007,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
                 Ok(out) => {
                     self.accepted |= self.decoder.refusing().is_none();
                     // A long call is written without a word, and isn't silence.
-                    if self.decoder.began_call() && !self.cancel.keep() {
+                    if self.decoder.began_call() && !self.cancel.begin() {
                         return self.fail(ModelError::Cancelled);
                     }
                     if matches!(out.last(), Some(ModelEvent::TextDelta(_))) {

@@ -506,7 +506,7 @@ impl SubagentTools {
                 Some("your turn was cancelled")
             } else if cancel.has_unread() {
                 Some("new guidance arrived")
-            } else if self.spawner.leaving() {
+            } else if self.spawner.leaving() || cancel.is_paused() && cancel.must_stop() {
                 Some("the daemon is about to restart, and the sub-agent goes on after that")
             } else {
                 None

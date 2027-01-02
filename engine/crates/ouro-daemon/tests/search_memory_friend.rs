@@ -198,16 +198,26 @@ fn look_up_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
     assert_eq!(f_hits[0]["kind"], "friends");
     assert_eq!(f_hits[0]["id"], "ari");
 
-    // Everyone below that is refused.
-    for (trust, why) in [
-        (Trust::Stranger, "from a stranger"),
-        (Trust::Friend, "needs Own or Family trust"),
+    // Everyone below that finds none of it. A friend is refused when asking for it by kind.
+    for (trust, ask, answer) in [
+        (Trust::Stranger, r#"{"query":"FTS5"}"#, "from a stranger"),
+        (
+            Trust::Friend,
+            r#"{"query":"FTS5"}"#,
+            "Nothing kept from this chat",
+        ),
+        (
+            Trust::Friend,
+            r#"{"query":"FTS5","kinds":["diary"]}"#,
+            "needs Own or Family trust",
+        ),
     ] {
         clock.advance(10);
-        let mut low = own(r#"/tool look_up {"query":"FTS5"}"#);
+        let mut low = own(&format!("/tool look_up {ask}"));
         low.trust = trust;
-        let denied = d.run_turn(&low, &SyntheticModel).unwrap().text;
-        assert!(denied.contains(why), "{denied}");
+        let said = d.run_turn(&low, &SyntheticModel).unwrap().text;
+        assert!(said.contains(answer), "{said}");
+        assert!(!said.contains("BM25"), "{said}");
     }
 }
 

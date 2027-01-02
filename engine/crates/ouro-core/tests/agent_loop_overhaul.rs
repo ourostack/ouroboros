@@ -132,6 +132,8 @@ struct Lab {
     approved: Mutex<Vec<(String, bool)>>,
     active: AtomicUsize,
     peak: AtomicUsize,
+    /// The turn each call was of.
+    turns: Mutex<Vec<Option<i64>>>,
     rendezvous: Rendezvous,
     /// The running turn's token, for tools that steer or cancel it.
     turn: CancelToken,
@@ -145,6 +147,7 @@ impl Lab {
             approved: Mutex::default(),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            turns: Mutex::default(),
             rendezvous: Rendezvous::default(),
             turn,
         }
@@ -226,6 +229,8 @@ impl ToolExecutor for Lab {
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         self.record(format!("start:{}", call.id));
+        let turn = ouro_core::telemetry::Turn::current().map(|turn| turn.id);
+        self.turns.lock().unwrap().push(turn);
         self.approved
             .lock()
             .unwrap()
@@ -527,6 +532,8 @@ fn max_parallel_reads_caps_each_batch() {
             .all(|(_, content, _)| content.ends_with(":together"))
     );
     assert_eq!(rig.tools.peak(), 2);
+    let turn = rig.events("turn_start")[0].attrs["turn_id"].as_i64();
+    assert_eq!(*rig.tools.turns.lock().unwrap(), [turn; 4]);
 
     let rig = Rig::new(Scripted::new(vec![
         calls(&[
@@ -747,11 +754,16 @@ fn guidance_queued_before_the_turn_reaches_the_first_request() {
 fn news_is_asked_for_with_the_guidance_that_just_came() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[("t1", "steer", json!({"text": "also check the logs"}))]),
+        say(""),
         say("ok"),
     ]));
     let mut heard = Vec::new();
-    let mut news = |history: &[Message]| {
-        heard.push(texts(history.last().unwrap()).join(" "));
+    let mut news = |history: &[Message], step: &mut NewsStep| {
+        heard.push((
+            texts(history.last().unwrap()).join(" "),
+            step.guided,
+            step.tool_result,
+        ));
         Ok(vec![format!("news {}", heard.len())])
     };
     let observer = TurnObserver {
@@ -759,15 +771,25 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
         ..TurnObserver::default()
     };
     let mut history = Vec::new();
+    let mut chat = cfg();
+    chat.rest_enabled = true;
+    chat.chat = Some(json!({"sense": "teams", "conversation_id": "chat-1"}));
     run_turn_observed(
         &rig.deps(),
-        &cfg(),
+        &chat,
         &mut history,
         Message::user_text("go"),
         observer,
     )
     .unwrap();
-    assert_eq!(heard, ["go", "also check the logs"]);
+    assert_eq!(
+        heard,
+        [
+            ("go".to_string(), false, false),
+            ("also check the logs".to_string(), true, true),
+            ("also check the logs news 2".to_string(), false, false),
+        ]
+    );
     let second = &rig.model.requests()[1];
     let last = second.messages.last().unwrap();
     assert_eq!(texts(last), ["also check the logs", "news 2"]);
@@ -777,7 +799,7 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
 fn a_saved_step_leaves_only_later_guidance_in_the_mailbox() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
     rig.cancel.steer_note("first", Some("note:helper:1"), true);
-    let mut news = |_: &[Message]| {
+    let mut news = |_: &[Message], _: &mut NewsStep| {
         rig.cancel.steer_note("later", Some("note:helper:2"), true);
         Ok(Vec::new())
     };
@@ -814,7 +836,7 @@ fn unreadable_waiting_notes_stop_the_step_before_the_model_is_called() {
     rig.cancel.steer_note("second", Some("note:helper:2"), true);
     let mut saved = Vec::new();
     let mut checkpoint = |history: &[Message]| saved = history.to_vec();
-    let mut news = |history: &[Message]| {
+    let mut news = |history: &[Message], _: &mut NewsStep| {
         assert_eq!(
             texts(history.last().unwrap()),
             ["continue", "first", "second"]
@@ -903,7 +925,7 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         }
         Ok(())
     };
-    let mut news = |_: &[Message]| Err("cannot read waiting notes".to_string());
+    let mut news = |_: &[Message], _: &mut NewsStep| Err("cannot read waiting notes".to_string());
     let failed = resume_turn_durable(
         &rig.deps(),
         &cfg(),
@@ -926,12 +948,27 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
     assert!(rig.cancel.steer_notes().read.is_empty());
     assert_eq!(rig.model.requests().len(), 1);
     let mut retry = persisted.clone();
-    let mut pending = |_: &[Message]| {
+    let mut pending = |_: &[Message], step: &mut NewsStep| {
         assert!(rig.cancel.claim_pending_note("note:helper:2"));
+        step.clock = Some(TurnClock {
+            shown_ms: 42,
+            friend_id: None,
+            approval_id: None,
+        });
         Ok(vec!["waiting on disk".into()])
     };
     let mut reject = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
         assert_eq!(messages[0].read_notes, ["note:helper:2", "note:helper:1"]);
+        assert_eq!(
+            messages
+                .last()
+                .unwrap()
+                .turn_clock
+                .as_ref()
+                .unwrap()
+                .shown_ms,
+            42
+        );
         assert!(
             !rig.cancel
                 .steer_note("waiting on disk", Some("note:helper:2"), true)
@@ -969,6 +1006,7 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
     assert!(matches!(resumed.result, Ok(TurnOutcome::Completed { .. })));
     let requests = rig.model.requests();
     assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.iter().all(|m| m.turn_clock.is_none()));
     let last = requests[1].messages.last().unwrap();
     assert_eq!(texts(last), ["receipt", "keep this", "waiting on disk"]);
     assert_eq!(last.content[2], picture);
@@ -978,6 +1016,119 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         ["note:helper:2", "note:helper:1"]
     );
     assert!(rig.cancel.take_guidance().is_empty());
+}
+
+#[test]
+fn mid_turn_clock_survives_two_approvals_and_a_rejected_final_save() {
+    check_clock_retry(false, 3_600_001);
+    check_clock_retry(false, 60_000);
+}
+
+#[test]
+fn mid_turn_clock_is_not_repeated_when_overflow_removed_the_approved_call() {
+    check_clock_retry(true, 3_600_001);
+}
+
+fn check_clock_retry(trim: bool, elapsed: u64) {
+    let mut replies = vec![
+        calls(&[
+            ("a", "send_money", json!({"amount": 5})),
+            ("b", "send_money", json!({"amount": 7})),
+        ]),
+        say("finished"),
+        say("finished"),
+    ];
+    if trim {
+        replies.insert(1, cut("checking "));
+    }
+    let rig = Rig::new(Scripted::new(replies));
+    let mut history = Vec::new();
+    let mut user = Message::user_text("go");
+    user.turn_clock = Some(TurnClock {
+        shown_ms: 1_000,
+        friend_id: Some("sam".into()),
+        approval_id: None,
+    });
+    let answer = |outcome| {
+        let TurnOutcome::AwaitingApproval(cp) = outcome else {
+            panic!("expected approval")
+        };
+        ApprovalAnswer {
+            checkpoint_id: cp.id,
+            digest: cp.digest,
+            approved: true,
+            actor_trust: Trust::Friend,
+        }
+    };
+    rig.clock.advance(elapsed);
+    let first = answer(run_turn(&rig.deps(), &cfg(), &mut history, user).unwrap());
+    let second = answer(resume_turn(&rig.deps(), &cfg(), &mut history, &first).unwrap());
+    let mut saved = Vec::new();
+    let mut commit = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
+        if messages.last().unwrap().role == Role::Assistant {
+            return Err(HistoryCommitError::Io("reject the reply".into()));
+        }
+        // The daemon can cut everything before the resumed result after an
+        // overflow. Its next successful save is the continuation request.
+        saved = messages[if trim && messages.len() > 3 { 2 } else { 0 }..].to_vec();
+        Ok(())
+    };
+    let mut news = |_: &[Message], step: &mut NewsStep| {
+        let clock = step.clock.as_mut().unwrap();
+        assert_eq!(clock.friend_id.as_deref(), Some("sam"));
+        let now = rig.clock.now_ms();
+        if step.tool_result && now.saturating_sub(clock.shown_ms) > 3_600_000 {
+            clock.shown_ms = now;
+            Ok(vec!["fresh clock".into()])
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let failed = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &second,
+        TurnObserver {
+            news: Some(&mut news),
+            ..TurnObserver::default()
+        },
+        Some(&mut commit),
+    );
+    assert!(matches!(failed.result, Err(TurnError::HistoryPersist(_))));
+    if !trim {
+        rig.clock.advance(3_600_001);
+    }
+    let retried = resume_turn_observed(
+        &rig.deps(),
+        &cfg(),
+        &mut saved,
+        &second,
+        TurnObserver {
+            news: Some(&mut news),
+            ..TurnObserver::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(retried, TurnOutcome::Completed { .. }));
+    let requests = rig.model.requests();
+    assert_eq!(requests.len(), if trim { 4 } else { 3 });
+    for (n, request) in requests.iter().enumerate().skip(1) {
+        let readings = request
+            .messages
+            .iter()
+            .flat_map(texts)
+            .filter(|t| t == "fresh clock")
+            .count();
+        assert_eq!(
+            readings,
+            // A retry more than an hour after the last reading brings the time again.
+            usize::from(elapsed > 3_600_000) + usize::from(!trim && n + 1 == requests.len()),
+            "{:?}",
+            request.messages
+        );
+    }
+    assert_eq!(rig.tools.log(), ["start:a", "end:a", "start:b", "end:b"]);
 }
 
 #[test]
@@ -1043,7 +1194,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 word_within: None,
             });
         }
-        let mut news = |_: &[Message]| match added {
+        let mut news = |_: &[Message], _: &mut NewsStep| match added {
             "news" => Ok(vec!["news".to_string()]),
             _ => Ok(Vec::new()),
         };

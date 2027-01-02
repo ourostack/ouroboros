@@ -1,0 +1,1 @@
+A release that turns out bad can be marked on GitHub with `engine/tools/mark-release`. Every machine then skips it, and `ouro-v2 update` says why. A Mac already on it goes back to the newest good release within about an hour, and the agent is told. `ouro-v2 update --version <tag>` still installs a marked release.

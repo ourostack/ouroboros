@@ -2738,8 +2738,8 @@ fn tries_thin_out_and_the_owner_hears_of_the_failure_once() {
     let next_day = over(&d, 24 * HOUR);
     assert!((22..=25).contains(&next_day), "{next_day} in a day");
     let told = sent_to(&rec, OWNER_CHAT);
-    assert_eq!(told.len(), 2, "its answer, and one notice: {told:?}");
-    assert!(told[1].contains("I'll keep trying."), "{}", told[1]);
+    assert_eq!(told.len(), 2, "its answer, and one word about it: {told:?}");
+    assert_eq!(told[1], "ok", "the agent told them itself");
     assert!(sent_to(&rec, GROUP).is_empty());
 
     *well.lock().unwrap() = true;
@@ -3462,8 +3462,8 @@ fn a_retried_turn_answers_what_was_given_up_since_only_if_shown_it() {
     }
 }
 
-/// A message is given up, and then somebody resumes check-ins. The host says so without the model,
-/// which answers nothing they asked before.
+/// A message is given up, and then somebody resumes check-ins while the model is away. The host says
+/// so in a fixed line, which answers nothing they asked before.
 #[test]
 fn what_the_host_says_itself_answers_no_earlier_message() {
     let well = Arc::new(Mutex::new(false));
@@ -3494,6 +3494,37 @@ fn what_the_host_says_itself_answers_no_earlier_message() {
     assert_eq!(sent_to(&rec, GROUP)[1..], ["Thursday works."]);
     assert!(owed(&d).is_empty());
     stop(d, client);
+}
+
+/// The turn that has to tell somebody they resumed the agent isn't shown the older message, so neither
+/// its words nor the fixed line that goes out when it says nothing answers more than the `/resume`.
+#[test]
+fn a_turn_that_only_tells_answers_no_earlier_message() {
+    for (said, sent) in [(Some("I'm back"), "I'm back"), (None, "Resumed")] {
+        let (runner, seen) = model(move |req| {
+            if req.text.contains("Tell them") {
+                said.map_or(TurnReply::Silent, |words| TurnReply::Text(words.into()))
+            } else {
+                TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: POISONED.into(),
+                }
+            }
+        });
+        let d = start(None, "v1", runner, T15);
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up");
+        send(&d, &client, &in_group("e2", "juno-ext", "/resume"));
+        let turns = seen.lock().unwrap().clone();
+        let told = turns.iter().find(|r| r.text.contains("Tell them")).unwrap();
+        assert!(!told.text.contains("Thursday?"), "{}", told.text);
+        let texts = sent_to(&rec, GROUP);
+        assert!(texts.iter().any(|t| t.starts_with(sent)), "{texts:?}");
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "and still owed");
+        stop(d, client);
+    }
 }
 
 /// The agent leaves the newest message. An older one that is given up after that is still tried.

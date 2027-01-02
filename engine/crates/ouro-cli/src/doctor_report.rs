@@ -212,6 +212,8 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
     }
     crate::doctor_fix::add_findings(&mut data, &unoffered);
+    let instead = vault_instead_findings(daemon, status.as_ref());
+    crate::doctor_fix::add_findings(&mut data, &instead);
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
@@ -313,6 +315,9 @@ pub(super) fn report_with(
     for c in here.filter(|c| c["here"] == true && gone) {
         c["alive"] = json!(false);
     }
+    if let Some(status) = &status {
+        check_here(&mut copies, status);
+    }
     if copies["unread"].is_string()
         && let Some(status) = &status
     {
@@ -322,6 +327,9 @@ pub(super) fn report_with(
         // Nobody needs a second copy of a throwaway.
         copies = Value::Null;
     } else if !copies_line(&copies).ok {
+        data["ok"] = json!(false);
+    }
+    if answering_line(&copies).is_some_and(|line| !line.ok) {
         data["ok"] = json!(false);
     }
     let bot_red = teams_bot_line(&copies).is_some_and(|line| !line.ok);
@@ -521,6 +529,70 @@ pub(crate) fn database_lock(root: &std::path::Path) -> Option<(u32, bool)> {
     let shm = ouro_arc::not_live_db(&shm).ok()?;
     Some((daemon.pid, ouro_daemon::holds_lock(shm, daemon.pid, 128)?))
 }
+
+/// The agent works on the vault's credential, so this turns nothing red.
+const VAULT_INSTEAD: &str = "credential_from_vault_instead";
+
+/// The running daemon says which it uses, whatever this shell can read. With none running, what was
+/// read here says which one an agent would use. One that runs and doesn't answer leaves it unknown.
+pub(crate) fn vault_instead_findings(daemon: &Daemon, live: Option<&Value>) -> Vec<Diagnostic> {
+    let root = daemon.bundle().root();
+    let found = match live {
+        Some(live) => agents_vault_instead(live),
+        None if matches!(
+            crate::Reached::look(root, crate::SOON),
+            crate::Reached::Gone
+        ) =>
+        {
+            daemon.credentials().vault_instead()
+        }
+        None => Vec::new(),
+    };
+    found
+        .iter()
+        .map(|v| vault_instead_finding(root, v))
+        .collect()
+}
+
+/// What the running agent uses from its vault because its machine's own couldn't be read.
+pub(crate) fn agents_vault_instead(live: &Value) -> Vec<ouro_daemon::VaultInstead> {
+    serde_json::from_value(live["vault_instead"].clone()).unwrap_or_default()
+}
+
+fn vault_instead_finding(root: &Path, v: &ouro_daemon::VaultInstead) -> Diagnostic {
+    Diagnostic::new(
+        if v.only_maybe {
+            Severity::Info
+        } else {
+            Severity::Warning
+        },
+        VAULT_INSTEAD,
+        format!(
+            "the agent uses the `{}` credential from its vault, because this machine's own couldn't be read ({}); one kept here may be newer",
+            v.provider, v.why
+        ),
+        RepairActor::HumanChoice,
+        vault_instead_repair(root, v),
+    )
+}
+
+/// How to settle which of the two credentials is used.
+pub(crate) fn vault_instead_repair(root: &Path, v: &ouro_daemon::VaultInstead) -> String {
+    let bundle = shell_word(&root.display().to_string());
+    // A host like this may have nowhere to keep it, and would be told to run this again.
+    let needs = if v.only_maybe {
+        format!(" (it can be kept here only with {KEEPS_ONE})")
+    } else {
+        String::new()
+    };
+    format!(
+        "to keep using the vault's, run `{TOOL_NAME} auth --provider {} --from-vault --replace --bundle {bundle}`{needs}; to use this machine's, make it readable (unlock its keyring), then run `{TOOL_NAME} restart --bundle {bundle}`",
+        crate::named(&v.provider)
+    )
+}
+
+/// What lets a Linux machine keep a credential.
+pub(crate) const KEEPS_ONE: &str = "a working keyring or a readable `/etc/machine-id`";
 
 /// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon
 /// handed one at `up` serves on it, and with none running there is nothing to say yet.
@@ -1448,6 +1520,8 @@ fn sync_line(sync: &Value) -> Line {
     }
 }
 
+/// The area of [`answering_line`].
+pub(crate) const ANSWERING: &str = "answering";
 /// How to give every copy the key the others' notes are written with.
 const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`: the copy takes the vault's key by itself within 15 minutes, or at its next start. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
 
@@ -1527,6 +1601,35 @@ fn copies_unread(why: &str, no_git: bool, daemon_reads: &Value) -> Line {
         // What only the notes can say stays open, whatever colour this line has.
         unread: true,
         ..Line::green("copies", says)
+    }
+}
+
+/// A pause or disconnect here can be newer than the last published note.
+/// Live status can rule out a copy, not vouch for what it hasn't told its peers.
+fn check_here(copies: &mut Value, status: &Value) {
+    let here = copies.as_array_mut().into_iter().flatten();
+    for c in here.filter(|c| c["here"] == true) {
+        let all_paused = status["paused"] == true || status["senses"]["paused"] == true;
+        if all_paused {
+            c["paused"] = json!(true);
+        }
+        if let Some(senses) = status["senses"]["senses"].as_array()
+            && let Some(ready) = c["people_senses"].as_array_mut()
+        {
+            ready.retain(|id| {
+                senses.iter().any(|s| {
+                    s["id"] == *id
+                        && s["enabled"] == true
+                        && s["connected"] == true
+                        // Each sense also reads as paused while the whole agent is.
+                        && (all_paused || s["paused"] == false)
+                        && !matches!(
+                            s["health"]["status"].as_str(),
+                            Some("error" | "needs_config")
+                        )
+                })
+            });
+        }
     }
 }
 
@@ -1677,6 +1780,99 @@ fn copies_line(copies: &Value) -> Line {
         problem: Some(problem.into()),
         ..Line::default()
     }
+}
+
+/// The `answering` line: whether two machines could each take over, which takes a working sense for
+/// people and no pause. `None` while the `copies` line is red, since that comes first. It is a line
+/// of its own because a machine can do the agent's other work and answer nobody, and because how
+/// another machine does says nothing about a build just installed here ([`crate::auto_update`]).
+fn answering_line(copies: &Value) -> Option<Line> {
+    use ouro_daemon::heart::copies::{self as of, Readiness};
+    let health = of::health(copies);
+    if health.problem.is_some() {
+        return None;
+    }
+    let (mut says, mut repairs, mut choices) = (Vec::new(), Vec::new(), Vec::new());
+    for c in copies.as_array()?.iter().filter(|c| c["alive"] == true) {
+        let name = text(&c["name"]);
+        let state = match of::readiness(c) {
+            Readiness::Ready => "working sense for people",
+            Readiness::Paused => {
+                choices.push(format!(
+                    "on {name}, run `ouro-v2 senses --resume` when the pause should end"
+                ));
+                if c["people_senses"].as_array().is_some_and(Vec::is_empty) {
+                    "paused, with no connected, working and unpaused sense for people"
+                } else {
+                    "paused: it still answers whoever writes, but what the agent starts itself, such as check-ins and reminders, waits"
+                }
+            }
+            Readiness::NoSense => {
+                choices.push(format!(
+                    "on {name}, run `ouro-v2 senses` and check which sense should take people's messages there"
+                ));
+                "no connected, working and unpaused sense for people"
+            }
+            Readiness::Standby => {
+                choices.push(format!(
+                    "on {name}, turn on another sense for people, or be ready to point the Teams bot at it by hand"
+                ));
+                "its only sense for people is Teams, and the bot points at another machine"
+            }
+            Readiness::TeamsUnclear => {
+                choices.push(format!(
+                    "on {name}, set up the watch on where the Teams bot points (engine README, \"Teams on several copies\")"
+                ));
+                "can't tell whether it can answer (its only sense for people is Teams, and it can't say where the bot points)"
+            }
+            Readiness::TeamsUnproved => {
+                choices.push("see the `teams bot` line".into());
+                "its only sense for people is Teams, which isn't shown to work there"
+            }
+            Readiness::Unknown => {
+                repairs.push(format!(
+                    "on {name}, run `ouro-v2 update`, or restart it if that build is already installed"
+                ));
+                "can't tell whether it can answer (its note doesn't say)"
+            }
+            Readiness::Stale if c["clock_ahead"] == true => {
+                repairs.push(format!(
+                    "check both clocks and run `ouro-v2 doctor` on {name}"
+                ));
+                "can't tell whether it can answer (its note is dated in the future)"
+            }
+            Readiness::Stale => {
+                repairs.push(format!(
+                    "check `ouro-v2 doctor` on {name}, that it can publish its notes, and both clocks"
+                ));
+                "can't tell whether it can still answer (its note is dated over 3 minutes ago)"
+            }
+        };
+        let here = if c["here"] == true { " (here)" } else { "" };
+        says.push(format!("{name}{here}: {state}"));
+    }
+    let says = says.join("; ");
+    if health.ready_hosts >= 2 {
+        return Some(Line::green(ANSWERING, says));
+    }
+    // What an agent can do goes first, and one choice doesn't hide it.
+    let actor = if repairs.is_empty() {
+        "human-choice"
+    } else {
+        "agent-runnable"
+    };
+    repairs.append(&mut choices);
+    Some(Line {
+        area: ANSWERING.into(),
+        ok: false,
+        says: format!(
+            "{says}. Fewer than two machines can be counted on both to hear people and to start the agent's own work"
+        ),
+        fix: Some(repairs.join("; ")),
+        actor: Some(actor.into()),
+        problem: Some(of::COPIES_NOT_READY.into()),
+        ..Line::default()
+    })
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -3216,8 +3412,27 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     if data["copies"].is_array() || data["copies"].is_object() {
         out.push(copies_line(&data["copies"]));
+        let unread = data["copies"]["unread"].is_string();
+        let answering = answering_line(&data["copies"]);
+        let several = data["copies"].as_array().is_some_and(|c| c.len() > 1);
+        if answering.is_none() && (unread || several) {
+            // Without it, an open `answering` red would count as fixed.
+            let why = if unread {
+                "the copies' notes can't be read from here"
+            } else {
+                "the `copies` line comes first"
+            };
+            out.push(Line {
+                unread: true,
+                ..Line::green(
+                    ANSWERING,
+                    format!("whether two machines could each take over isn't judged: {why}"),
+                )
+            });
+        }
+        out.extend(answering);
         let mut senses = data["senses"].as_array().into_iter().flatten();
-        if data["copies"]["unread"].is_string() && senses.any(|s| s["sense"] == "teams") {
+        if unread && senses.any(|s| s["sense"] == "teams") {
             // Without it, an open `teams bot` red would count as fixed.
             let says =
                 "which copy Teams reaches isn't known: the copies' notes can't be read from here";
@@ -3237,6 +3452,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.push(Line::green(
             "refusals",
             format!("{} {}", text(&d["message"]), text(&d["repair"])),
+        ));
+    }
+
+    for d in diagnostics.iter().filter(|d| d["code"] == VAULT_INSTEAD) {
+        out.push(Line::green(
+            "credentials",
+            format!("{}. {}", text(&d["message"]), text(&d["repair"])),
         ));
     }
 
@@ -3355,6 +3577,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"
             && code != STATE_PERMISSIONS_LOOSE
+            && code != VAULT_INSTEAD
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
             && !apple_line(d)
@@ -3933,6 +4156,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_vault_credential_used_instead_of_an_unread_one_is_said_and_turns_nothing_red() {
+        for (only_maybe, severity) in [(true, "info"), (false, "warning")] {
+            let mut data = data();
+            let before = lines(&data);
+            let v = ouro_daemon::VaultInstead {
+                provider: "anthropic".into(),
+                why: "the keyring is locked and holds one".into(),
+                only_maybe,
+            };
+            let found = vault_instead_finding(Path::new("/b/ada.ouro"), &v);
+            crate::doctor_fix::add_findings(&mut data, &[found]);
+            let last = data["diagnostics"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["severity"], severity);
+            let after = lines(&data);
+            assert_eq!(after.len(), before.len() + 1);
+            let red = |all: &[Line]| all.iter().filter(|l| !l.ok).count();
+            assert_eq!(red(&after), red(&before));
+            let said = after.iter().find(|l| l.area == "credentials").unwrap();
+            for part in ["`anthropic`", "locked", "--from-vault --replace", "restart"] {
+                assert!(said.says.contains(part), "{part}: {}", said.says);
+            }
+        }
     }
 
     fn data() -> Value {
@@ -5892,6 +6140,150 @@ for line in sys.stdin:
         let listed = lines(&data);
         let bot = listed.iter().find(|l| l.area == "teams bot").unwrap();
         assert!(bot.ok && bot.unread);
+        let answering = listed.iter().find(|l| l.area == ANSWERING).unwrap();
+        assert!(answering.ok && answering.unread);
+        let copy = |name: &str, alive: bool| json!({"name": name, "here": alive, "alive": alive, "host": name});
+        let found = |copies: Value| {
+            let listed = lines(&json!({"copies": copies}));
+            listed.into_iter().find(|l| l.area == ANSWERING)
+        };
+        let asleep = found(json!([copy("mini", true), copy("studio", false)])).unwrap();
+        assert!(asleep.ok && asleep.unread);
+        // An agent that is one copy has nothing open.
+        assert!(found(json!([copy("mini", true)])).is_none());
+        assert!(found(json!({"off": "sync_off"})).is_none());
+    }
+
+    #[test]
+    fn copy_readiness_names_what_keeps_a_live_machine_from_answering() {
+        let here = json!({"name": "mini", "here": true, "alive": true, "seen_s_ago": 5,
+            "host": "h1", "paused": false, "people_senses": ["mail"]});
+        let mut peer = json!({"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 5});
+        let answered = |copies: &Value| {
+            assert!(copies_line(copies).ok, "{copies}");
+            answering_line(copies).unwrap()
+        };
+        let check = |peer: &Value, reason: &str, next: &str| {
+            let line = answered(&json!([here, peer]));
+            assert!(!line.ok, "{}", line.says);
+            assert!(
+                line.says.contains(&format!("studio: {reason}")),
+                "{}",
+                line.says
+            );
+            assert!(line.fix.unwrap().contains(next));
+        };
+        check(&peer, "can't tell", "ouro-v2 update");
+        let mut stale = here.clone();
+        stale["here"] = json!(false);
+        stale["name"] = json!("studio");
+        stale["host"] = json!("h2");
+        stale["seen_s_ago"] = json!(ouro_daemon::heart::copies::SILENT / 1000);
+        check(
+            &stale,
+            "can't tell whether it can still",
+            "publish its notes",
+        );
+        stale["seen_s_ago"] = json!(0);
+        stale["clock_ahead"] = json!(true);
+        check(&stale, "can't tell", "both clocks");
+        peer["paused"] = json!(false);
+        check(&peer, "can't tell", "ouro-v2 update");
+        peer["people_senses"] = json!([]);
+        check(&peer, "no connected", "ouro-v2 senses");
+        peer["paused"] = json!(true);
+        check(
+            &peer,
+            "paused, with no connected",
+            "ouro-v2 senses --resume",
+        );
+        // A paused agent still answers, so the line doesn't say that it can't.
+        peer["people_senses"] = json!(["mail"]);
+        check(&peer, "paused: it still answers", "ouro-v2 senses --resume");
+        // An agent can act on one of these, so the other's choice doesn't hide it.
+        let mut old = here.clone();
+        old["name"] = json!("mini");
+        old["paused"] = json!(null);
+        let line = answered(&json!([old, peer]));
+        assert_eq!(line.actor.as_deref(), Some("agent-runnable"));
+        assert!(line.fix.unwrap().contains("senses --resume"));
+        peer["paused"] = json!(false);
+        peer["people_senses"] = json!(["teams"]);
+        check(&peer, "can't tell", "Teams bot points");
+        for (kind, why, reason, next) in [
+            ("held", json!(null), "its only sense", "by hand"),
+            ("lost", json!(null), "its only sense", "by hand"),
+            ("off", json!("not_set_up"), "can't tell", "Teams bot points"),
+            ("unreadable", json!(null), "can't tell", "Teams bot points"),
+            (
+                "here",
+                json!("other_controller"),
+                "its only sense",
+                "`teams bot` line",
+            ),
+            (
+                "unclaimed",
+                json!(null),
+                "its only sense",
+                "`teams bot` line",
+            ),
+            (
+                "here",
+                json!("sense_unhealthy"),
+                "its only sense",
+                "`teams bot` line",
+            ),
+        ] {
+            peer["teams"] = json!({"why": why, "verdict": {"kind": kind}});
+            check(&peer, reason, next);
+        }
+        peer["teams"] = json!({"verdict": {"kind": "here"}});
+        assert!(answered(&json!([here, peer])).ok);
+        peer["people_senses"] = json!([]);
+        peer["paused"] = json!(true);
+        let mut third = here.clone();
+        third["here"] = json!(false);
+        third["name"] = json!("laptop");
+        assert!(!answered(&json!([here, peer, third])).ok);
+        // One machine alone is the copies line's to say.
+        assert!(answering_line(&json!([here])).is_none());
+        third["host"] = json!("h3");
+        let line = answered(&json!([here, peer, third]));
+        assert!(
+            line.ok && line.says.contains("studio: paused"),
+            "{}",
+            line.says
+        );
+        let mut paused = json!([here, third]);
+        check_here(&mut paused, &json!({"paused": true}));
+        let line = answered(&paused);
+        assert!(!line.ok && line.says.contains("mini (here): paused"));
+        let mut disconnected = json!([here, third]);
+        check_here(&mut disconnected, &json!({"senses": {"senses": []}}));
+        let line = answered(&disconnected);
+        assert!(!line.ok && line.says.contains("mini (here): no connected"));
+        // Each part of the live status counts by itself, as `GET /v1/senses` words it.
+        let live = json!({"id": "mail", "enabled": true, "connected": true, "paused": false,
+            "health": {"status": "running"}});
+        let now = |field: &str, value: Value| {
+            let mut sense = live.clone();
+            sense[field] = value;
+            let mut copies = json!([here, third]);
+            check_here(&mut copies, &json!({"senses": {"senses": [sense]}}));
+            answered(&copies).ok
+        };
+        assert!(now("enabled", json!(true)));
+        assert!(!now("enabled", json!(false)));
+        assert!(!now("connected", json!(false)));
+        assert!(!now("paused", json!(true)));
+        assert!(!now("health", json!({"status": "error"})));
+        let mut sense = live.clone();
+        sense["paused"] = json!(true);
+        let mut copies = json!([here, third]);
+        let status = json!({"senses": {"paused": true, "senses": [sense]}});
+        check_here(&mut copies, &status);
+        let says = answered(&copies).says;
+        assert!(says.contains("mini (here): paused: it still"), "{says}");
     }
 
     #[test]
@@ -5914,6 +6306,7 @@ for line in sys.stdin:
              attic: stopped 2 h ago; shed: last heard from 3 days ago; 2 live copies, on 2 machines"
         );
         assert!(lines(&d).iter().any(|l| l.area == "copies"));
+        assert!(lines(&d).iter().any(|l| l.area == ANSWERING && !l.ok));
         d["copies"][0]["given_up"] =
             json!([{"what": "habit:pulse", "due": "2026-12-20T10:00:00Z"}]);
         let line = copies_line(&d["copies"]);

@@ -2987,7 +2987,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it), read `daemon_events` (newest first, matched by `turn_id`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. An answer that ends the turn counts once it is written; its delivery isn't checked. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. An answer that ends the turn counts once it is written; its delivery isn't checked. For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -4117,7 +4117,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     )
-    .with_reader(spec.reader);
+    .with_reader(spec.reader)
+    .with_steering(spec.steering);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(spec.bundle_root.to_path_buf());
     let wakes = crate::heart::hand_off::wakes_of(Arc::clone(&spec.store));
@@ -4211,6 +4212,10 @@ pub struct DaemonSubagentRuntime {
     pub bundle_root: PathBuf,
     pub context_budget: ContextBudget,
     pub base: TurnConfig,
+    /// When the evidence in `base` was read, and whose local time it gives.
+    pub turn_clock: ouro_core::TurnClock,
+    /// The turn these sub-agents stand still with.
+    pub turn: Option<CancelToken>,
     pub max_depth: u32,
     /// For whom the turn runs.
     pub asked: AskedBy,
@@ -4406,7 +4411,12 @@ fn run_child(
         Ok(Before::Approval(_)) => return saves.children.cannot_go_on(id),
         Err(e) => return ended(SubagentStatus::Failed, e.to_string()),
     };
-    let opening = crate::resume::mark(Message::user_text(opening), id);
+    let mut opening = crate::resume::mark(Message::user_text(opening), id);
+    opening.turn_clock = Some(if goes_on {
+        child_steps::last_clock(&history, id, &steps)
+    } else {
+        rt.turn_clock.clone()
+    });
     let approvals = MemoryApprovalStore::default();
     let tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools);
     let child_tools = LastCalls::new(Arc::new(tools), rt.leaving.clone());
@@ -4434,10 +4444,12 @@ fn run_child(
         ),
     );
     let used = Arc::new(Mutex::new(steps.used));
+    let let_go = || saves.children.let_go_of(id);
     let model = Counted {
         inner: &trimmed,
         used: Arc::clone(&used),
         leaving: rt.leaving.clone(),
+        let_go: &let_go,
     };
     let used = || *used.lock().unwrap_or_else(PoisonError::into_inner);
     let deps = TurnDeps {
@@ -4461,6 +4473,9 @@ fn run_child(
         steps.used = used();
         saves.step(&mut steps, &cfg, &trimmed.saved(history), &mut calls);
     };
+    // One started late in a long turn has that turn's old time from its first request, and one that
+    // goes on after a restart has the time it was last given.
+    let mut first = true;
     let result = run_turn_observed(
         &deps,
         &cfg,
@@ -4469,7 +4484,17 @@ fn run_child(
         TurnObserver {
             on_step_complete: Some(&mut step),
             on_call_end: Some(&mut |result| saves.result(&cfg, result)),
-            news: Some(&mut |history| Ok(own_jobs.news(history))),
+            news: Some(&mut |history, step| {
+                step.tool_result |= std::mem::take(&mut first);
+                let time = crate::local_time::news_clock(
+                    &rt.bundle_root,
+                    &rt.redactor,
+                    rt.clock.as_ref(),
+                    step,
+                    false,
+                );
+                Ok(time.into_iter().chain(own_jobs.news(history)).collect())
+            }),
             ..TurnObserver::default()
         },
     );
@@ -4537,7 +4562,8 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let now = self.rt.clock.now_ms();
         let id = format!("sub-{now}-{}", random_hex(self.rt.rng.as_ref(), 4));
         let cancel = self.scoped(CancelToken::new());
-        let heeds = sub_agent_heeds(&self.rt.store, &parent.session_id, &cancel);
+        let turn = self.rt.turn.as_ref();
+        let heeds = sub_agent_heeds(&self.rt.store, &parent.session_id, turn, &cancel);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,

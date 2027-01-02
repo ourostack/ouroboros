@@ -91,6 +91,11 @@ const MIN_DAYS: usize = 4;
 // 3 times: Copilot 2026-12-27, so one missed day or a long weekend isn't news; guess.
 const QUIET_MULTIPLE: u64 = 3;
 
+/// A local console or a connection to other agents alone can't take people's messages.
+pub fn reaches_people(id: &str) -> bool {
+    CHAT_SENSES.contains(&id) || matches!(id, "mail" | "voice" | "pstn")
+}
+
 /// What `state/ouro.db` records about one sense.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SenseActivity {

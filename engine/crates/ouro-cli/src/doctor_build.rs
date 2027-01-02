@@ -187,6 +187,7 @@ fn sense_issues(
             // The job restarts the daemon first and then each sense, so either can be ahead. One that
             // says its code may be from before both, kept because that hadn't changed.
             && moving.is_none_or(|m| ![&m.commit, &m.from].contains(&live) && !says_code(status, name))
+            && !(name == "sense-voice" && on_a_call(status))
         {
             let problem = if older && commit == Some(live.as_str()) {
                 "older"
@@ -197,6 +198,14 @@ fn sense_issues(
         }
     }
     issues
+}
+
+/// Whether the voice sense says a phone call is on. A restart leaves it on its old build until then.
+pub(crate) fn on_a_call(status: &Value) -> bool {
+    let mut senses = status["senses"]["senses"].as_array().into_iter().flatten();
+    senses.any(|s| {
+        s["id"] == "voice" && s["connected"] == true && s["health"]["live"].as_u64() > Some(0)
+    })
 }
 
 /// What still runs another build than `commit`, the one now where the daemon starts: the daemon
@@ -566,6 +575,21 @@ mod tests {
             ..Default::default()
         };
         assert!(issues(&status(&was, &now, "aa"), Some(&moving)).is_empty());
+    }
+
+    #[test]
+    fn an_old_voice_sense_is_no_fault_while_it_finishes_a_call() {
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let issues = |live: u64| {
+            let status = json!({"engine": {"commit": new}, "installed_engine": {"commit": new},
+                "senses": {"senses": [{"id": "voice", "connected": true,
+                    "health": {"commit": old, "live": live}}]}});
+            sense_issues(&status, &running(Some(&status)), None, &mut String::new())
+                .iter()
+                .filter(|i| i["source"] == "running")
+                .count()
+        };
+        assert_eq!((issues(1), issues(0)), (0, 1));
     }
 
     const MAIN: &str = "1111111111111111111111111111111111111111";

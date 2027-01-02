@@ -29,8 +29,8 @@ use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Look, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
-    TurnRequest, TurnRunner, Unplaced, Wrote, is_already_claimed_approval_reply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, Omission, ReplyTo, ResumeReply,
+    TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote, is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
@@ -86,6 +86,9 @@ pub use owed::{
 #[path = "side.rs"]
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
+
+#[path = "telling.rs"]
+mod telling;
 
 #[path = "unanswered.rs"]
 mod unanswered;
@@ -328,9 +331,9 @@ fn unread_files(p: &InboundParams) -> Vec<Arc<OnceLock<FileRead>>> {
 
 impl Job {
     /// Whether another of the agent's sessions handed it to a turn to say as written (see
-    /// [`relay`]).
+    /// [`relay`]), or the host had it tell the owner something ([`telling`]).
     fn is_handed(&self) -> bool {
-        Handed::of(&self.params).is_some()
+        is_handed(&self.params)
     }
 
     /// Whether another of the agent's sessions put it in this chat ([`Host::put_in_chat`]).
@@ -394,6 +397,12 @@ impl Job {
         let one = self.params.content_blocks.as_slice();
         matches!(one, [ContentBlock::Text { text }] if control::classify(text).is_some())
             && self.params.attachments.is_empty()
+    }
+
+    /// Whether it can't start before the model can be asked. What goes out as written, or has a fixed
+    /// line to fall back on, can.
+    fn waits_for_model(&self) -> bool {
+        !self.is_control() && !self.is_handed()
     }
 
     /// Whether the running turn can take it now: it steers, and its files are read.
@@ -1365,6 +1374,8 @@ struct Inner {
     replays: Replays,
     /// What the threads that wait on the clock or the other copies have looked at.
     looks: Arc<Looks>,
+    /// When a turn last met an outage, if none has had an answer from the model since; otherwise 0.
+    outage_at: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -1487,6 +1498,7 @@ enum Heard {
     Nothing,
     /// It failed while checking whether earlier replies arrived.
     Unsure,
+    UnconfirmedMailOrA2A,
     /// It had written to the chat, and it may have been the answer or only that it was on it.
     Wrote,
     /// A side turn had, and it may have been the answer or only how it stood.
@@ -1505,7 +1517,13 @@ fn recovery_brief(
     now_ms: u64,
     (heard, beside, wrote): (Heard, &str, &str),
 ) -> String {
-    let mut brief = if heard == Heard::Unsure {
+    let unconfirmed = matches!(heard, Heard::Unsure | Heard::UnconfirmedMailOrA2A);
+    let mut brief = if heard == Heard::UnconfirmedMailOrA2A {
+        format!(
+            "[harness: recovery] Your turn on the message below failed. Mail or an agent message you sent may already have arrived. {}\n\n",
+            owed::CHECK_MAIL_AND_A2A
+        )
+    } else if heard == Heard::Unsure {
         format!(
             "[harness: recovery] Your turn on the message below failed. An iMessage you sent in this chat may not have arrived, or it may already be there. {}\n\n",
             owed::CHECK_IMESSAGE
@@ -1572,7 +1590,7 @@ fn recovery_brief(
         brief.push_str(wrote);
     }
     if let Some(earlier) = earlier {
-        brief.push_str(if heard == Heard::Unsure {
+        brief.push_str(if unconfirmed {
             "Earlier messages to check, oldest first:\n"
         } else {
             "Earlier messages in this chat that also went unanswered because turns failed, \
@@ -1580,7 +1598,7 @@ fn recovery_brief(
         });
         brief.push_str(earlier);
     }
-    if recent.is_empty() && heard != Heard::Unsure {
+    if recent.is_empty() && !unconfirmed {
         brief.push_str("Nothing you sent in this chat is on record.\n");
     } else if !recent.is_empty() {
         brief.push_str("What you last sent in this chat, newest first:\n");
@@ -1589,7 +1607,7 @@ fn recovery_brief(
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
-    if heard == Heard::Unsure {
+    if unconfirmed {
         brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. ");
         brief.push_str(owed::PROMISE);
         brief.push_str(" Do not quote this error in the chat.");
@@ -1819,6 +1837,7 @@ impl Host {
                 receipt_save_failed: AtomicBool::new(false),
                 replays: Replays::new(),
                 looks: Arc::default(),
+                outage_at: AtomicU64::new(0),
             }),
         };
         host.retry_saved_receipts();
@@ -2891,23 +2910,9 @@ impl Host {
         } else {
             steer::STEER_MODE
         };
-        let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
-        for field in [
-            "tenant_id",
-            "tenantId",
-            "is_group",
-            "participants",
-            "chat_name",
-            "peer",
-            "admitted",
-            "conversation_type",
-            "chat_type",
-            "member_id",
-        ] {
-            if let Some(v) = person.transport_meta.get(field) {
-                transport_meta[field] = v.clone();
-            }
-        }
+        let mut transport_meta = place_of(&person);
+        transport_meta[relay::RELAY_META] = handed.meta(trust);
+        transport_meta["mode"] = json!(mode);
         let params = InboundParams {
             idempotency_key: handed.journal_key(),
             transport: transport.clone(),
@@ -3701,7 +3706,7 @@ impl Host {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
-        Some(match self.admit(&job.sense_id, p, None, false) {
+        Some(match self.admit(&job.sense_id, p, None, false, None) {
             Ok(_) => format!(
                 "[{what}: this computer is still getting what it needs to open it{so_far}; \
                  what is in it will follow by itself]"
@@ -4201,7 +4206,7 @@ impl Host {
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
         let seq = self
-            .admit(sense_id, p, bound_approval, unknown)
+            .admit(sense_id, p, bound_approval, unknown, Some(&sender))
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
             accepted: sender.friend_trust > Trust::Stranger,
@@ -4292,6 +4297,7 @@ impl Host {
         p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
         unknown: bool,
+        from: Option<&identity::BoundSender>,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
@@ -4321,8 +4327,21 @@ impl Host {
         let InboundOutcome::Fresh { seq } = outcome else {
             return Ok(None);
         };
+        if let Some(from) = from.filter(|_| !unknown)
+            && let [ContentBlock::Text { text }] = p.content_blocks.as_slice()
+            && p.attachments.is_empty()
+        {
+            let at = Hears {
+                in_group: identity::is_group(&p.transport, &p.transport_meta),
+                to_me: p.transport_meta["bot_mentioned"] == true,
+                answers: ask.is_some() || bound_approval.is_some(),
+                seq,
+            };
+            let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
+            self.inner.runner.hears(&session, text, from, at);
+        }
         if let Some(ask) = &mut ask {
-            self.keep_answer(&key, ask);
+            self.keep_answer(&key, Some(seq), ask);
         }
         let waited = ask.as_ref().map(|ask| ask.note.clone());
         let steer = self.steer_guidance(sense_id, &p);
@@ -4606,6 +4625,15 @@ impl Host {
                 Err(left) => std::thread::sleep(left),
             }
         };
+        // The host does what a switch asks in a turn that reads nothing else, so what an earlier
+        // attempt had read with it gets a turn of its own.
+        if job.is_control() {
+            self.on_conv(ck, |conv| conv.give_back(|_, _| false));
+            for next in &burst {
+                self.unread(&job.key, &next.key);
+            }
+            return;
+        }
         self.opens_with(ck, job, &burst);
         self.merge(job, burst);
     }
@@ -4938,7 +4966,7 @@ impl Host {
             {
                 return false;
             }
-            if !job.is_control() && Handed::of(&job.params).is_none() && !runner.wait_ready() {
+            if job.waits_for_model() && !runner.wait_ready() {
                 return false;
             }
             // The sense can disconnect while this conversation waits. Its next
@@ -4958,8 +4986,7 @@ impl Host {
         // waits; a failed attempt books the next replay.
         self.inner.replays.remove(&job.key);
         #[cfg(not(windows))]
-        if !job.is_control() && Handed::of(&job.params).is_none() && !self.inner.runner.wait_ready()
-        {
+        if job.waits_for_model() && !self.inner.runner.wait_ready() {
             return false;
         }
         // Paused while it waited behind another turn. With a person's message in it, it answers.
@@ -5130,6 +5157,9 @@ impl Host {
             also_answers: Vec::new(),
             askers: Vec::new(),
             early,
+            telling: None,
+            tells: false,
+            flagged: false,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -5438,6 +5468,9 @@ impl Host {
             return self.send_handed(ctx, &handed);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
+        if let Some(line) = telling::line_of(p) {
+            return self.tell_queued(ctx, &ck, line);
+        }
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
             let owed = match self.owed_to_answer(p, &ctx.job.key) {
@@ -5523,7 +5556,7 @@ impl Host {
         let media_notes = ctx.job.file_notes();
 
         if let Some((request_id, digest, decision)) = answer {
-            return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
+            return self.handle_answer(ctx, &ck, text, &request_id, &digest, decision);
         }
         // One that gets ready early answers no card, and is no control phrase
         // ([`Self::ready_early`]).
@@ -5533,7 +5566,7 @@ impl Host {
                 && let Some(intent) = control::classify(&text)
                 && ctx.sender.effective >= CONTROL_MIN_TRUST
             {
-                return self.handle_control(ctx, intent);
+                return self.handle_control(ctx, &ck, text, intent);
             }
             // What answers a job's question, or could be one, never answers the chat's own card.
             let active_approval =
@@ -5555,6 +5588,7 @@ impl Host {
                 return self.handle_answer(
                     ctx,
                     &ck,
+                    text,
                     &pending.prompt.checkpoint_id,
                     &pending.prompt.digest,
                     decision,
@@ -5568,7 +5602,7 @@ impl Host {
                     }
                     drop(approvals);
                     self.settle_cards(&[pending.id], "expired");
-                    return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+                    return self.say_unusable(ctx, &ck, text, APPROVAL_EXPIRED, Some(&pending));
                 }
                 // The message matches a typed approval reply for the active card, but either
                 // the card was never confirmed delivered, the journal entry lacked an
@@ -5597,20 +5631,33 @@ impl Host {
                 } else {
                     APPROVAL_NEWER
                 };
-                return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
+                return self.say_unusable(ctx, &ck, text, refusal, Some(&pending));
             }
             if active_approval.is_none()
                 && ctx.job.ask.is_none()
                 && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
                 && is_typed_approval_reply(&text)
             {
-                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+                return self.say_unusable(ctx, &ck, text, APPROVAL_NOT_CURRENT, None);
             }
         }
         if !has_words && media_notes.is_empty() {
             // A bare reaction is evidence, not a reason to wake the model.
             return true;
         }
+        self.run_message(ctx, &ck, text, None)
+    }
+
+    /// Runs the model on the message `text`, with where it was written, its files, what the chat is
+    /// owed and what was left for the agent there. `fact` is what the host adds above it.
+    fn run_message(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        mut text: String,
+        fact: Option<&str>,
+    ) -> bool {
+        let p = &ctx.job.params;
         // After control and approval matching, so an inline `/pause` or `1` still works.
         // One a burst gave it already may go on to say its address.
         if let Some(heading) = self.heading(p, false)
@@ -5625,12 +5672,19 @@ impl Host {
         if let Some(waited) = &ctx.job.waited {
             text = format!("{waited}\n{text}");
         }
-        for note in &media_notes {
-            text.push('\n');
-            text.push_str(note);
+        if let Some(fact) = fact {
+            text = format!("{fact}\n{text}");
         }
-        let owed = std::mem::take(&mut ctx.owed);
-        text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
+        for note in ctx.job.file_notes() {
+            text.push('\n');
+            text.push_str(&note);
+        }
+        // A turn that only has to tell somebody something answers nothing they asked before.
+        let owed = match ctx.telling {
+            Some(_) => Vec::new(),
+            None => std::mem::take(&mut ctx.owed),
+        };
+        text.insert_str(0, &self.take_notes(ctx, ck, &owed));
         if !owed.is_empty() {
             if ctx.afresh {
                 self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, false));
@@ -5646,7 +5700,7 @@ impl Host {
         let session_id = ctx.session_id.clone();
         let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());
         let pictures = pictures.map(|(staged, _)| staged.clone()).collect();
-        self.run_model(ctx, &ck, &session_id, text, pictures)
+        self.run_model(ctx, ck, &session_id, text, pictures)
     }
 
     /// The group `job` was sent in, if it was one.
@@ -5700,6 +5754,8 @@ impl Host {
                 answers.push(key.into());
             }
         }
+        let patience = (ctx.telling.is_some())
+            .then(|| Duration::from_millis(self.inner.config.tell_within_ms.max(1)));
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -5735,6 +5791,7 @@ impl Host {
             || {
                 self.watched(
                     &cancel,
+                    patience,
                     move |runner, show| runner.run_inbound(&req, &key, show),
                     |d| {
                         // Once a barge-in cancels the turn, nothing more of it is shown.
@@ -5775,6 +5832,7 @@ impl Host {
             reply
         };
         ctx.cut_off = barged_in;
+        self.note_reached(ctx, &reply);
         self.finish_reply(ctx, ck, reply, Some(stream))
     }
 
@@ -5954,6 +6012,9 @@ impl Host {
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
+        if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
+            return ended;
+        }
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.
@@ -6506,14 +6567,22 @@ impl Host {
         let arrived = !written.is_empty() && written.iter().all(|w| w.confirmed);
         let imessage = p.transport == "imessage";
         let check_first = check_first || imessage && written.iter().any(|w| !w.confirmed);
+        let check_before_resend = matches!(p.transport.as_str(), "imessage" | "mail" | "a2a");
         let wrote: String = (written.iter())
-            .map(|w| format!("- {}\n", owed::sent_words(w, imessage)))
+            .map(|w| format!("- {}\n", owed::sent_words(w, check_before_resend)))
             .collect();
-        let heard = match (check_first, ctx.wrote || !written.is_empty()) {
-            (true, _) => Heard::Unsure,
-            (false, true) => Heard::Wrote,
-            (false, false) if beside.is_some() => Heard::Beside,
-            (false, false) => Heard::Nothing,
+        let mail_or_a2a_uncertain = matches!(p.transport.as_str(), "mail" | "a2a")
+            && (written.iter().any(|w| !w.confirmed)
+                || earlier.iter().any(|m| self.uncertain_mail_or_a2a(m)));
+        let heard = if mail_or_a2a_uncertain {
+            Heard::UnconfirmedMailOrA2A
+        } else {
+            match (check_first, ctx.wrote || !written.is_empty()) {
+                (true, _) => Heard::Unsure,
+                (false, true) => Heard::Wrote,
+                (false, false) if beside.is_some() => Heard::Beside,
+                (false, false) => Heard::Nothing,
+            }
         };
         let said = beside.map(|(_, said)| said).unwrap_or_default();
         let brief = recovery_brief(
@@ -6664,7 +6733,7 @@ impl Host {
             evidence: format!("chat {failing}; last error: {detail}"),
         });
         let reason = short_reason(detail, false);
-        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+        ctx.flagged = self.have_owner_told(ctx, owner, detail, |own_chat, label| {
             let whose = if own_chat {
                 "My turns in our chat have".to_string()
             } else {
@@ -6675,6 +6744,13 @@ impl Host {
                 format!(
                     "{whose} failed {streak} times in a row (last: {reason}); something in its \
                      history may keep breaking them."
+                ),
+                format!(
+                    "Your last {streak} turns in {} failed, one after the other. The last error, \
+                     as reported: {}. Something in that chat's stored history may keep breaking \
+                     them. You will keep trying there.",
+                    telling::named(label),
+                    telling::named(&reason),
                 ),
             )
         });
@@ -6748,6 +6824,9 @@ impl Host {
         will_retry: bool,
         detail: &str,
     ) {
+        if ctx.flagged {
+            return;
+        }
         if owed::is_owed_replay(&ctx.job.key) {
             let told = |key: &str| {
                 let turn = self.inner.store.turn_attempt(key).ok().flatten();
@@ -6771,7 +6850,7 @@ impl Host {
             self.told_beside(&failing, &key, &ctx.job.sense_id, &p.conversation_id)
                 .map(|(arrived, _)| arrived)
         };
-        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+        let notice = |own_chat: bool, label: &str| {
             // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
             let (what, there) = if own_chat {
                 ("My answer".to_string(), "")
@@ -6792,6 +6871,22 @@ impl Host {
                         .into()
                 }
             };
+            let since = match written {
+                None => "Whoever wrote there has had no answer yet. You will keep trying.",
+                Some(true) => {
+                    "You had written there about it before that, so they may have their answer."
+                }
+                Some(false) => {
+                    "You had written something there about it before that, but it isn't known if it \
+                     arrived."
+                }
+            };
+            let fact = format!(
+                "Your turn in {} failed, and so did the turn that was to recover it. The error, as \
+                 reported: {}. {since}",
+                telling::named(label),
+                telling::named(&reason),
+            );
             // One outage notice covers every chat it holds up; giving up is told once per turn;
             // a failed recovery once per chat while the ladder holds.
             if will_retry {
@@ -6800,19 +6895,30 @@ impl Host {
                     format!(
                         "{what} couldn't reach my model ({reason}){yet}; I'll retry when it's back."
                     ),
+                    fact,
                 )
             } else if outage && !recovering {
                 (
                     format!("turn-abandoned:{key}"),
                     format!("{what} still couldn't reach my model ({reason}){yet}."),
+                    fact,
                 )
             } else {
                 (
                     format!("away-failure:{failing}"),
                     format!("{what} failed ({reason}) and I couldn't recover{yet}."),
+                    fact,
                 )
             }
-        });
+        };
+        if outage {
+            self.tell_owner(ctx, owner, detail, |own_chat, label| {
+                let (dedupe, text, _) = notice(own_chat, label);
+                (dedupe, text)
+            });
+        } else {
+            self.have_owner_told(ctx, owner, detail, notice);
+        }
     }
 
     /// Tells the owner, in their own 1:1 on the same sense, that a turn has died `stalls` times and
@@ -6826,7 +6932,7 @@ impl Host {
         detail: &str,
     ) {
         let key = format!("turn-stalled:{}", ctx.job.key);
-        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+        self.have_owner_told(ctx, owner, detail, |own_chat, label| {
             let (what, it) = if own_chat {
                 ("My answer".to_string(), "it")
             } else {
@@ -6836,21 +6942,56 @@ impl Host {
                 "{what} has got stuck {stalls} times, so I haven't finished {it} yet. I'm still \
                  trying, with a wait between tries."
             );
-            (key, text)
+            let fact = format!(
+                "Your turn in {} has got stuck {stalls} times, so what was asked there isn't \
+                 finished. You are still trying, with a wait between tries.",
+                telling::named(label),
+            );
+            (key, text, fact)
         });
     }
 
     /// Sends the owner one notice about the chat `ctx` is in, in their own 1:1 on the same
-    /// sense: `notice` gets whether that is the owner's own chat and the chat's name, and
-    /// returns the notice's dedupe key and text. With no owner chat known an alert carrying
-    /// `detail` is raised instead.
+    /// sense, in fixed words: for when the model can't be asked. `notice` gets whether that is the
+    /// owner's own chat and the chat's name, and returns the notice's dedupe key and its text. The
+    /// agent's next turn there hears of it. With no owner chat known an alert carrying `detail` is
+    /// raised instead. Returns whether the owner is told.
     fn tell_owner(
         &self,
         ctx: &mut Ctx<'_>,
         owner: Option<&FriendRecord>,
         detail: &str,
         notice: impl FnOnce(bool, &str) -> (String, String),
-    ) {
+    ) -> bool {
+        self.notify_owner(ctx, owner, detail, |own_chat, label| {
+            let (dedupe, text) = notice(own_chat, label);
+            (dedupe, text, None)
+        })
+    }
+
+    /// As [`Self::tell_owner`], but the agent says it, in a turn of its own in the owner's chat:
+    /// `notice` also returns what it is told. The text goes out when that is the chat that failed,
+    /// or the agent can't say it.
+    fn have_owner_told(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        detail: &str,
+        notice: impl FnOnce(bool, &str) -> (String, String, String),
+    ) -> bool {
+        self.notify_owner(ctx, owner, detail, |own_chat, label| {
+            let (dedupe, text, fact) = notice(own_chat, label);
+            (dedupe, text, Some(fact))
+        })
+    }
+
+    fn notify_owner(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        detail: &str,
+        notice: impl FnOnce(bool, &str) -> (String, String, Option<String>),
+    ) -> bool {
         let p = &ctx.job.params;
         let owner_conversation =
             owner.and_then(|o| self.chat_with(&ctx.job.sense_id, &p.transport, &o.id));
@@ -6874,21 +7015,17 @@ impl Host {
                     ),
                 );
             }
-            return;
+            return false;
         };
         // In the owner's own chat a first attempt's notice answers them, so a pause lets it
         // through; anything else is the agent speaking unprompted.
         let own_chat = owner_conversation == p.conversation_id;
         let answering = own_chat && ctx.attempt == 1;
         if !answering && let Err(why) = self.check_unprompted(&ctx.job.sense_id) {
-            self.emit(
-                "failure_notice_withheld",
-                Level::Info,
-                &[("key", json!(ctx.job.key)), ("reason", json!(why))],
-            );
-            return;
+            self.withheld(&ctx.job.key, &why);
+            return false;
         }
-        let (dedupe_key, text) = notice(own_chat, &self.chat_label(ctx));
+        let (dedupe_key, text, fact) = notice(own_chat, &self.chat_label(ctx));
         let notice = Notice {
             channel: conv_key(&p.transport, &owner_conversation),
             dedupe_key,
@@ -6900,21 +7037,32 @@ impl Host {
             self.inner.notices.admit(&notice, self.now())
         };
         let Ok(NoticeOutcome::Sent { text, .. }) = admitted else {
-            self.emit(
-                "failure_notice_withheld",
-                Level::Info,
-                &[("key", json!(ctx.job.key)), ("reason", json!("deduped"))],
-            );
-            return;
+            self.withheld(&ctx.job.key, "deduped");
+            return false;
         };
         ctx.notices += 1;
+        let name = if answering {
+            notice_key
+        } else {
+            owner_notice_key
+        };
+        let key = name(&ctx.job.key, ctx.attempt, ctx.notices);
+        if let Some(fact) = fact
+            && !own_chat
+            && self.queue_telling(
+                ctx,
+                &owner_conversation,
+                (&key, &notice.dedupe_key),
+                &text,
+                &fact,
+            )
+        {
+            return true;
+        }
+        let chat = conv_key(&p.transport, &owner_conversation);
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
-            idempotency_key: if answering {
-                notice_key(&ctx.job.key, ctx.attempt, ctx.notices)
-            } else {
-                owner_notice_key(&ctx.job.key, ctx.attempt, ctx.notices)
-            },
+            idempotency_key: key.clone(),
             transport: p.transport.clone(),
             conversation_id: owner_conversation,
             // Where an ordinary answer to the message would go.
@@ -6927,11 +7075,15 @@ impl Host {
             attachments: Vec::new(),
         };
         let delivered = self.deliver_params(ctx.link, &params, None, !answering);
+        if delivered {
+            self.note_line(&chat, &key, &params.text);
+        }
         self.emit(
             "failure_notice_to_owner",
             Level::Info,
             &[("key", json!(ctx.job.key)), ("delivered", json!(delivered))],
         );
+        delivered
     }
 
     /// How a notice to the owner names the chat a turn failed in.
@@ -7202,25 +7354,37 @@ impl Host {
                 .map_while(|n| {
                     [notice_key, owner_notice_key].iter().find_map(|name| {
                         let key = name(turn_key, earlier, n);
-                        let rec = store.get_side_effect(&key).ok().flatten()?;
-                        Some((key, rec))
+                        let by_agent = self.told_by_agent(&key);
+                        let rec = store.get_side_effect(&key).ok().flatten();
+                        (by_agent || rec.is_some()).then_some((key, by_agent, rec))
                     })
                 })
-                .any(|(key, rec)| {
-                    rec.receipt.is_some()
-                        && store
-                            .side_effect_payload(&key)
-                            .ok()
-                            .flatten()
-                            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-                            .is_some_and(|out| out.kind == OutboundKind::Message)
+                .any(|(key, by_agent, rec)| {
+                    by_agent
+                        || rec.is_some_and(|rec| rec.receipt.is_some())
+                            && store
+                                .side_effect_payload(&key)
+                                .ok()
+                                .flatten()
+                                .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
+                                .is_some_and(|out| out.kind == OutboundKind::Message)
                 })
         })
     }
 
-    fn handle_control(&self, ctx: &mut Ctx<'_>, intent: ControlIntent) -> bool {
+    fn handle_control(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        text: String,
+        intent: ControlIntent,
+    ) -> bool {
         let paused = intent == ControlIntent::Pause;
-        if self.inner.notices.set_paused(paused, self.now()).is_err() {
+        // Thrown once: a turn that goes on after a restart must not undo a later choice.
+        let thrown = format!("switched:{}", ctx.job.key);
+        if !self.inner.store.flag(&thrown).unwrap_or(false)
+            && (self.inner.notices.switch(paused, &thrown, self.now())).is_err()
+        {
             return false;
         }
         // A later choice saved beside the database meanwhile stands.
@@ -7235,38 +7399,34 @@ impl Host {
             self.catch_up_pause(&l);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
-        self.deliver(
-            ctx,
-            OutboundKind::Message,
-            None,
-            control::acknowledgement(intent),
-            None,
-        )
+        let line = control::acknowledgement(intent);
+        self.have_agent_say(ctx, ck, text, telling::switched(intent), line)
     }
 
     fn handle_answer(
         &self,
         ctx: &mut Ctx<'_>,
         ck: &str,
+        text: String,
         request_id: &str,
         digest: &str,
         decision: Decision,
     ) -> bool {
         let pending = lock(&self.inner.approvals).get(ck).cloned();
         let Some(pending) = pending else {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, None);
         };
         if pending.prompt.expires_at_ms <= self.now() {
             lock(&self.inner.approvals).remove(ck);
             self.settle_cards(&[pending.id], "expired");
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_EXPIRED, Some(&pending));
         }
         let id_matches = request_id == pending.prompt.checkpoint_id
             || pending.ui.actions.iter().any(|a| a.id == request_id)
             || request_id == format!("approval-{}", pending.out_key);
         let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
         if !id_matches || !digest_matches {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, Some(&pending));
         }
         // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
         let needed = match (&pending.origin, decision) {
@@ -7276,18 +7436,18 @@ impl Host {
             _ => pending.prompt.min_trust,
         };
         if ctx.sender.effective < needed {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_ABOVE_THEM, Some(&pending));
         }
         // Someone else trusted may read a group too.
         let p = &ctx.job.params;
         if identity::is_group(&p.transport, &p.transport_meta) {
             let asker = pending.origin.as_ref().and_then(|o| o.friend_id.as_ref());
             if asker.is_none() || asker != ctx.sender.friend_id.as_ref() {
-                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_THEIRS, None);
+                return self.say_unusable(ctx, ck, text, APPROVAL_NOT_THEIRS, Some(&pending));
             }
         }
         if decision == Decision::Granted && !self.before_is_out(&pending) {
-            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_SHOWN, None);
+            return self.say_unusable(ctx, ck, text, APPROVAL_NOT_SHOWN, Some(&pending));
         }
         let approved = Approved {
             origin: pending.origin.or_else(|| {
@@ -7401,6 +7561,7 @@ impl Host {
         let (session, token) = (approved.session_id.clone(), cancel.clone());
         let ran = self.watched(
             &cancel,
+            None,
             move |runner, _| runner.resume_with_disposition(&session, &decision, &token),
             |_| {},
         );
@@ -7414,6 +7575,7 @@ impl Host {
             checkpoint_unknown: false,
             checkpoint_already_claimed: false,
         });
+        self.note_reached(ctx, &resumed.reply);
         if matches!(resumed.reply, TurnReply::RefusalUnconfirmed)
             || (!resumed.checkpoint_retired && matches!(resumed.reply, TurnReply::Refused { .. }))
         {
@@ -8354,8 +8516,11 @@ impl Host {
         type_in: Option<&InboundParams>,
     ) -> bool {
         ctx.sent += 1;
-        if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
-            return true;
+        if ctx.sent == 1 {
+            let elsewhere = self.answered_elsewhere(ctx.job);
+            if self.need_not_tell(ctx, elsewhere, stream_id.as_deref()) || elsewhere {
+                return true;
+            }
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
         if let Some(p) = type_in {
@@ -9013,6 +9178,9 @@ impl Host {
         let Some(p): Option<InboundParams> = row else {
             return;
         };
+        if telling::line_of(&p) == Some(params.text.as_str()) {
+            return;
+        }
         let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
         if let Some(to) = self.address(sense_id, &p, &session) {
             let read = self.read_by(turn, answered);
@@ -9082,7 +9250,7 @@ impl Host {
                 in_reply_to: params.in_reply_to.clone().filter(|_| !misplaced),
                 ..params.clone()
             };
-            return self.deliver_params(link, &whole, None, key.starts_with(OWNER_NOTICE));
+            return self.deliver_params(link, &whole, None, is_word_to_owner(key));
         }
         if says_something || !params.attachments.is_empty() {
             let sure = refusal.code != code::UNCONFIRMED;
@@ -9124,7 +9292,11 @@ impl Host {
         }
         let start = start_of(params);
         let reason = failure_detail(&self.inner.config.redactor, reason);
-        let next = if params.transport == "imessage" {
+        let next = if params.transport == "mail" {
+            "Do not resend; check the Sent folder first."
+        } else if params.transport == "a2a" && !sure {
+            "Do not resend; check with the peer first."
+        } else if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
         } else if partial && !sure {
             "Check the chat, then send only what isn't there."
@@ -10413,8 +10585,7 @@ impl Host {
     /// Whether a pause holds `key`, a notice or a send of the agent's own, which answers nobody. A
     /// sense isn't told when it alone is paused, so the host asks before each new try.
     fn holds_unasked(&self, sense_id: &str, key: &str) -> bool {
-        let unasked =
-            key.starts_with(OWNER_NOTICE) || key.starts_with(OWN_SEND) && sense_id != "imessage";
+        let unasked = is_word_to_owner(key) || key.starts_with(OWN_SEND) && sense_id != "imessage";
         unasked && self.check_unprompted(sense_id).is_err()
     }
 
@@ -10896,7 +11067,7 @@ impl Host {
                 Err(_) => IngressApprovalContext::NoneOpen,
             },
         };
-        let handed = Handed::of(&params).is_some();
+        let handed = is_handed(&params);
         let joins = t.attempts == 0
             && !handed
             && matches!(bound_approval, IngressApprovalContext::NoneOpen);
@@ -10911,7 +11082,7 @@ impl Host {
         let mut ask = (t.payload.get("ask"))
             .and_then(|ask| serde_json::from_value::<asks::AskReading>(ask.clone()).ok());
         if let Some(ask) = &mut ask {
-            self.keep_answer(&t.inbound_key, ask);
+            self.keep_answer(&t.inbound_key, None, ask);
         }
         let waited = match (&ask, waited) {
             (Some(ask), Some(waited)) => Some(format!("{waited}\n{}", ask.note)),
@@ -11590,6 +11761,12 @@ struct Ctx<'a> {
     also_answers: Vec<String>,
     /// Who wrote its message and those, when that is several people.
     askers: Vec<String>,
+    /// The fixed line that goes out if the turn, which has to tell somebody what happened, doesn't.
+    telling: Option<String>,
+    /// Whether it is such a turn, also once it is known how it ends.
+    tells: bool,
+    /// Whether the owner was told that this chat keeps failing, which covers this failure too.
+    flagged: bool,
 }
 
 impl Ctx<'_> {
@@ -11651,6 +11828,34 @@ fn hosts_words(text: &str) -> bool {
         || crate::runner::is_refusal_reply(text)
 }
 
+/// Whether `p` is words to say as written, or what the agent has to tell the owner: no turn reads it
+/// as something a person wrote or a session brought.
+fn is_handed(p: &InboundParams) -> bool {
+    Handed::of(p).is_some() || telling::line_of(p).is_some()
+}
+
+/// What a message the agent queues in a chat keeps of the one `person` wrote there: which chat it
+/// is and who they are to its sense.
+fn place_of(person: &InboundParams) -> Value {
+    let kept = [
+        "tenant_id",
+        "tenantId",
+        "is_group",
+        "participants",
+        "chat_name",
+        "peer",
+        "admitted",
+        "conversation_type",
+        "chat_type",
+        "member_id",
+    ];
+    let kept = kept.into_iter().filter_map(|field| {
+        let value = person.transport_meta.get(field)?;
+        Some((field.to_string(), value.clone()))
+    });
+    Value::Object(kept.collect())
+}
+
 /// The turn whose own words went out as `key`, and the message it answers.
 fn answered_by(key: &str) -> Option<(&str, &str)> {
     if let Some(inbound) = side::answered_beside(key) {
@@ -11685,6 +11890,14 @@ fn owner_notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
 
 /// What an [`owner_notice_key`] starts with.
 const OWNER_NOTICE: &str = "owner-notice:";
+
+/// Whether `key` is that of an [`owner_notice_key`], or of anything sent by the turn that says it
+/// in the agent's own words ([`telling`]).
+fn is_word_to_owner(key: &str) -> bool {
+    let sent = ["out:", "notice:", "stream:"];
+    let turn = sent.iter().find_map(|kind| key.strip_prefix(kind));
+    key.starts_with(OWNER_NOTICE) || turn.is_some_and(|t| t.starts_with(telling::TELL_PREFIX))
+}
 
 /// The flag that pauses everything the agent sends unprompted through one sense.
 fn sense_pause_flag(sense_id: &str) -> String {
@@ -11906,12 +12119,16 @@ fn whole_arguments(json: &str) -> (Vec<String>, String) {
     (messages, said)
 }
 
-fn approval_card(p: &ApprovalPrompt, arguments: &str, in_a_group: bool) -> ComposedUi {
-    // No person has `Own` trust, so in a chat only Family can answer.
-    let needs = match p.min_trust {
+/// The trust a person needs to approve `p`. Nobody has `Own` trust, so in a chat it is Family.
+fn trust_to_approve(p: &ApprovalPrompt) -> Trust {
+    match p.min_trust {
         Trust::Own => Trust::Family,
         level => level,
-    };
+    }
+}
+
+fn approval_card(p: &ApprovalPrompt, arguments: &str, in_a_group: bool) -> ComposedUi {
+    let needs = trust_to_approve(p);
     ComposedUi {
         title: "Approval needed".into(),
         body: format!("{}\n\n{arguments}", p.summary),

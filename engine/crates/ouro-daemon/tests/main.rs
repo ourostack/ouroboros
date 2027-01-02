@@ -10,6 +10,7 @@ mod copies;
 #[path = "common/copy_repos.rs"]
 mod copy_repos;
 mod daemon_cache_and_context;
+mod daily_read;
 mod events;
 mod experiments;
 mod family_shell;
@@ -57,6 +58,7 @@ mod teams_endpoint;
 #[path = "common/turn_watchdog.rs"]
 mod turn_watchdog;
 mod two_sign_ins;
+mod version_notice;
 mod voice_call;
 mod waits_for_a_credential;
 mod what_only_a_person_can_do;

@@ -57,6 +57,11 @@ impl NoticeRouter {
         self.store.set_flag(PAUSE_FLAG, paused, now_ms)
     }
 
+    /// [`Self::set_paused`] for the message whose flag `thrown` keeps that it has done so.
+    pub(crate) fn switch(&self, paused: bool, thrown: &str, now_ms: u64) -> Result<(), ArcError> {
+        (self.store).set_flags(&[(PAUSE_FLAG, paused), (thrown, true)], now_ms)
+    }
+
     /// Decides whether a proactive `notice` goes out now. The caller sends only on `Sent`.
     pub fn admit(&self, notice: &Notice, now_ms: u64) -> Result<NoticeOutcome, ArcError> {
         if self.is_paused()? {

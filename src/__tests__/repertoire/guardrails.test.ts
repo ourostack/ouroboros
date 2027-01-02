@@ -469,6 +469,13 @@ describe("guardInvocation — structural guardrails", () => {
     expect(result.allowed).toBe(false)
   })
 
+  it("blocks replacing or removing a sealed key", async () => {
+    const { guardInvocation } = await import("../../repertoire/guardrails")
+    const file = "/home/test/.ouro-cli/vault-unlock-sealed/0123.sealed"
+    expect(guardInvocation("write_file", { path: file }, { readPaths: new Set() }).allowed).toBe(false)
+    expect(guardInvocation("shell", { command: `echo x > ${file}` }, { readPaths: new Set() }).allowed).toBe(false)
+  })
+
   // --- protected filenames (agent.json) ---
 
   it("blocks write_file to agent.json", async () => {

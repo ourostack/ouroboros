@@ -7,7 +7,7 @@
 //! sooner than waiting.
 
 use crate::retry::{RetryingExecutor, Tries};
-use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason, Usage,
 };
@@ -81,8 +81,12 @@ fn start_on(
     });
     let (out, received) = mpsc::channel();
     let running = Arc::clone(&race);
+    let turn = Turn::current();
     // It outlives the turn while a dropped request's read is still blocked.
-    match threads("ouro-chat-race").spawn(move || running.run(out)) {
+    match threads("ouro-chat-race").spawn(move || {
+        let _turn = Turn::enter(turn);
+        running.run(out);
+    }) {
         Ok(_) => Ok(Box::new(Answer {
             received,
             cancel: race.cancel.clone(),
@@ -122,12 +126,21 @@ impl Race {
                 request.cancel.cancel();
             }
             let twice = asked.len() > 1;
-            for (id, request) in asked.into_iter().enumerate() {
-                let Ok(ended) = request.worker.join() else {
-                    continue;
-                };
-                if twice && winner != Some(id) || self.cancel.ran_out() {
-                    self.dropped(id, &request.cancel, &ended);
+            let ended: Vec<_> = (asked.into_iter())
+                .map(|request| (request.cancel, request.worker.join()))
+                .collect();
+            // One that has ended may still be let go: the turn can be busy with a word.
+            let let_go = loop {
+                match self.cancel.was_let_go() {
+                    Some(let_go) => break let_go,
+                    None => std::thread::sleep(LOOK_EVERY),
+                }
+            };
+            for (id, (cancel, ended)) in ended.iter().enumerate() {
+                if let Ok(ended) = ended
+                    && (let_go || twice && winner != Some(id))
+                {
+                    self.dropped(id, cancel, ended);
                 }
             }
         });
@@ -163,10 +176,12 @@ impl Race {
         let cancel = self.cancel.child();
         let tries = Arc::new(Tries::default());
         let mut request = self.request.clone();
-        request.beside_another = id > 0;
+        request.beside_another |= id > 0;
         let worker = {
             let (cancel, tries, replies) = (cancel.clone(), Arc::clone(&tries), replies.clone());
+            let turn = Turn::current();
             let work = move || {
+                let _turn = Turn::enter(turn);
                 let mut ended = Ended::default();
                 let ran = ouro_core::panics::catch(|| {
                     let stream = match self.model.stream(&request, &cancel, tries) {
@@ -282,7 +297,10 @@ impl Race {
                 }
             }
             // One that waits to try again after a refusal is not silent: a provider answered it.
-            if again && asked[0].tries.unanswered_since().is_some_and(is_silent) {
+            if again
+                && asked[0].tries.unanswered_since().is_some_and(is_silent)
+                && self.cancel.may_ask_twice()
+            {
                 again = false;
                 match self.ask(scope, 1, replies) {
                     Ok(second) => {

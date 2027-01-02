@@ -14,6 +14,7 @@ use crate::heart::monitors::{Scan, turn_key};
 use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, Record};
 use ouro_core::hooks::{HookEvent, Hooks};
 use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::Turn;
 use ouro_core::turn::after_tool;
 use ouro_core::{
     Alive, CancelToken, Clock, Effect, Message, OsRng, ToolCall, ToolContext, ToolDescriptor,
@@ -267,9 +268,11 @@ impl Looks {
         let (tools, this) = (Arc::clone(&self.tools), Arc::clone(&running));
         let (call, ctx) = (call.clone(), ctx.clone());
         let first = ouro_sandbox::alike();
+        let turn = Turn::current();
         let started = std::thread::Builder::new()
             .name("ouro-look".into())
             .spawn(move || {
+                let _turn = Turn::enter(turn);
                 first();
                 // A token of its own: once let go, the look goes on when its turn ends or is
                 // stopped.

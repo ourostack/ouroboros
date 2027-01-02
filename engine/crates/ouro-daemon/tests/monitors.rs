@@ -410,9 +410,7 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
         "{seen}"
     );
     assert!(
-        !seen.contains("set to wake me: 0")
-            && !seen.contains("keeping an ask")
-            && !seen.contains("may cover some"),
+        seen.contains(" 1 idle cards (") && !seen.contains("keeping an ask"),
         "{seen}"
     );
     let quiet = || {

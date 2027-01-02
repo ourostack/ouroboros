@@ -12,7 +12,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{Cause, TurnConfig};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, SubagentSpec, SystemBlock, Trust, Usage,
+    ModelStream, SubagentSpec, SystemBlock, Trust, TurnClock, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,6 +113,8 @@ pub(crate) struct Counted<'a> {
     pub used: Arc<Mutex<Used>>,
     /// Its daemon is about to end. The next one goes on from the step that is saved by now.
     pub leaving: CancelToken,
+    /// Has the daemon's end not count against one that was told to wait.
+    pub let_go: &'a (dyn Fn() + Sync),
 }
 
 impl ModelExecutor for Counted<'_> {
@@ -121,7 +123,11 @@ impl ModelExecutor for Counted<'_> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        while self.leaving.is_cancelled() && !cancel.is_cancelled() {
+        let held = || cancel.is_paused() && cancel.must_stop();
+        if held() {
+            (self.let_go)();
+        }
+        while (self.leaving.is_cancelled() || held()) && !cancel.is_cancelled() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let stream = self.inner.complete(request, cancel)?;
@@ -201,4 +207,56 @@ impl Saves<'_> {
 pub(crate) fn own(history: &[Message], id: &str) -> usize {
     let opening = |m: &Message| resume::turn_key(m) == Some(id);
     history.iter().position(opening).unwrap_or(history.len())
+}
+
+/// The time sub-agent `id`, which goes on, was last given. Steps an earlier version saved don't say,
+/// so it gets the time at once.
+pub(crate) fn last_clock(history: &[Message], id: &str, steps: &Steps) -> TurnClock {
+    let mut own = history[own(history, id)..].iter().rev();
+    own.find_map(|m| m.turn_clock.clone())
+        .unwrap_or_else(|| TurnClock {
+            shown_ms: 0,
+            friend_id: steps.asked.friend.clone(),
+            approval_id: None,
+        })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    struct NeverAsked;
+
+    impl ModelExecutor for NeverAsked {
+        fn complete(&self, _: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+            assert!(c.is_cancelled(), "it was asked");
+            Err(ModelError::Cancelled)
+        }
+    }
+
+    #[test]
+    fn a_sub_agent_that_stands_still_as_the_daemon_stops_waits_and_loses_no_try() {
+        let (cancel, pause) = (CancelToken::new(), Arc::new(ouro_core::Pause::new(|| true)));
+        cancel.heed_pause(&pause);
+        pause.pause();
+        let (let_go, was_let_go) = channel();
+        let (let_go, stop) = (Mutex::new(let_go), cancel.clone());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let counted = Counted {
+                    inner: &NeverAsked,
+                    used: Arc::default(),
+                    leaving: CancelToken::new(),
+                    let_go: &|| let_go.lock().unwrap().send(()).unwrap(),
+                };
+                let asked = counted.complete(&ModelRequest::new("inner", "m", vec![]), &cancel);
+                assert!(matches!(asked, Err(ModelError::Cancelled)));
+            });
+            let told = was_let_go.recv_timeout(std::time::Duration::from_secs(60));
+            stop.cancel();
+            told.unwrap();
+        });
+    }
 }

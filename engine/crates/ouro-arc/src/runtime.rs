@@ -27,6 +27,8 @@ const APPROVAL_DISPOSITION_PREFIX: &str = "approval_disposition:";
 /// (machine-local runtime state, never exported into git).
 const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
+const RUNTIME_VERSION: &str = "runtime_version_told";
+
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
 }
@@ -604,6 +606,11 @@ impl ArcStore {
         })
     }
 
+    /// Leaves the notes `turn` read for the next turn in their chat.
+    pub fn give_back_chat_notes(&self, turn: &str) -> Result<()> {
+        self.transaction(|tx| unread_chat_notes(tx.conn(), turn))
+    }
+
     /// The notes `turn` reads in `chat`, oldest first. A note goes once a turn that read it has
     /// completed, so one that stops first leaves it for the next. A turn run `again` gets only
     /// what it read before: it may go on from its saved steps and never see a newer note.
@@ -835,6 +842,50 @@ impl ArcStore {
         })
     }
 
+    /// Notes which build this copy of the bundle has run, the first time it runs one that tells
+    /// its agent of a change, and puts `version` in `bundle-meta.json`. That file syncs between
+    /// machines, so it only says what ran before when nothing here does.
+    pub fn observe_runtime_version(
+        &self,
+        bundle: &std::path::Path,
+        version: &str,
+        build: &str,
+    ) -> Result<()> {
+        let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle));
+        // A file that can't be read costs this change, not the next one too.
+        let previous = meta
+            .as_ref()
+            .ok()
+            .and_then(|meta| meta.get("runtimeVersion"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+            });
+        self.lock_conn().execute(
+            "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2)) \
+             ON CONFLICT(key) DO NOTHING",
+            params![RUNTIME_VERSION, previous.unwrap_or(build)],
+        )?;
+        meta?;
+        crate::update_bundle_runtime_version(bundle, version)?;
+        Ok(())
+    }
+
+    /// The build the agent last heard it runs on.
+    pub fn told_runtime_version(&self) -> Result<Option<String>> {
+        Ok(self
+            .lock_conn()
+            .query_row(
+                "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
+                [RUNTIME_VERSION],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Persists authoritative session history JSON under `session_history:<session_id>` inside
     /// an `IMMEDIATE` SQLite transaction using strict expected-generation CAS:
     ///
@@ -852,6 +903,23 @@ impl ArcStore {
         history_json: &str,
         expected_generation: u64,
     ) -> std::result::Result<Option<u64>, String> {
+        self.put_session_history_with_version_cas(
+            session_id,
+            history_json,
+            expected_generation,
+            None,
+        )
+    }
+
+    /// The first saved assistant step and the version it heard have one commit point. A stale
+    /// writer or an interruption cannot leave only one half of that receipt behind.
+    pub fn put_session_history_with_version_cas(
+        &self,
+        session_id: &str,
+        history_json: &str,
+        expected_generation: u64,
+        told_version: Option<&str>,
+    ) -> std::result::Result<Option<u64>, String> {
         if session_id.is_empty() {
             return Err("session_id must not be empty".to_string());
         }
@@ -868,6 +936,19 @@ impl ArcStore {
             expected_generation,
         )? {
             HistoryCasOutcome::Committed(new_gen, custody) => {
+                if let Some(version) = told_version {
+                    let changed = tx.execute(
+                        "UPDATE runtime_blobs SET body = json_quote(?1), generation = generation + 1 \
+                         WHERE key = ?2",
+                        params![version, RUNTIME_VERSION],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if changed != 1 {
+                        return Err(
+                            "could not record the runtime version with the assistant step".into(),
+                        );
+                    }
+                }
                 tx.commit().map_err(|e| e.to_string())?;
                 self.keep_custody(custody);
                 Ok(Some(new_gen))
@@ -1503,27 +1584,33 @@ impl ArcStore {
                 Level::Warn => "warn",
                 Level::Error => "error",
             };
-            let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
+            let number = |key| event.attrs.get(key).and_then(|n| n.as_i64());
+            let session = event.attrs.get("session_id").and_then(|id| id.as_str());
             let preparation = event
                 .preparation_summary()
                 .map(|safe| serde_json::to_string(&safe.attrs))
                 .transpose()?;
             tx.prepare_cached(
-                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation, session_id, turn_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 to_i64(event.ts_ms, "ts_ms")?,
                 level,
                 event.component,
                 event.name,
-                turn_id,
-                preparation
+                number("turn_id"),
+                preparation,
+                session,
+                number("turn_ms")
             ])?;
             // The ring above forgets within hours, and blocks are counted over weeks.
             if let Some(block) = event.block_summary() {
                 let mut body = serde_json::to_value(&block.attrs)?;
                 body["at_ms"] = event.ts_ms.into();
+                for key in ["turn_id", "session_id", "turn_ms"] {
+                    body[key] = serde_json::json!(event.attrs.get(key));
+                }
                 let seq = tx.last_insert_rowid();
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO arc_records (kind, path, id, body, generation) \

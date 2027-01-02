@@ -7,6 +7,7 @@
 //! install starts the folder afresh.
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
+use crate::bad_release::{self, BadRelease};
 use crate::{ExecResult, TOOL_NAME, failure, updater};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::installation::Record;
@@ -18,6 +19,8 @@ use std::path::{Path, PathBuf};
 // rule covers both programs; carried over 2026-12-24 for #3238, not measured.
 const HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const HOLD_FILE: &str = "hold.json";
+/// The hold an install ended, which comes back with the build it replaced.
+const HOLD_BEFORE: &str = "hold-before.json";
 /// In every build that waits for a [`Hold`]. The installed build runs the hourly job, and one from
 /// before holds would install the newer release again.
 static WAITS: &[u8] = b"\x1eouro-v2-waits-for-hold\x1e";
@@ -28,6 +31,9 @@ pub(crate) struct Hold {
     /// The build that was replaced.
     pub from: String,
     pub until_ms: u64,
+    /// The release marked bad that someone installed by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
 }
 
 impl Hold {
@@ -41,6 +47,12 @@ impl Hold {
 
     /// The same, with the reason first.
     pub fn why(&self, tool: &str) -> String {
+        if let Some(tag) = &self.named {
+            return format!(
+                "{tag} is marked bad and was installed by name, so {}",
+                self.says(tool)
+            );
+        }
         format!(
             "{} was replaced by an earlier build by hand, so {}",
             self.from,
@@ -83,7 +95,10 @@ pub(crate) fn hold(install_dir: &Path, now_ms: u64) -> Option<Hold> {
 
 fn waits_for_a_hold(install_dir: &Path, main: &str) -> bool {
     // Without the black box the compiler may leave the marker out of the binary.
-    let marker = std::hint::black_box(WAITS);
+    installed_has(install_dir, std::hint::black_box(WAITS), main)
+}
+
+fn installed_has(install_dir: &Path, marker: &[u8], main: &str) -> bool {
     std::fs::read(install_dir.join(main))
         .is_ok_and(|bytes| bytes.windows(marker.len()).any(|at| at == marker))
 }
@@ -122,6 +137,34 @@ pub(crate) fn hold_if_older_named(
     write_hold(install_dir, from, to, now_ms, main).map(Some)
 }
 
+/// The same after an update to release `to`, which someone `named` or which is the newest good one.
+/// The hourly job would replace a release in `marked`, so one installed by name holds too. Going
+/// back from a marked one holds only where the older build can't read marks: it would install the
+/// marked one again.
+pub(crate) fn hold_after(
+    install_dir: &Path,
+    from: Option<&str>,
+    to: &str,
+    named: bool,
+    marked: &[BadRelease],
+    now_ms: u64,
+    main: &str,
+) -> Result<Option<Hold>, String> {
+    if !named && installed_has(install_dir, bad_release::marker(), main) {
+        return Ok(None);
+    }
+    if !named || marked.is_empty() {
+        return hold_if_older_named(install_dir, from, Some(to), now_ms, main);
+    }
+    // A first install has replaced nothing, so there is no folder yet.
+    let kept = folder(install_dir);
+    std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    let mut hold = write_hold(install_dir, from.unwrap_or("nothing"), to, now_ms, main)?;
+    hold.named = Some(to.to_owned());
+    save(install_dir, &hold)?;
+    Ok(Some(hold))
+}
+
 fn write_hold(
     install_dir: &Path,
     from: &str,
@@ -135,15 +178,29 @@ fn write_hold(
     let hold = Hold {
         from: from.to_owned(),
         until_ms: now_ms + HOLD_MS,
+        named: None,
     };
-    let path = folder(install_dir).join(HOLD_FILE);
-    let text = serde_json::to_vec_pretty(&hold).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    save(install_dir, &hold)?;
     Ok(hold)
 }
 
+pub(crate) fn save(install_dir: &Path, hold: &Hold) -> Result<(), String> {
+    save_as(HOLD_FILE, install_dir, hold)
+}
+
+/// Keeps the hold an install just ended, for [`put_back`].
+pub(crate) fn remember(install_dir: &Path, ended: Option<&Hold>) -> Result<(), String> {
+    ended.map_or(Ok(()), |hold| save_as(HOLD_BEFORE, install_dir, hold))
+}
+
+fn save_as(file: &str, install_dir: &Path, hold: &Hold) -> Result<(), String> {
+    let path = folder(install_dir).join(file);
+    let text = serde_json::to_vec_pretty(hold).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Puts the kept build back. The build it replaces is kept in its place when `swap`, so the same
-/// step undoes this one.
+/// step undoes this one. Without `swap`, the hold is as it was before that install too.
 pub(crate) fn put_back(install_dir: &Path, swap: bool) -> Result<(), String> {
     put_back_named(install_dir, swap, &updater::current_main_binary()?)
 }
@@ -173,7 +230,15 @@ pub(crate) fn put_back_named(install_dir: &Path, swap: bool, main: &str) -> Resu
             install_dir.display()
         ));
     }
-    updater::install_binaries_atomically(install_dir, &staged, swap).map(drop)
+    updater::install_binaries_atomically(install_dir, &staged, swap)?;
+    if !swap {
+        // The build is back either way, so a hold that can't be restored doesn't fail this.
+        let kept = folder(install_dir);
+        if std::fs::copy(kept.join(HOLD_BEFORE), kept.join(HOLD_FILE)).is_err() {
+            let _ = std::fs::remove_file(kept.join(HOLD_FILE));
+        }
+    }
+    Ok(())
 }
 
 /// What `--version --json` says of the hold and of the build `rollback` would return to.
@@ -339,7 +404,7 @@ pub(crate) mod fixture {
     pub(crate) fn build(tag: &str) -> Vec<u8> {
         let sha = commit(tag);
         let record = format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
-        [record.as_bytes(), WAITS].concat()
+        [record.as_bytes(), WAITS, bad_release::marker()].concat()
     }
 
     /// Installs a build as an update does: the engine and one sense.
@@ -452,7 +517,11 @@ mod tests {
         let dir = dir.path();
         install(dir, "v2-alpha.47");
         let old = build("v2-alpha.47");
-        std::fs::write(dir.join(main_binary()), &old[..old.len() - WAITS.len()]).unwrap();
+        std::fs::write(
+            dir.join(main_binary()),
+            &old[..old.len() - WAITS.len() - bad_release::marker().len()],
+        )
+        .unwrap();
         install(dir, "v2-alpha.48");
         let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");

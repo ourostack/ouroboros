@@ -371,6 +371,8 @@ pub struct Answering {
     /// The reports it read of sub-agents an earlier turn started, each as the session that read it
     /// and the sub-agent's.
     read: Mutex<Vec<(String, String)>>,
+    /// Somebody else has asked for something in it since it began.
+    joined: AtomicBool,
 }
 
 /// What an [`Answering`] is told apart by, saved with an approval for the turn that goes on.
@@ -382,6 +384,15 @@ pub struct Answers {
     also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
+    /// The chat it acts for, when that is elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<String>,
+    /// When the turn read its chat, or for a job when the turn that handed it off did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    knows_ms: Option<u64>,
+    /// The job it works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<String>,
     /// Who in a group wrote the message it answers first, empty when that isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asker: Option<String>,
@@ -400,6 +411,9 @@ impl Answering {
             key: key.into(),
             also: Vec::new(),
             afresh: None,
+            chat: None,
+            knows_ms: None,
+            job: None,
             asker: None,
             askers: Vec::new(),
             owes: false,
@@ -412,6 +426,9 @@ impl Answering {
             key: key.into(),
             also: Vec::new(),
             afresh: Some(id),
+            chat: None,
+            knows_ms: None,
+            job: None,
             asker: None,
             askers: Vec::new(),
             owes: false,
@@ -422,6 +439,34 @@ impl Answering {
     pub fn along_with(mut self, keys: &[String]) -> Self {
         self.who.also = keys.to_vec();
         self
+    }
+
+    /// It works on `job`, which `chat` handed off: the chat hears what it did only when it is told how
+    /// the job ended.
+    pub fn for_job(mut self, job: &str, chat: &str) -> Self {
+        (self.who.job, self.who.chat) = (Some(job.into()), Some(chat.into()));
+        self
+    }
+
+    /// It goes by what its chat held at `at_ms`.
+    pub fn knowing(mut self, at_ms: u64) -> Self {
+        self.who.knows_ms = Some(at_ms);
+        self
+    }
+
+    /// Until when it knows what its chat was told; 0 when that isn't known.
+    pub fn knows_ms(&self) -> u64 {
+        self.who.knows_ms.unwrap_or_default()
+    }
+
+    /// The chat it acts for, when that is elsewhere.
+    pub fn chat(&self) -> Option<&str> {
+        self.who.chat.as_deref()
+    }
+
+    /// The job it works on.
+    pub fn job(&self) -> Option<&str> {
+        self.who.job.as_deref()
     }
 
     /// `asker` sent the message it answers.
@@ -448,7 +493,13 @@ impl Answering {
             who,
             ending: Ending::default(),
             read: Mutex::default(),
+            joined: AtomicBool::new(false),
         }
+    }
+
+    /// Somebody else asks for something in it too, so from now on it isn't known who asked.
+    pub fn joined_by_another(&self) {
+        self.joined.store(true, Ordering::SeqCst);
     }
 
     pub fn who(&self) -> &Answers {
@@ -465,6 +516,9 @@ impl Answering {
     }
 
     pub fn asker(&self) -> Option<&str> {
+        if self.joined.load(Ordering::SeqCst) {
+            return Some("");
+        }
         self.who.asker.as_deref()
     }
 
@@ -662,6 +716,80 @@ pub fn within(session: &str, of: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Freezes everything a job has under way where it is: its turn and each of its sub-agents,
+/// attached with [`CancelToken::heed_pause`].
+pub struct Pause {
+    state: Mutex<Paused>,
+    /// Whether the process that holds the turn stops, and leaves it to the next one.
+    stops: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Default for Pause {
+    fn default() -> Self {
+        Self::new(|| false)
+    }
+}
+
+impl std::fmt::Debug for Pause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Pause").field(&self.state).finish()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Paused {
+    since: Option<Instant>,
+    /// Whether it ever was paused.
+    ever: bool,
+    /// How long it was paused before `since`.
+    before: Duration,
+    /// How many times the commands then under way were stopped.
+    stops: u64,
+}
+
+impl Pause {
+    /// One for a turn whose process says through `stops` that it is ending.
+    pub fn new(stops: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::default(),
+            stops: Box::new(stops),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Paused> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Freezes the commands under way, and starts nothing more until [`Self::carry_on`].
+    pub fn pause(&self) {
+        let mut state = self.state();
+        state.since.get_or_insert_with(Instant::now);
+        state.ever = true;
+    }
+
+    pub fn carry_on(&self) {
+        let mut state = self.state();
+        if let Some(since) = state.since.take() {
+            state.before += since.elapsed();
+        }
+    }
+
+    /// Ends the commands under way, frozen or not. What the turn does next is up to it.
+    pub fn stop_commands(&self) {
+        self.state().stops += 1;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state().since.is_some()
+    }
+
+    /// How long it has been paused in all.
+    fn total(&self) -> Duration {
+        let state = self.state();
+        state.before + state.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     /// When its host took the turn up, where one said so.
@@ -671,6 +799,10 @@ struct TurnSignals {
     cancelled: AtomicBool,
     /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
     dropped: AtomicBool,
+    /// What can pause it, and how long that had been paused when it was attached.
+    pause: OnceLock<(Arc<Pause>, Duration)>,
+    /// How often commands had been stopped when the turn last took up its calls.
+    stops_seen: AtomicU64,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     unread: OnceLock<Unread>,
@@ -701,7 +833,9 @@ struct TurnSignals {
     /// Every model asked since one was last blocked ([`CancelToken::models_tried`]).
     tried: Mutex<Vec<TriedModel>>,
     parent: Option<Arc<TurnSignals>>,
-    runs_out: Option<RunsOut>,
+    beside: Option<Beside>,
+    /// Whether the turn goes on with what this request says ([`CancelToken::take`]).
+    taken: AtomicBool,
     /// The number of the turn in its records, which a sub-agent's has too.
     turn_id: Mutex<Option<i64>>,
     ask: Mutex<Ask>,
@@ -726,31 +860,40 @@ impl std::fmt::Debug for Ask {
     }
 }
 
-/// When a token cancels itself, unless [`CancelToken::keep`] comes first.
-#[derive(Debug)]
-struct RunsOut {
-    at: Instant,
-    state: AtomicU8,
+/// One of the two requests a turn may have out at once: the one it would have had anyway, and a
+/// short word for somebody who waits, asked for beside it. Only one of them gets to speak first.
+#[derive(Debug, Clone)]
+struct Beside {
+    both: Arc<AtomicU8>,
+    is_word: bool,
 }
 
-const TIMED: u8 = 0;
-const KEPT: u8 = 1;
-const RAN_OUT: u8 = 2;
+/// The first request began to answer.
+const FIRST_BEGAN: u8 = 1;
+/// The word began, so it goes out whatever the first request does.
+const WORD_BEGAN: u8 = 2;
+/// The first request was asked a second time, which takes the word's place.
+const ASKED_TWICE: u8 = 4;
+const FIRST_ENDED: u8 = 8;
 
-impl RunsOut {
-    /// Leaves [`TIMED`] for `to`, unless it has already left it. Says where it stands then.
-    fn settle(&self, to: u8) -> u8 {
-        let was = (self.state).compare_exchange(TIMED, to, Ordering::SeqCst, Ordering::SeqCst);
-        was.map_or_else(|stands| stands, |_| to)
+impl Beside {
+    fn stands(&self) -> u8 {
+        self.both.load(Ordering::SeqCst)
     }
 
-    fn ran_out(&self) -> bool {
-        let to = if Instant::now() < self.at {
-            self.state.load(Ordering::SeqCst)
-        } else {
-            self.settle(RAN_OUT)
-        };
-        to == RAN_OUT
+    /// Adds `mark`, unless one of `unless` is there. Says whether `mark` is there now.
+    fn mark(&self, mark: u8, unless: u8) -> bool {
+        let add = |now| (now & unless == 0).then_some(now | mark);
+        let was = self
+            .both
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, add);
+        was.is_ok() || self.stands() & mark != 0
+    }
+
+    /// Whether this is a word that the first request left no room for before it began.
+    fn let_go(&self) -> bool {
+        let now = self.stands();
+        self.is_word && now & WORD_BEGAN == 0 && now & (FIRST_BEGAN | ASKED_TWICE) != 0
     }
 }
 
@@ -809,6 +952,8 @@ struct Limit {
     limit: Duration,
     what: Alive,
     began: Instant,
+    /// How long the turn had been paused by then.
+    paused: Duration,
 }
 
 #[derive(Debug)]
@@ -854,17 +999,28 @@ impl TurnSignals {
 
     fn is_cancelled(&self) -> bool {
         self.line()
-            .any(|s| s.cancelled.load(Ordering::SeqCst) || s.ran_out())
+            .any(|s| s.cancelled.load(Ordering::SeqCst) || s.let_go())
     }
 
-    fn ran_out(&self) -> bool {
-        self.runs_out.as_ref().is_some_and(RunsOut::ran_out)
+    fn let_go(&self) -> bool {
+        !self.taken.load(Ordering::SeqCst) && self.beside.as_ref().is_some_and(Beside::let_go)
+    }
+
+    /// The request this is part of, when the turn may have another beside it.
+    fn request(&self) -> Option<&TurnSignals> {
+        self.line().find(|s| s.beside.is_some())
     }
 
     /// Whether this part of the turn was cancelled while the turn itself went on.
     fn dropped(&self) -> bool {
         self.line()
-            .any(|s| s.dropped.load(Ordering::SeqCst) || s.ran_out())
+            .any(|s| s.dropped.load(Ordering::SeqCst) || s.let_go())
+    }
+
+    /// Where who was asked is kept: with the request until the turn takes its answer.
+    fn asks_for(&self) -> &TurnSignals {
+        let own = self.request().filter(|r| !r.taken.load(Ordering::SeqCst));
+        own.unwrap_or_else(|| self.root())
     }
 
     fn root(&self) -> &TurnSignals {
@@ -966,6 +1122,100 @@ impl CancelToken {
         unread.is_some_and(|Unread(unread)| unread())
     }
 
+    /// Has `pause` freeze the turn, and what runs in it. The first one set stays.
+    pub fn heed_pause(&self, pause: &Arc<Pause>) {
+        let paused = (Arc::clone(pause), pause.total());
+        let stops = pause.state().stops;
+        if self.0.root().pause.set(paused).is_ok() {
+            self.0.root().stops_seen.store(stops, Ordering::SeqCst);
+        }
+    }
+
+    /// Has the pause that `turn` heeds, if any, freeze this one too.
+    pub fn heed_pause_of(&self, turn: &Self) {
+        if let Some((pause, _)) = turn.pause() {
+            self.heed_pause(pause);
+        }
+    }
+
+    fn pause(&self) -> Option<&(Arc<Pause>, Duration)> {
+        self.0.root().pause.get()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause().is_some_and(|(pause, _)| pause.is_paused())
+    }
+
+    /// How long the turn has been paused: no deadline of its counts that time.
+    pub fn paused_for(&self) -> Duration {
+        self.pause().map_or(Duration::ZERO, |(pause, before)| {
+            pause.total().saturating_sub(*before)
+        })
+    }
+
+    /// Changes when the commands under way are to end, though the turn goes on.
+    pub fn command_stops(&self) -> u64 {
+        self.pause().map_or(0, |(pause, _)| pause.state().stops)
+    }
+
+    /// Whether the daemon stops, and leaves the turn to the next one.
+    pub fn must_stop(&self) -> bool {
+        self.pause().is_some_and(|(pause, _)| (pause.stops)())
+    }
+
+    /// Waits until the turn isn't paused, and says whether the last reply it wrote meanwhile still
+    /// answers all it was told. A hold that came and went during that reply counts too. A chat's own
+    /// turn is never paused, only its commands end, and its reply stands.
+    pub(crate) fn reply_stands(&self) -> bool {
+        let held = self.is_paused();
+        self.stand_still();
+        let corrected =
+            self.commands_must_end() && (self.pause()).is_some_and(|(pause, _)| pause.state().ever);
+        !corrected
+            && !(held && (self.is_paused() || self.is_cancelled() || self.has_unread_words()))
+    }
+
+    /// Returns once the turn isn't paused, or is cancelled or its daemon stops. The calls it takes
+    /// up next are ended only by what is said from now on.
+    pub(crate) fn wait_while_paused(&self) {
+        self.stand_still();
+        let stops = self.command_stops();
+        self.0.root().stops_seen.store(stops, Ordering::SeqCst);
+    }
+
+    /// Whether the command under way is to end because of what they said, though the turn goes on.
+    pub fn commands_must_end(&self) -> bool {
+        self.command_stops() != self.0.root().stops_seen.load(Ordering::SeqCst)
+    }
+
+    /// Waits to start a command until the turn isn't paused, and answers the
+    /// [`Self::command_stops`] to end it at once that changes. `None` when it mustn't start: it
+    /// was already told to end, or the turn is still paused as it ends.
+    pub fn may_start_command(&self) -> Option<u64> {
+        let seen = self.0.root().stops_seen.load(Ordering::SeqCst);
+        self.stand_still();
+        (self.command_stops() == seen && !self.is_paused()).then_some(seen)
+    }
+
+    fn stand_still(&self) {
+        if !self.is_paused() {
+            return;
+        }
+        while self.is_paused() && !self.is_cancelled() {
+            if self.must_stop() {
+                return;
+            }
+            for _ in 0..10 {
+                if !self.is_paused() || self.is_cancelled() {
+                    break;
+                }
+                self.beat();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.beat();
+    }
+
     /// A child can lose ownership independently, but still reads the same mailbox.
     pub fn shares_mailbox(&self, other: &Self) -> bool {
         std::ptr::eq(self.0.root(), other.0.root())
@@ -980,32 +1230,99 @@ impl CancelToken {
         WeakTurn(Arc::downgrade(root))
     }
 
-    /// A [`child`](Self::child) that cancels itself at `at`, unless [`keep`](Self::keep) comes
-    /// first.
-    pub fn child_until(&self, at: Instant) -> Self {
+    /// A [`child`](Self::child) for a request that a word may be asked for beside.
+    pub fn first_request(&self) -> Self {
+        self.requesting(Beside {
+            both: Arc::default(),
+            is_word: false,
+        })
+    }
+
+    /// A [`child`](Self::child) for the word asked for beside `first`. It is cancelled once
+    /// `first` begins to answer, unless the word [began](Self::begin) before.
+    pub fn word_beside(&self, first: &Self) -> Self {
+        let Some(beside) = &first.0.beside else {
+            return self.child();
+        };
+        self.requesting(Beside {
+            is_word: true,
+            ..beside.clone()
+        })
+    }
+
+    fn requesting(&self, beside: Beside) -> Self {
         let mut child = self.child();
         if let Some(signals) = Arc::get_mut(&mut child.0) {
-            let state = AtomicU8::new(TIMED);
-            signals.runs_out = Some(RunsOut { at, state });
+            signals.beside = Some(beside);
         }
         child
     }
 
-    /// Takes the time limit off: what it was for has begun. False when the time ran out first.
-    pub fn keep(&self) -> bool {
-        let mut timed = self.0.line().filter_map(|s| s.runs_out.as_ref());
-        timed.all(|time| !time.ran_out() && time.settle(KEPT) == KEPT)
+    fn beside(&self) -> Option<&Beside> {
+        self.0.request()?.beside.as_ref()
     }
 
-    /// Whether it may still run out of time.
-    pub fn is_timed(&self) -> bool {
-        let mut timed = self.0.line().filter_map(|s| s.runs_out.as_ref());
-        timed.any(|time| time.state.load(Ordering::SeqCst) == TIMED)
+    /// This request begins to answer, with words or a call. False for a word that was let go.
+    pub fn begin(&self) -> bool {
+        self.beside().is_none_or(|beside| match beside.is_word {
+            true => beside.mark(WORD_BEGAN, FIRST_BEGAN | ASKED_TWICE),
+            false => beside.mark(FIRST_BEGAN, 0),
+        })
     }
 
-    /// Whether its time ran out, or that of one it came from.
-    pub fn ran_out(&self) -> bool {
-        self.0.line().any(TurnSignals::ran_out)
+    /// Says that the first request ended, whatever it came to.
+    pub fn end(&self) {
+        if let Some(beside) = self.beside() {
+            beside.mark(FIRST_ENDED, 0);
+        }
+    }
+
+    /// Whether a word can still be asked for beside this first request.
+    pub fn leaves_room(&self) -> bool {
+        self.beside()
+            .is_none_or(|beside| beside.stands() & (FIRST_BEGAN | ASKED_TWICE) == 0)
+    }
+
+    /// Whether this request may now be asked a second time beside itself, so that a turn never
+    /// has three out. The first request then takes the place of a word that hasn't begun, and a
+    /// word waits until the first has ended.
+    pub fn may_ask_twice(&self) -> bool {
+        self.beside().is_none_or(|beside| match beside.is_word {
+            true => beside.stands() & FIRST_ENDED != 0,
+            false => beside.mark(ASKED_TWICE, WORD_BEGAN),
+        })
+    }
+
+    /// The turn goes on with what this request says, and with whom it asked.
+    pub fn take(&self) {
+        if let Some(request) = self.0.request()
+            && !request.is_cancelled()
+            && !request.taken.swap(true, Ordering::SeqCst)
+        {
+            // Another word may be asked for, should this one come to nothing.
+            if let Some(beside) = request.beside.as_ref().filter(|beside| beside.is_word) {
+                beside.both.fetch_and(!WORD_BEGAN, Ordering::SeqCst);
+            }
+            let tried = request.tried.lock();
+            let tried = std::mem::take(&mut *tried.unwrap_or_else(PoisonError::into_inner));
+            self.set_models_tried(tried);
+        }
+    }
+
+    /// Whether the turn went on without this request's answer. `None` until that is known.
+    pub fn was_let_go(&self) -> Option<bool> {
+        let Some(request) = self.0.request() else {
+            return Some(false);
+        };
+        if request.taken.load(Ordering::SeqCst) {
+            return Some(false);
+        }
+        request.is_cancelled().then(|| request.dropped())
+    }
+
+    /// Whether this part of the turn was cancelled while the turn itself went on.
+    pub fn is_dropped(&self) -> bool {
+        self.0.dropped()
     }
 
     /// Says which turn this is in its records.
@@ -1207,13 +1524,18 @@ impl CancelToken {
     pub fn heard(&self) {
         if !self.0.dropped() {
             self.0.root().heard.fetch_add(1, Ordering::SeqCst);
+            if let Some(request) = self.0.request() {
+                request.heard.fetch_add(1, Ordering::SeqCst);
+            }
             self.beat();
         }
     }
 
-    /// How many times the turn has heard from a model's provider.
+    /// How many times the turn has heard from a model's provider. For a request that may have
+    /// another beside it, only that one's count.
     pub fn times_heard(&self) -> u64 {
-        self.0.root().heard.load(Ordering::SeqCst)
+        let of = self.0.request().unwrap_or_else(|| self.0.root());
+        of.heard.load(Ordering::SeqCst)
     }
 
     /// Says that a request under this token now asks `model`.
@@ -1327,6 +1649,7 @@ impl CancelToken {
             limit,
             what,
             began: Instant::now(),
+            paused: self.paused_for(),
         });
         Within(self.clone(), call)
     }
@@ -1347,9 +1670,14 @@ impl CancelToken {
 
     /// What is alive in the turn now. A call past the limit it named no longer is.
     pub fn alive_inside(&self) -> Alive {
+        if self.is_paused() {
+            return Alive::WaitingFor("the word to go on");
+        }
         let root = self.0.root();
         let limits = lock_limits(root);
-        let call = limits.iter().rev().find(|l| l.began.elapsed() < l.limit);
+        let paused = self.paused_for();
+        let call = (limits.iter().rev())
+            .find(|l| l.began.elapsed() < l.limit + paused.saturating_sub(l.paused));
         if let Some(call) = call {
             return call.what;
         }
@@ -1594,7 +1922,7 @@ impl CancelToken {
         if self.0.dropped() {
             return;
         }
-        let kept = self.0.root().tried.lock();
+        let kept = self.0.asks_for().tried.lock();
         *kept.unwrap_or_else(PoisonError::into_inner) = tried;
     }
 
@@ -1604,7 +1932,7 @@ impl CancelToken {
         if self.0.dropped() {
             return Vec::new();
         }
-        let kept = self.0.root().tried.lock();
+        let kept = self.0.asks_for().tried.lock();
         kept.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
@@ -1824,9 +2152,11 @@ mod cancelled_model_tests {
     }
 
     #[test]
-    fn a_model_whose_time_ran_out_no_longer_keeps_its_turn_alive() {
+    fn a_word_that_was_let_go_no_longer_keeps_its_turn_alive() {
         let turn = CancelToken::new();
-        let model = turn.child_until(std::time::Instant::now()).child();
+        let first = turn.first_request();
+        let model = turn.word_beside(&first).child();
+        first.begin();
         let _open = model.alive_while(Alive::ModelOpen);
         model.heard();
         assert_eq!(turn.alive_inside(), Alive::Nothing);
@@ -2071,8 +2401,8 @@ pub struct ModelRequest {
     /// Which responses with no answer in them the turn can't go on from. Execution metadata too.
     #[serde(skip)]
     pub ends_turn: EndsTurn,
-    /// Whether this is the second asking, beside one that has gone silent. It then waits for
-    /// nothing it can do without, since the first may be stuck on just that.
+    /// Whether it is asked beside one that has gone silent. It then waits for nothing it can do
+    /// without, since the first may be stuck on just that.
     #[serde(skip)]
     pub beside_another: bool,
 }
@@ -2626,6 +2956,11 @@ pub trait ModelExecutor: Send + Sync {
     /// Set while the model can't be asked yet. A turn that hasn't started waits for it.
     fn not_yet(&self) -> Option<NotYet> {
         None
+    }
+
+    /// False while the model is known to be one that can't be asked yet. Reads no credential.
+    fn worth_asking(&self) -> bool {
+        self.not_yet().is_none()
     }
 
     /// Whether the turn this model serves has been stopped, so it has nothing to wait for.

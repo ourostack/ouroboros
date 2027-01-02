@@ -137,10 +137,7 @@ pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I
 
 /// [`REFUSAL_REPLY`], with what each model `asked` answered when any of them gave its own reason.
 pub fn refusal_reply(asked: Option<&str>) -> String {
-    match asked {
-        Some(asked) => format!("{REFUSAL_REPLY}\n\n{asked}"),
-        None => REFUSAL_REPLY.to_string(),
-    }
+    with_reasons(REFUSAL_REPLY.to_string(), asked)
 }
 
 /// How [`news_refusal_reply`] starts.
@@ -151,6 +148,19 @@ const NEWS_REFUSAL_REPLY: &str =
 /// the job or reminder the news is of. Nobody here wrote it, so it speaks of no message of theirs.
 pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Option<&str>) -> String {
     let (what, state) = match about {
+        Some(About {
+            asked_ms,
+            repeats: true,
+            ..
+        }) => {
+            let line = format!(
+                "{NEWS_REFUSAL_REPLY}what I do here regularly, which I set up {}. I’ll try it again \
+                 at its next time, and I won’t tell you each time it is blocked. Anything already \
+                 done still stands.",
+                how_long_ago(now_ms, asked_ms)
+            );
+            return with_reasons(line, asked);
+        }
         Some(About {
             asked_ms,
             reminder: true,
@@ -177,6 +187,10 @@ pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Optio
         "{NEWS_REFUSAL_REPLY}{what}.{state} I won’t try to tell you again by myself. Anything already \
          done still stands, so check what was before asking for it again."
     );
+    with_reasons(line, asked)
+}
+
+fn with_reasons(line: String, asked: Option<&str>) -> String {
     match asked {
         Some(asked) => format!("{line}\n\n{asked}"),
         None => line,
@@ -379,6 +393,18 @@ pub trait OmissionBatcher {
     ) -> Result<(), String>;
 }
 
+/// Where a new message was written, for [`TurnRunner::hears`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hears {
+    pub in_group: bool,
+    /// It mentions the agent in a way its text doesn't show: Teams takes that out.
+    pub to_me: bool,
+    /// It answers something the host asked there.
+    pub answers: bool,
+    /// Its place in the journal: of two that come at once, the older can be heard last.
+    pub seq: u64,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -388,6 +414,14 @@ pub trait TurnRunner: Send + Sync {
     /// Runs on the expired heartbeat watch, never on ordinary disconnect. A successful
     /// handshake for this sense, or shutdown, disconnects `cancel` even during backoff.
     fn recover_silent(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}
+
+    /// `text` is all that a new message in `session` says. Called before any turn can read it, so
+    /// it mustn't wait on one.
+    fn hears(&self, _session: &str, _text: &str, _from: &BoundSender, _at: Hears) {}
+
+    /// The message at `seq` in the journal said yes to what `checkpoint_id` asks. Called as it
+    /// comes in, and like [`Self::hears`] it mustn't wait on a turn.
+    fn hears_yes(&self, _checkpoint_id: &str, _seq: u64) {}
 
     /// The same for a sense that hasn't connected since this host started, from
     /// [`Host::expect`].
@@ -416,6 +450,11 @@ pub trait TurnRunner: Send + Sync {
     /// messages go unanswered. Senses are told with each heartbeat.
     fn model_refused(&self) -> bool {
         false
+    }
+
+    /// False when a turn started now is known to have to wait. Answers at once.
+    fn is_ready(&self) -> bool {
+        true
     }
 
     /// A durable runner can confirm a prior send when a restart separated the turn's

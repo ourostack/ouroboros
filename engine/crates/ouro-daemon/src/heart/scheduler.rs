@@ -43,7 +43,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use ouro_core::turn::{
     Remind, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
 };
@@ -778,6 +778,23 @@ fn slower_than_set(arc: &ArcStore, session: &str, rhythm: &str, now_ms: u64) -> 
     }
 }
 
+/// What a run of `id` is told when a model refused one since the last that ended normally. Such a
+/// run may have left nothing in its session to read.
+fn blocked_before(arc: &ArcStore, id: &str) -> String {
+    let Ok(Some((runs, first_ms))) = arc.refused_in_a_row(id) else {
+        return String::new();
+    };
+    let since = format_iso8601_utc(first_ms);
+    let which = match runs {
+        1 => format!("a run of this at {since}"),
+        n => format!("{n} runs of this since {since}"),
+    };
+    format!(
+        "A model refused {which}, and none has ended normally since. Such a refusal can be a \
+         mistake. If somebody would miss what it was for and doesn't know, tell them.\n"
+    )
+}
+
 const TOOL_GAP_BRIEF: &str = "If one of your own tools failed, or left out something this needed, \
     report it with report_friction even if you found a way round, and mention the report in your \
     result. An ordinary empty answer, a wrong request, or a refusal because of who is asking \
@@ -805,6 +822,7 @@ fn build_habit_prompt(
             now_ms,
         ));
     }
+    cadence_line.push_str(&blocked_before(arc, habit_id));
     let prompt = format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
@@ -847,12 +865,20 @@ impl Hold {
 /// The conversation a one-shot reminder must reach (`target_sense` and
 /// `target_conversation_id` both set). A hand-off waits for its own delivery.
 pub(crate) fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
-    if !task.one_shot {
-        return None;
-    }
+    chat_target(task).filter(|_| task.one_shot)
+}
+
+/// The conversation `task` is to write in, whether or not it repeats.
+pub(super) fn chat_target(task: &ScheduledTask) -> Option<(&str, &str)> {
     let sense = task.target_sense.as_deref().map(str::trim)?;
     let conversation = task.target_conversation_id.as_deref().map(str::trim)?;
     (!sense.is_empty() && !conversation.is_empty()).then_some((sense, conversation))
+}
+
+/// When a repeating `task` runs again once its current run is settled. `None` for one that doesn't.
+pub(super) fn next_run(task: &ScheduledTask) -> Option<u64> {
+    let schedule = (!task.one_shot).then(|| ScheduleExpr::parse(&task.schedule).ok())??;
+    schedule.next_run_after(task.last_run_ms.unwrap_or(0))
 }
 
 /// The session a task's target chat runs its turns in, `{sense}:{conversation_id}`.
@@ -1076,12 +1102,62 @@ pub(super) fn tell_lost(
             daemon.clock().now_ms(),
         )
     };
-    match arc.create_local_task(&notice, None) {
-        // The daemon stopped after it was made and before `task` was settled.
-        Err(ouro_arc::ArcError::AlreadyExists { .. }) => {}
-        made => {
-            made?;
-        }
+    wake_once(daemon, arc, &notice)
+}
+
+/// What [`tell_blocked`] tells of.
+struct Blocked<'a> {
+    /// Such as `habit`, and its id.
+    what: (&'a str, &'a str),
+    trust: Trust,
+    created_by_session: Option<String>,
+    next_ms: Option<u64>,
+    /// See [`ArcStore::refused_in_a_row`].
+    row: (usize, u64),
+}
+
+/// Wakes the agent privately, once for a whole row of refusals, about a repeating task or habit that
+/// a model keeps refusing. Its words are left out, since they may be what was refused.
+fn tell_blocked(daemon: &Daemon, arc: &ArcStore, blocked: Blocked<'_>) -> ouro_arc::Result<()> {
+    let ((what, id), (times, first_ms)) = (blocked.what, blocked.row);
+    let times = match times {
+        1 => "a run".to_string(),
+        n => format!("{n} runs"),
+    };
+    let next = blocked.next_ms.map_or_else(
+        || "It has no next run.".to_string(),
+        |at| format!("It runs again at {}.", format_iso8601_utc(at)),
+    );
+    let prompt = format!(
+        "A model refused {times} of your {what} `{id}`, the first at {}, and none has ended normally \
+         since. {next} You aren't woken about it \
+         again until it has run normally and is then refused anew.\n\
+         What it is for is left out here, because a model may refuse that again. Such a refusal can \
+         be a mistake. Decide what becomes of it: leave it as it is, change or stop it, or see to \
+         what it is for another way. {} If it writes in a chat, they may have been told there when \
+         this began, so write to them only with something new that they need.",
+        format_iso8601_utc(first_ms),
+        hand_off::NOT_AGAIN,
+    );
+    let notice = ScheduledTask {
+        created_by_session: blocked.created_by_session,
+        ..arc.wake_task(
+            format!("{LOST}{REFUSED}{id}-{first_ms}"),
+            format!("Blocked: {id}"),
+            daemon.redactor().redact(&prompt),
+            blocked.trust.as_str(),
+            daemon.clock().now_ms(),
+        )
+    };
+    wake_once(daemon, arc, &notice)
+}
+
+/// Saves `notice`, unless it was already.
+fn wake_once(daemon: &Daemon, arc: &ArcStore, notice: &ScheduledTask) -> ouro_arc::Result<()> {
+    match arc.create_local_task(notice, None) {
+        // The daemon stopped after it was made and before what it tells of was settled.
+        Ok(_) | Err(ouro_arc::ArcError::AlreadyExists { .. }) => {}
+        Err(e) => return Err(e),
     }
     daemon.mark_snapshots_dirty();
     Ok(())
@@ -1302,6 +1378,8 @@ impl Drop for HabitRun {
 pub struct BackgroundScheduler {
     daemon: Arc<Daemon>,
     lanes: LaneExecutorRegistry,
+    /// Whose day waits to be read back again ([`crate::heart::daily`]).
+    daily: crate::heart::daily::Waiting,
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
@@ -1344,6 +1422,7 @@ impl BackgroundScheduler {
         Self {
             daemon,
             lanes,
+            daily: Default::default(),
             config,
             events: None,
             reconciled: AtomicBool::new(false),
@@ -1385,13 +1464,14 @@ impl BackgroundScheduler {
     /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`. It first picks up
     /// edits to the bundle, as a turn does when it starts, so nothing is chosen from a stale
     /// copy: a habit paused, edited or removed in `habits/` is synced into the store. Then it runs
-    /// the due scheduled tasks and habits.
+    /// the due scheduled tasks and habits, and takes the next step of reading the day back.
     pub fn tick(&self) -> TickReport {
         let mut report = self.tick_tasks(None);
         for (arc, due) in self.asks_due() {
             self.asks.work(&self.daemon, &arc, &self.lanes, &due);
         }
         self.tick_habits(None, &mut report);
+        self.daemon.read_a_day_back(&self.lanes, &self.daily);
         report
     }
 
@@ -1726,6 +1806,9 @@ impl BackgroundScheduler {
         } else if now_ms.saturating_sub(looked) >= super::untold::LOOK_EVERY_MS {
             self.untold_at_ms.store(now_ms, Ordering::SeqCst);
             if let Err(e) = self.daemon.tell_of_finished_cards(arc, now_ms) {
+                report.errors.push(e.to_string());
+            }
+            if let Err(e) = self.daemon.keep_checking_cards(arc, now_ms) {
                 report.errors.push(e.to_string());
             }
         }
@@ -2167,7 +2250,10 @@ impl BackgroundScheduler {
                 said
             })
             .or_else(|| job.as_ref().map(|job| job.answers(&claimed.task.id)))
-            .unwrap_or_else(|| slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms));
+            .unwrap_or_else(|| {
+                let slower = slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms);
+                slower + &blocked_before(arc, &claimed.task.id)
+            });
         let prompt = build_scheduled_task_prompt(
             &claimed.task,
             now_ms,
@@ -2285,14 +2371,16 @@ impl BackgroundScheduler {
                 _ => None,
             })
         };
+        // The turn may still name it by the DID its notes hold.
+        let is_there = |(to_sense, to): (&str, &str), sense: &str, conv: &str| {
+            to_sense == sense && (to == conv || address(to).is_some_and(|now| now == conv))
+        };
+        let wrote_in = |sense: &str, conv: &str| {
+            (delivered.iter())
+                .any(|d: &Delivered| is_there((&d.sense, &d.conversation_id), sense, conv))
+        };
         let verdict = target.as_ref().map(|(sense, conv)| {
-            // The turn may still name it by the DID its notes hold.
-            let there = |d: &Delivered| {
-                d.is_to(sense, conv)
-                    || address(&d.conversation_id)
-                        .is_some_and(|now| d.sense == *sense && now == *conv)
-            };
-            if !handed && delivered.iter().any(there) {
+            if !handed && wrote_in(sense, conv) {
                 return ReminderVerdict::Delivered;
             }
             let current = arc
@@ -2477,12 +2565,57 @@ impl BackgroundScheduler {
             category,
             tried,
         });
+        let in_its_chat = |refusal: &hand_off::Refusal| {
+            let Some(host) = self.daemon.sense_host() else {
+                return false;
+            };
+            let (task, why) = (&claimed.task, (key.as_str(), refusal));
+            let redactor = self.daemon.redactor();
+            hand_off::tell_refused(&host, arc, &redactor, task, None, why, finished_ms)
+                .unwrap_or_else(|e| {
+                    self.emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "refused_reminder_not_told",
+                            Level::Error,
+                            finished_ms,
+                        )
+                        .attr("task_id", claimed.task.id.as_str())
+                        .attr("error", e),
+                    );
+                    false
+                })
+        };
         let tell = || {
             let still_on = |t: ScheduledTask| {
                 t.status == "running" && t.claim_token.as_ref() == Some(&claimed.claim_token)
             };
             let task = arc.get_scheduled_task(&claimed.task.id)?;
-            let Some(how) = lost.filter(|_| task.is_some_and(|t| still_on(t.body))) else {
+            if !task.is_some_and(|t| still_on(t.body)) {
+                return Ok(());
+            }
+            if let Some(refusal) = refusal.as_ref().filter(|_| !claimed.task.one_shot) {
+                let row = arc.refused_in_a_row(id)?.unwrap_or((1, finished_ms));
+                if row.0 == 1 {
+                    // Without a chat to miss it, its next run reads that this one was refused.
+                    let missed = chat_target(&claimed.task).is_some_and(|(s, c)| {
+                        let handed = self.daemon.saved_turn_handed(&run_session, &key);
+                        !wrote_in(s, c) && !handed.iter().any(|(to, id)| is_there((to, id), s, c))
+                    });
+                    if !missed || in_its_chat(refusal) {
+                        return Ok(());
+                    }
+                }
+                let blocked = Blocked {
+                    what: ("repeating task", id),
+                    trust: resolve_task_trust(&claimed.task),
+                    created_by_session: hand_off::notice_from(arc, &claimed.task),
+                    next_ms: next_run(&claimed.task),
+                    row,
+                };
+                return tell_blocked(&self.daemon, arc, blocked);
+            }
+            let Some(how) = lost else {
                 return Ok(());
             };
             let found = watched.as_ref().map(|(monitor, wake)| {
@@ -2494,25 +2627,10 @@ impl BackgroundScheduler {
             // Once it had written there, they have what it was for.
             let wrote = matches!(verdict, Some(ReminderVerdict::Delivered));
             if let (Some(refusal), Lost::Refused, None, false) = (&refusal, how, &first, wrote)
-                && let Some(host) = self.daemon.sense_host()
+                && in_its_chat(refusal)
             {
-                let (task, why) = (&claimed.task, (key.as_str(), refusal));
-                let redactor = self.daemon.redactor();
-                match hand_off::tell_refused(&host, arc, &redactor, task, None, why, finished_ms) {
-                    // Its chat has it now, and a second turn would tell them twice.
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(e) => self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "refused_reminder_not_told",
-                            Level::Error,
-                            finished_ms,
-                        )
-                        .attr("task_id", claimed.task.id.as_str())
-                        .attr("error", e),
-                    ),
-                }
+                // A second turn would tell them twice.
+                return Ok(());
             }
             let task = first.map_or_else(|| claimed.task.clone(), |rec| rec.body);
             tell_lost(&self.daemon, arc, &task, occurrence_ms, &found, how)
@@ -2973,6 +3091,11 @@ impl BackgroundScheduler {
         if let Err(e) = arc.record_habit_receipt(&receipt) {
             report.errors.push(e.to_string());
         }
+        if outcome_str == "refused"
+            && let Err(e) = self.tell_blocked_habit(arc, rec, req.trust, finished_ms)
+        {
+            report.errors.push(e.to_string());
+        }
         self.daemon.mark_snapshots_dirty();
         self.emit(
             TelemetryEvent::new("scheduler", "habit_ran", Level::Info, finished_ms)
@@ -2992,6 +3115,28 @@ impl BackgroundScheduler {
         );
         report.habits_ran.push(habit_id.to_string());
         Some(outcome_str == "completed" && steps > 0)
+    }
+
+    /// Wakes the agent when a model refused habit `rec` twice in a row. The first time, its next run
+    /// reads what became of this one, and decides.
+    fn tell_blocked_habit(
+        &self,
+        arc: &ArcStore,
+        rec: &Record,
+        trust: Trust,
+        now_ms: u64,
+    ) -> ouro_arc::Result<()> {
+        let Some(row) = arc.refused_in_a_row(&rec.id)?.filter(|row| row.0 > 1) else {
+            return Ok(());
+        };
+        let blocked = Blocked {
+            what: ("habit", &rec.id),
+            trust,
+            created_by_session: None,
+            next_ms: arc.habit_due(rec, now_ms).next_ms,
+            row,
+        };
+        tell_blocked(&self.daemon, arc, blocked)
     }
 
     /// Spawns the scheduler on a dedicated background thread (`"ouro-scheduler"`) and returns a
@@ -3092,6 +3237,12 @@ impl BackgroundScheduler {
                             };
                         while wait(interval, &start) {
                             self.tick_habits(Some(&start_habit), &mut TickReport::default());
+                        }
+                    });
+                    // Reading a day back asks the model for minutes, so it has a thread too.
+                    threads.spawn(|| {
+                        while wait(interval, &never) {
+                            self.daemon.read_a_day_back(&self.lanes, &self.daily);
                         }
                     });
                     // This thread alone claims tasks, and each turn it starts gets its own, so a
@@ -3239,6 +3390,7 @@ impl HabitRunner for LiveHabitRunner {
         let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
+        let _turn = Turn::enter(Some(Turn::new(&session, self.clock.now_ms())));
         let tools = match &self.files {
             Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
             None => tools,
@@ -3433,6 +3585,7 @@ impl HabitRunner for LiveHabitRunner {
             &to_save(history),
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         ) {
@@ -3477,14 +3630,31 @@ impl HabitRunner for LiveHabitRunner {
         crate::push_line(&mut evidence, &said.unwrap_or_default());
         let about_tools = (applies.as_ref()).and_then(|a| a.about_tools(&history, &offered_names));
         crate::push_line(&mut evidence, &about_tools.unwrap_or_default());
-        let mut news = |history: &[Message]| {
+        let mut opening = ouro_mind::prompt::attach_turn_context(&prompt, &evidence);
+        opening.turn_clock = Some(ouro_core::TurnClock {
+            shown_ms: now_ms,
+            friend_id: None,
+            approval_id: None,
+        });
+        let mut first = true;
+        let mut news = |history: &[Message], step: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            let jobs = handed_off.news(history);
+            if !std::mem::take(&mut first) {
+                news.extend(crate::local_time::news_clock(
+                    bundle.root(),
+                    &self.redactor,
+                    self.clock.as_ref(),
+                    step,
+                    !news.is_empty() || !jobs.is_empty(),
+                ));
+            }
             news.extend(applies.as_ref().and_then(|applies| {
                 applies.after_step(&self.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             Ok(news)
         };
         let observer = TurnObserver {
@@ -3492,13 +3662,7 @@ impl HabitRunner for LiveHabitRunner {
             news: Some(&mut news),
             ..TurnObserver::default()
         };
-        let outcome = run_turn_observed(
-            &deps,
-            &cfg,
-            &mut history,
-            ouro_mind::prompt::attach_turn_context(&prompt, &evidence),
-            observer,
-        );
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, opening, observer);
         own_jobs.end(&history);
         handed_off.end(
             &history,
@@ -3514,6 +3678,7 @@ impl HabitRunner for LiveHabitRunner {
             &to_save(&history),
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         )

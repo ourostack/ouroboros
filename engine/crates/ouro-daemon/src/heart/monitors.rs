@@ -1575,7 +1575,8 @@ pub(crate) struct Watched {
     pub what: String,
     /// The desk cards it names. One that names none may still cover some.
     pub cards: Vec<String>,
-    /// It can wake more than once.
+    /// It can wake more than once. Read only by copies on v2-2.0.1003 or older, which can't read a
+    /// note without it.
     pub standing: bool,
     /// Kept there but doing no work now, so it covers nothing on the board. It is still told of,
     /// because a machine declared lost must name every watch it had.

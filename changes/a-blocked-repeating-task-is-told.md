@@ -1,0 +1,2 @@
+- When a model provider's safety check blocks a repeating task that was to write in a chat, that chat now hears once that it was blocked and when it runs again. Before, nobody heard anything, and the message just didn't come.
+- When a repeating task or a habit is blocked, its next run now knows. If it is blocked twice in a row, the agent is woken once to decide what to do about it, and isn't woken again until it has worked in between.

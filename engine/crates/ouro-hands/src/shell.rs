@@ -407,7 +407,10 @@ impl ShellTools {
         // A guest can't open what is saved for the agent, so none of theirs is.
         let saved = self.overflow_dir.as_deref();
         let saved = saved.filter(|_| !ctx.trust.is_guest());
-        let apart = self.apart.as_ref().and_then(|apart| apart(ctx));
+        // One that mustn't start is told so below.
+        let may_start = cancel.may_start_command().is_some();
+        let apart = self.apart.as_ref().filter(|_| may_start);
+        let apart = apart.and_then(|apart| apart(ctx));
         if let Some(apart) = apart {
             let asked = Asked {
                 turn: apart.turn.clone(),
@@ -432,7 +435,8 @@ impl ShellTools {
             .run(&spec, &cmd, cancel, saved)
             .map_err(|e| format!("{}: {e}", e.code()))?;
         let guest = ctx.trust.is_guest();
-        Ok(told(out, &spec, guest, &self.place, &self.redactor))
+        let (place, redactor) = (&self.place, &self.redactor);
+        Ok(told(out, &spec, guest, cancel, place, redactor))
     }
 
     /// The sandbox a job just started in. The job runs even when this can't be read, so its id is
@@ -477,7 +481,8 @@ impl ShellTools {
 const UNKNOWN: &str = "interrupted: what ran this command was ended, so it may or may not have finished. If it changes anything, check whether it did before you call it again.";
 
 /// Waits for `command`, which this daemon or one that is gone started for a call of this turn, and
-/// answers with what came of it. It never starts one. Cancelling the turn stops it. One whose end
+/// answers with what came of it. It never starts one. Cancelling the turn stops it, and it stands
+/// still while the turn does. One whose end
 /// nobody can read is discarded, so that what it printed doesn't stay unscrubbed.
 pub fn wait_for(
     command: &Apart,
@@ -491,8 +496,8 @@ pub fn wait_for(
     // Its full output is scrubbed and measured only after that, by the process that tells the turn.
     match asks.hears(cancel, || end_of(command, asked, cancel)) {
         // One that was stopped for being late was not stopped by the turn.
-        Ok(Ok(out)) if !out.cancelled || cancel.is_cancelled() => {
-            told(out, &asked.spec, guest, place, redactor)
+        Ok(Ok(out)) if !out.cancelled || cancel.is_cancelled() || cancel.commands_must_end() => {
+            told(out, &asked.spec, guest, cancel, place, redactor)
         }
         Ok(Err(why)) => ToolOutcome::error(why),
         unknown => {
@@ -510,7 +515,19 @@ fn end_of(command: &Apart, asked: &Asked, cancel: &CancelToken) -> Result<Ended,
     let _within = cancel.within(most, Alive::Command);
     let since = Instant::now();
     let (mut stopped, mut stopped_at) = (false, since);
+    let paused_before = cancel.paused_for();
+    let mut still = None;
     loop {
+        let paused = cancel.is_paused();
+        // The first time too: it can stand still since before this daemon waited for it.
+        if still != Some(paused) && command.pause(paused).is_ok() {
+            still = Some(paused);
+        }
+        if paused {
+            cancel.beat();
+        }
+        let waited = since.elapsed();
+        let waited = waited.saturating_sub(cancel.paused_for().saturating_sub(paused_before));
         let stands = command.stands();
         let late = match stands {
             Stands::Ended(ended) => return Ok(ended),
@@ -518,11 +535,11 @@ fn end_of(command: &Apart, asked: &Asked, cancel: &CancelToken) -> Result<Ended,
                 command.stop_rest();
                 return Err(UNKNOWN.into());
             }
-            Stands::Waits => since.elapsed() >= TAKEN_UP_WITHIN,
+            Stands::Waits => waited >= TAKEN_UP_WITHIN,
             // It keeps its own time, so this is only for one that has stopped working.
-            Stands::Runs => since.elapsed() >= limit + ENDED_WITHIN,
+            Stands::Runs => waited >= limit + ENDED_WITHIN,
         };
-        if !stopped && (late || cancel.is_cancelled()) {
+        if !stopped && (late || cancel.is_cancelled() || cancel.commands_must_end()) {
             // From here on, what takes up a command that waits runs nothing.
             if let Err(e) = command.stop() {
                 return Err(format!("{UNKNOWN} It couldn't be stopped: {e}"));
@@ -593,6 +610,7 @@ fn told(
     out: RunOutput,
     spec: &SandboxSpec,
     guest: bool,
+    cancel: &CancelToken,
     place: &Place,
     redactor: &SecretRedactor,
 ) -> ToolOutcome {
@@ -626,7 +644,13 @@ fn told(
             spec.limits.timeout_ms
         ));
     } else if out.cancelled {
-        body["note"] = json!("stopped because the turn was cancelled");
+        body["note"] = json!(if cancel.is_cancelled() {
+            "stopped because the turn was cancelled"
+        } else if cancel.must_stop() {
+            "stopped before it was done, because Ouro is stopping; part of it may have happened"
+        } else {
+            "stopped before it was done, because of what they just wrote; part of it may have happened"
+        });
     }
     if out.backend == "windows" && body["output_truncated"] == true {
         body["full_output_note"] = json!("the rest wasn't kept; narrow the command's output");

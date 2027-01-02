@@ -60,11 +60,11 @@ pub use family_requests::{
     family_review_task,
 };
 pub use fts::{
-    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, HitSource, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
-    MAX_LISTED_RECORDS, MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit,
-    MemorySearchOptions, MemorySyncReceipt, build_fts_query_candidates, closed_ms, created_ms,
-    dated_lines, friend_impressions, hide_secrets, lifecycle_open, message_excerpt, record_file_ms,
-    record_time_ms, warning_places, without_forgotten,
+    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, HitSource, KIND_DIARY, KIND_FRIENDS,
+    KIND_KEPT_WORDS, KIND_NOTES, MAX_LISTED_RECORDS, MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS,
+    MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt, build_fts_query_candidates,
+    closed_ms, created_ms, dated_lines, friend_impressions, hide_secrets, lifecycle_open,
+    message_excerpt, record_file_ms, record_time_ms, warning_places, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,

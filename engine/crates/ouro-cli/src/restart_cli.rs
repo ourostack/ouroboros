@@ -7,8 +7,8 @@
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
 use crate::{
-    ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
-    read_descriptor,
+    ControlClient, ExecResult, Parsed, TOOL_NAME, contact_descriptor, failure, flag,
+    live_client_for, next_step, read_descriptor,
 };
 use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_core::{Clock, SystemClock};
@@ -23,11 +23,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long the new daemon has to answer.
 pub(crate) const COMES_BACK: Duration = Duration::from_secs(60);
+/// The sense that holds phone calls.
+const VOICE: &str = "voice";
 /// Rounds of tries at the senses that will not load.
 const SENSE_ROUNDS: u32 = 10;
 // 3 daemons: ourostack/ouroboros#5962, 2026-12-31, so that one that keeps crashing doesn't hold the
 // senses on their old code; guess.
 const DAEMONS_WAITED_FOR: u32 = 3;
+
+/// The longest a restart or an update waits for a phone call to end.
+// 4 h: Twilio's own limit for a call, https://www.twilio.com/docs/voice/twiml/dial#timelimit, read
+// 2027-01-01.
+pub(crate) const LONGEST_CALL: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// When the daemon answering now started, or 0 with none.
 pub(crate) fn answering_since(bundle: &Path) -> u64 {
@@ -52,7 +59,7 @@ pub(crate) fn nobody_there(error: &str) -> bool {
 
 /// How many turns the daemon at `bundle` is running, or `None` when it is up and won't say.
 pub(crate) fn turns_running(bundle: &Path) -> Option<usize> {
-    let Some(desc) = read_descriptor(bundle) else {
+    let Some(desc) = contact_descriptor(bundle) else {
         return Some(0);
     };
     match ControlClient::from_descriptor(&desc).status() {
@@ -104,7 +111,7 @@ fn steps_ended(answer: &serde_json::Value) -> Option<String> {
 /// hand, and one would hold the socket the new daemon needs. The one `daemon.json` names is asked
 /// first, so it ends well.
 pub(crate) fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pause: Duration) {
-    let desc = read_descriptor(bundle);
+    let desc = contact_descriptor(bundle);
     let left = || launchd::daemons(run, bundle, desc.as_ref().map(|desc| desc.pid));
     let found = left();
     if found.is_empty() {
@@ -243,7 +250,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
 /// Restarts one sense's launchd job. The running daemon does it, since a sandboxed caller can't;
 /// with none running, or one too old to know how, this process does.
 fn restart_sense(bundle: &Path, id: &str) -> Result<(), String> {
-    if let Some(desc) = read_descriptor(bundle) {
+    if let Some(desc) = contact_descriptor(bundle) {
         match ControlClient::from_descriptor(&desc).ask_sense(id, "restart") {
             Ok(answer) if answer["ok"] == true => return Ok(()),
             Ok(answer) => return Err(answer["error"].as_str().unwrap_or("it failed").into()),
@@ -303,7 +310,7 @@ fn submit_with(
     local: impl FnOnce(u64) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut unreachable = None;
-    let old = if let Some(desc) = read_descriptor(bundle) {
+    let old = if let Some(desc) = contact_descriptor(bundle) {
         match ask(&desc) {
             Ok(()) => return Ok(()),
             Err(e) if e.starts_with("HTTP 404") || nobody_there(&e) => {}
@@ -655,6 +662,9 @@ impl Restart<'_> {
         for _ in 0..SENSE_ROUNDS {
             off.clear();
             left.retain(|(id, service)| {
+                if id == VOICE {
+                    self.call_ends();
+                }
                 let tried = service.reload(self.run, self.pause);
                 let failed = tried.is_err();
                 off.extend(
@@ -671,19 +681,36 @@ impl Restart<'_> {
         off
     }
 
-    /// Reloads each sense that can't go on running. Those that surely can't don't wait for the rest.
+    /// Waits until the voice sense says no phone call is on. A call outlives the daemon and not its
+    /// sense, and one can have begun since the restart was asked for. A sense that says nothing for
+    /// as long as a daemon has to come back is taken to be on none.
+    fn call_ends(&self) {
+        let began = Instant::now();
+        let mut heard = began;
+        while heard.elapsed() < self.comes_back && began.elapsed() < LONGEST_CALL {
+            let now = (self.senses)().unwrap_or_default();
+            let mut all = now["senses"].as_array().into_iter().flatten();
+            let voice = all.find(|s| s["id"] == VOICE && s["connected"] == true);
+            if let Some(health) = voice.map(|s| &s["health"]).filter(|h| h.is_object()) {
+                if health["live"].as_u64().unwrap_or(0) == 0 {
+                    return;
+                }
+                heard = Instant::now();
+            }
+            std::thread::sleep(self.pause);
+        }
+    }
+
+    /// Reloads each sense that can't go on running. Those that surely can't don't wait for the
+    /// rest, and none waits for the voice sense, which may have a call to finish.
     fn reload_senses(&self) -> ExecResult {
         let all = launchd::senses(self.run, self.agents_dir, self.bundle);
         let here: Vec<String> = all.iter().map(|(id, _)| id.clone()).collect();
-        let (mut may, mut left) = (Vec::new(), Vec::new());
-        for (id, service) in all {
-            match unchanged(self.run, self.bundle, &id, &service) {
-                Some(code) => may.push((id, service, code)),
-                None => left.push((id, service)),
-            }
+        let (voice, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(id, _)| id == VOICE);
+        let (mut off, mut kept) = (Vec::new(), Vec::new());
+        for some in [others, voice] {
+            kept.extend(self.renew(some, &mut off));
         }
-        let mut off = self.reload_each(left);
-        let kept = self.keep(may, &mut off);
         if !off.is_empty() {
             return self.failed(off.join("; "), load_by_hand());
         }
@@ -716,6 +743,20 @@ impl Restart<'_> {
             )
         };
         self.outcome(OutcomeState::Done, summary)
+    }
+
+    /// Reloads those of `some` that can't go on running, and answers the rest. `off` gets why any
+    /// didn't load.
+    fn renew(&self, some: Vec<(String, Service)>, off: &mut Vec<String>) -> Vec<String> {
+        let (mut may, mut left) = (Vec::new(), Vec::new());
+        for (id, service) in some {
+            match unchanged(self.run, self.bundle, &id, &service) {
+                Some(code) => may.push((id, service, code)),
+                None => left.push((id, service)),
+            }
+        }
+        off.extend(self.reload_each(left));
+        self.keep(may, off)
     }
 
     fn log(&self, out: &ExecResult) {
@@ -1425,6 +1466,63 @@ mod tests {
             assert!(calls.contains(&bootout), "{calls:?}");
         }
         assert!(!calls.iter().any(|c| c.contains("bootout gui/501/bot.ouro")));
+    }
+
+    #[test]
+    fn the_voice_sense_reloads_last_and_only_once_its_call_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        for label in ["sense-voice", "sense-zulip"] {
+            let socket = format!("{BUNDLE}/state/sense.sock");
+            let args = [format!("/x/{label}"), "--sense-socket".into(), socket];
+            let text = json!({"Label": label, "ProgramArguments": args}).to_string();
+            std::fs::write(dir.path().join(format!("{label}.plist")), text).unwrap();
+        }
+        let mac = Mac::new(false);
+        mac.started.set(200);
+        let run = |program: &str, args: &[&str]| match program {
+            "plutil" => std::fs::read_to_string(args[4]).map_err(|e| e.to_string()),
+            _ => mac.run(program, args),
+        };
+        // Not back yet, back and not heard from, on a call, away in the middle of it, and done.
+        let voice = |connected: bool, health: Value| {
+            Some(json!({"senses": [{"id": "voice", "connected": connected, "health": health}]}))
+        };
+        let looks = RefCell::new(vec![
+            voice(true, json!({"live": 0})),
+            voice(true, json!({"live": 1})),
+            None,
+            voice(false, json!({"live": 0})),
+            voice(true, json!({"live": 1})),
+            voice(true, Value::Null),
+            None,
+        ]);
+        let senses = || {
+            let next = looks.borrow_mut().pop();
+            let call = next.as_ref().map_or("(back?)", |_| "(look)");
+            mac.calls.borrow_mut().push(format!("launchctl {call}"));
+            next.unwrap_or_else(|| voice(true, json!({"live": 0})))
+        };
+        let result = mac.with(|here| {
+            Restart {
+                run: &run,
+                agents_dir: dir.path(),
+                senses: &senses,
+                comes_back: Duration::from_secs(60),
+                ..*here
+            }
+            .reload(100)
+        });
+        assert_eq!(said(&result).0, "done");
+        assert!(looks.borrow().is_empty(), "{looks:?}");
+        let calls = mac.launchctl();
+        let at = |call: &str| calls.iter().position(|c| c == call).unwrap();
+        let (first, last) = (
+            at("(look)"),
+            calls.iter().rposition(|c| c == "(look)").unwrap(),
+        );
+        assert!(at("bootout gui/501/sense-zulip") < first, "{calls:?}");
+        let voice = at("bootout gui/501/sense-voice");
+        assert!(last < voice && voice < at("(back?)"), "{calls:?}");
     }
 
     /// Restarts beside sense-mail, whose installed code is `aa` and whose process is `age` old by

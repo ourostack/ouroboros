@@ -217,7 +217,7 @@ describe("vault unlock local stores", () => {
     const noSecretTool = vi.fn(() => missingCommand())
     expect(() => resolveVaultUnlockStore(config, { platform: "linux", store: "linux-secret-service", spawnSync: noSecretTool })).toThrow("requires the `secret-tool` command")
 
-    const status = getVaultUnlockStatus(config, { platform: "linux", spawnSync: noSecretTool })
+    const status = getVaultUnlockStatus(config, { platform: "linux", spawnSync: noSecretTool, readMachineIdentity: () => null })
     expect(status).toMatchObject({
       configured: false,
       stored: false,
@@ -355,12 +355,66 @@ describe("vault unlock local stores", () => {
     }))
   })
 
-  it("keeps auto strict when Linux Secret Service is unavailable and no plaintext fallback exists", () => {
+  it.each([
+    ["secret-tool isn't installed", () => missingCommand()],
+    ["secret-tool finds no D-Bus", (args: readonly string[]) => args[0] === "--version" ? ok() : fail("secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY")],
+    ["nothing provides the Secret Service", (args: readonly string[]) => args[0] === "--version" ? ok() : fail("secret-tool: The name org.freedesktop.secrets was not provided by any .service files")],
+  ])("seals the unlock to the machine on Linux when %s", (_what, answer) => {
+    emitTestEvent("vault unlock auto sealed")
+    const deps: VaultUnlockDeps = {
+      homeDir: tempHome(),
+      platform: "linux",
+      spawnSync: vi.fn((_command: string, args: readonly string[]) => answer(args)) as VaultUnlockDeps["spawnSync"],
+      readMachineIdentity: (source) => source === "machine-id" ? "made-up-machine" : null,
+    }
+    const store = storeVaultUnlockSecret(config, "local-unlock-material", deps)
+    expect(store).toMatchObject({ kind: "sealed-file", secure: false })
+    expect(fs.readFileSync(store.location, "utf8")).not.toContain("local-unlock-material")
+    expect(readVaultUnlockSecret(config, deps)).toMatchObject({ secret: "local-unlock-material", store })
+  })
+
+  it("reads the newest unlock on Linux when a keyring goes away and comes back", () => {
+    emitTestEvent("vault unlock newest wins")
+    let answers = true
+    let held = ""
+    const deps: VaultUnlockDeps = {
+      homeDir: tempHome(),
+      platform: "linux",
+      spawnSync: vi.fn((_command: string, args: readonly string[], options?: { input?: string }) => {
+        if (args[0] === "--version") return ok()
+        if (!answers) return fail("secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY")
+        if (args[0] === "store") held = options?.input ?? ""
+        return ok(held)
+      }) as VaultUnlockDeps["spawnSync"],
+      readMachineIdentity: () => "made-up-machine",
+    }
+    const save = (secret: string) => storeVaultUnlockSecret(config, secret, deps)
+    const read = () => readVaultUnlockSecret(config, deps).secret
+
+    save("first")
+    answers = false
+    const sealed = save("second")
+    answers = true
+    expect(read()).toBe("second")
+    save("third")
+    expect(fs.existsSync(sealed.location)).toBe(false)
+    expect(read()).toBe("third")
+  })
+
+  it("doesn't take a locked Linux keyring for a missing one", () => {
+    emitTestEvent("vault unlock auto locked keyring")
+    const spawnSync = vi.fn((_command: string, args: readonly string[]) => args[0] === "--version" ? ok() : fail("secret-tool: Cannot create an item in a locked collection")) as VaultUnlockDeps["spawnSync"]
+    expect(() => storeVaultUnlockSecret(config, "local-unlock-material", { homeDir: tempHome(), platform: "linux", spawnSync, readMachineIdentity: () => "made-up-machine" }))
+      .toThrow("in a locked collection")
+  })
+
+  it("keeps auto strict when a Linux machine has no Secret Service, no identity to seal to and no plaintext fallback", () => {
     emitTestEvent("vault unlock auto plaintext fallback missing")
     const homeDir = tempHome()
 
     expect(() => readVaultUnlockSecret(config, {
       homeDir,
+      readMachineIdentity: () => null,
       platform: "linux",
       spawnSync: vi.fn(() => missingCommand()) as VaultUnlockDeps["spawnSync"],
     })).toThrow("No supported secure local secret store was found")
@@ -384,7 +438,7 @@ describe("vault unlock local stores", () => {
     expect(resolveVaultUnlockStore(config, { homeDir, platform: "darwin", env: { OURO_VAULT_UNLOCK_STORE: "  " } }).kind).toBe("macos-keychain")
     expect(() => resolveVaultUnlockStore(config, { homeDir, platform: "linux", env: { OURO_VAULT_UNLOCK_STORE: "keyring" } }))
       .toThrow("OURO_VAULT_UNLOCK_STORE='keyring' is not a vault unlock store")
-    expect(() => resolveVaultUnlockStore(config, { homeDir, platform: "linux", spawnSync: spawn, env: {} }))
+    expect(() => resolveVaultUnlockStore(config, { homeDir, platform: "linux", spawnSync: spawn, env: {}, readMachineIdentity: () => null }))
       .toThrow("set OURO_VAULT_UNLOCK_STORE=plaintext-file for the ouro service and every ouro command")
   })
 
@@ -496,7 +550,7 @@ describe("vault unlock local stores", () => {
     const namelessConfig = { email: config.email, serverUrl: config.serverUrl }
     const noSecretTool = vi.fn(() => missingCommand())
 
-    expect(() => resolveVaultUnlockStore(namelessConfig, { platform: "linux", spawnSync: noSecretTool }))
+    expect(() => resolveVaultUnlockStore(namelessConfig, { platform: "linux", spawnSync: noSecretTool, readMachineIdentity: () => null }))
       .toThrow("Run `ouro vault unlock --store plaintext-file`")
 
     const missingMacos = vi.fn(() => noKeychainItem())

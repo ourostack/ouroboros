@@ -22,7 +22,7 @@ use ouro_providers::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 mod can_answer;
@@ -521,6 +521,16 @@ impl ModelExecutor for DeferredLaneExecutor {
             }
             _ => None,
         }
+    }
+
+    fn worth_asking(&self) -> bool {
+        let built = match self.built.try_lock() {
+            Ok(built) => built,
+            Err(TryLockError::Poisoned(built)) => built.into_inner(),
+            // Another turn is reading the credential, which can take long.
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        !(built.unread.as_ref()).is_some_and(|(at, ..)| at.elapsed() < LOOK_AGAIN)
     }
 
     fn cached_token_expiry_ms(&self) -> Option<u64> {

@@ -15,6 +15,7 @@ mod acp;
 mod auto_update;
 pub mod ax;
 mod backup_cli;
+pub mod bad_release;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
@@ -690,6 +691,10 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt(
                 "check",
                 "Look up a credential and its source without showing it or testing the provider",
+            ),
+            Flag::bool_opt(
+                "can-keep",
+                "Check that this machine can keep a credential, by storing and removing a made-up one. Needs no agent",
             ),
             Flag::bool_opt("delete", "Remove a local credential or a second Copilot sign-in, not a shared vault credential"),
             Flag::bool_opt(
@@ -2385,6 +2390,16 @@ fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
 
 type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
+/// Reads a daemon record only when it can be used to contact this bundle's daemon.
+fn contact_descriptor(root: &Path) -> Option<ouro_daemon::DaemonDescriptor> {
+    let desc = read_descriptor(root)?;
+    #[cfg(windows)]
+    if !desc.may_contact(root) {
+        return None;
+    }
+    Some(desc)
+}
+
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
     Live(Box<ouro_daemon::DaemonDescriptor>, ControlClient),
@@ -2407,11 +2422,7 @@ impl Reached {
     /// Other callers treat it like any daemon that still runs but can't take their request.
     fn probe(root: &Path, wait: Duration) -> Result<Self, Box<ouro_daemon::DaemonDescriptor>> {
         loop {
-            let Some(desc) = read_descriptor(root) else {
-                return Ok(Self::Gone);
-            };
-            #[cfg(windows)]
-            if !desc.may_contact(root) {
+            let Some(desc) = contact_descriptor(root) else {
                 return Ok(Self::Gone);
             };
             let client = ControlClient::from_descriptor(&desc);
@@ -4218,7 +4229,7 @@ impl ToldDaemon {
             said: String::new(),
             restart: Vec::new(),
         };
-        let Some(desc) = read_descriptor(root) else {
+        let Some(desc) = contact_descriptor(root) else {
             return not_running;
         };
         match ControlClient::from_descriptor(&desc).reload_credential(provider) {
@@ -4386,7 +4397,20 @@ fn auth_from_vault(
         }
     };
     let told = ToldDaemon::tell(root, provider);
+    let unasked = creds.vault_instead().iter().any(|v| v.provider == provider);
     let took = match source {
+        // Keeping it here was tried.
+        CredentialSource::Vault
+            if unasked && (replace || !ouro_vault::takes_api_key(provider)) =>
+        {
+            format!(
+                "is read from the agent's vault here, because the keyring couldn't be asked and the credential couldn't be kept in a sealed file either; if the keyring holds an older one, the agent uses that once it can be asked, and {} lets this machine keep the vault's",
+                doctor_report::KEEPS_ONE
+            )
+        }
+        CredentialSource::Vault if unasked => {
+            "is read from the agent's vault here, because the keyring couldn't be asked; if the keyring holds one, a running agent may use that instead, and `--replace` makes it use the vault's".to_string()
+        }
         CredentialSource::Vault => "is read from the agent's vault on this machine".to_string(),
         kept => format!(
             "came from the agent's vault and is kept in {}",
@@ -4420,6 +4444,38 @@ fn named(provider: &str) -> &str {
     match provider {
         SECOND_COPILOT => "github-copilot --second",
         provider => provider,
+    }
+}
+
+fn auth_can_keep(keychain: &dyn ouro_daemon::KeychainBackend) -> ExecResult {
+    match ouro_daemon::credentials::can_keep(keychain) {
+        Ok(place) => {
+            let said = format!(
+                "This machine can keep a credential ({}).",
+                place_in_words(place)
+            );
+            let mut out = OutcomeBuilder::done("auth", said.clone());
+            out.data = Some(json!({"can_keep": true, "source": place.as_str()}));
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text: said,
+            }
+        }
+        Err(why) => auth_refused(
+            format!("this machine can't keep a credential: {why}"),
+            "fix what that says, then run this again".into(),
+            "human-required",
+        ),
+    }
+}
+
+/// A place a credential was stored, as a person reads it.
+fn place_in_words(place: CredentialSource) -> &'static str {
+    match place {
+        CredentialSource::SealedFile => {
+            "a file sealed to this machine and user, because no keyring took it"
+        }
+        place => place.as_str(),
     }
 }
 
@@ -4497,27 +4553,43 @@ fn run_auth(
                 );
             }
         }
-        let refused = creds.delete(provider).err();
-        if provider == SECOND_COPILOT {
-            let kept = creds.status(provider, false).configured;
-            let why = refused
-                .map(|e| e.to_string())
-                .or_else(|| kept.then(|| "the keychain didn't remove it".into()));
-            if let Some(e) = why {
-                return auth_refused(
-                    format!("the second Copilot sign-in is still stored: {e}"),
-                    format!(
-                        "fix what that says (a locked vault opens with `ouro vault unlock --agent {}`), then run this again",
-                        memory_cli::shell_word(agent)
-                    ),
-                    "agent-runnable",
-                );
+        let deleted = creds.delete(provider);
+        // The second sign-in leaves the vault first, so nothing else was touched when that fails.
+        let in_vault = provider == SECOND_COPILOT
+            && matches!(
+                &deleted,
+                Err(CredentialError::Backend {
+                    backend: "vaultwarden",
+                    ..
+                })
+            );
+        // Only this sign-in is looked up again: for any other, a lookup could restore the vault's copy.
+        let still = match &deleted {
+            Err(e) if in_vault => Some(e.to_string()),
+            Ok(()) if provider == SECOND_COPILOT && creds.status(provider, false).configured => {
+                Some("the keychain didn't remove it".into())
             }
-        } else if let Some(e) = refused {
+            _ => None,
+        };
+        if let Some(e) = still {
             return auth_refused(
-                format!("the credential for `{provider}` wasn't removed: {e}"),
-                "fix what that says (a locked keychain has to be unlocked), then run this again"
-                    .into(),
+                format!("the second Copilot sign-in is still stored: {e}"),
+                format!(
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {}`), then run this again",
+                    memory_cli::shell_word(agent)
+                ),
+                "agent-runnable",
+            );
+        }
+        if let Err(e) = &deleted {
+            // Part of it may be gone, so a running daemon looks again.
+            let told = ToldDaemon::tell(root, provider);
+            return auth_refused(
+                format!(
+                    "the credential for `{named}` may still be on this machine: {e}.{unchecked}{}",
+                    told.said
+                ),
+                "fix what that says and run this again, unless it says nothing is left".into(),
                 "agent-runnable",
             );
         }
@@ -4615,7 +4687,7 @@ fn run_auth(
                     "auth",
                     format!(
                         "Stored credential for `{provider}` in {}{said}.{}",
-                        source.as_str(),
+                        place_in_words(source),
                         told.said
                     ),
                 );
@@ -4644,7 +4716,7 @@ fn run_auth(
                 ExecResult::Outcome {
                     text: format!(
                         "auth {provider}: stored in {}{said}{}",
-                        source.as_str(),
+                        place_in_words(source),
                         after(&told.said)
                     ),
                     outcome: Box::new(out),
@@ -4689,13 +4761,49 @@ fn run_auth(
 
     // Default or --check: inspect status without revealing any secret value.
     let status = creds.status(provider, allow_env);
-    let lookup = match status.source {
-        Some(source) => format!("credential found (source: {})", source.as_str()),
+    // A running agent looked from its own place and time, so only it knows which one it uses.
+    let reached = Reached::look(root, ControlClient::DEFAULT_READ_TIMEOUT);
+    let runs = !matches!(reached, Reached::Gone);
+    let live = reached.live().and_then(|(_, c)| live_status(&c).ok());
+    let agents = live.as_ref().and_then(|live| {
+        let mut all = doctor_report::agents_vault_instead(live).into_iter();
+        all.find(|v| v.provider == provider)
+    });
+    let instead = match (&agents, &status.vault_instead) {
+        (Some(v), _) => format!(
+            " The running agent uses the vault's, because this machine's own couldn't be read when it looked ({}), and may be newer: {}.",
+            v.why,
+            doctor_report::vault_instead_repair(root, v)
+        ),
+        (None, Some(v)) if runs => format!(
+            " This command couldn't read this machine's own ({}), so it shows the vault's. The running agent {}.",
+            v.why,
+            match live {
+                Some(_) => "doesn't say it uses the vault's instead",
+                None => "didn't answer when asked which one it uses",
+            }
+        ),
+        (None, Some(v)) => format!(
+            " This machine's own couldn't be read ({}), and may be newer: {}.",
+            v.why,
+            doctor_report::vault_instead_repair(root, v)
+        ),
+        (None, None) => String::new(),
+    };
+    let lookup = match (status.source, &status.problem) {
+        (Some(source), _) => format!("credential found (source: {})", source.as_str()),
+        (None, Some(why)) => {
+            format!("credential lookup inconclusive, because it can't be read: {why}")
+        }
         // An absent credential and an unreadable store both give no source.
-        None => "credential lookup inconclusive".into(),
+        (None, None) => "credential lookup inconclusive".into(),
     };
     let how = format!("{lookup}; provider not tested");
-    let text = format!("auth {provider}: {how}");
+    let text = if instead.is_empty() {
+        format!("auth {provider}: {how}")
+    } else {
+        format!("auth {provider}: {how}.{}", instead.trim_end_matches('.'))
+    };
     let mut out = OutcomeBuilder::done("auth", &text);
     out.postcondition = Postcondition {
         checked: status.configured,
@@ -4709,6 +4817,9 @@ fn run_auth(
     });
     let mut data = json!(status);
     data["provider_tested"] = json!(false);
+    if let Some(agents) = agents {
+        data["agent_vault_instead"] = json!(agents);
+    }
     out.data = Some(data);
     let bundle = ouro_core::ouro_cli::shell_word(&root.to_string_lossy());
     out.next = if status.configured {
@@ -4868,6 +4979,17 @@ fn restart_in(
             continue;
         }
         let agent = status["agent"].as_str().unwrap_or_default();
+        // Another restart would stop the new daemon and have the same call to wait for.
+        if behind == ["sense-voice"]
+            && doctor_build::on_a_call(&status)
+            && launchd::restarting(&launchd::system, agent)
+        {
+            text.push_str(&format!(
+                ". {agent} is on a phone call, and its voice sense moves to this build when that ends"
+            ));
+            receipts.push(json!({"agent": agent, "behind": behind, "restart_submitted": false}));
+            continue;
+        }
         let command = format!(
             "{TOOL_NAME} restart --agent {}",
             memory_cli::shell_word(agent)
@@ -5551,6 +5673,8 @@ fn execute(
             repo: repo.to_string(),
             requested_version,
             check_only: has(p, "check"),
+            older: false,
+            failed: Vec::new(),
             install_dir: flag(p, "install-dir").map(PathBuf::from),
             target,
         };
@@ -5586,6 +5710,8 @@ fn execute(
                         rep.current_version, rep.latest_version, rep.sha256
                     )
                 };
+                let text = text
+                    + &bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -5626,6 +5752,7 @@ fn execute(
                         update_command(p, Some(&rep.latest_version))
                     )
                 };
+                text += &bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -5657,6 +5784,7 @@ fn execute(
                     ins.installed_binaries.len(),
                     ins.sha256
                 );
+                text += &bad_release::say(&ins.marked, &ins.current_version, &ins.latest_version);
                 text.push_str(&previous::hold_says(&ins.held));
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
@@ -5727,7 +5855,7 @@ fn execute(
                     text,
                 }
             }
-            Err(problem) => {
+            Err(problem) | Ok(updater::UpdateResult::NoneGood { why: problem, .. }) => {
                 let limited = problem.starts_with(updater::RATE_LIMITED);
                 let code = if limited {
                     "rate_limited"
@@ -5748,6 +5876,9 @@ fn execute(
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
+                } else if problem.contains("is marked bad") {
+                    "wait for the next release, or name one to install it anyway with `--version <tag>`"
+                        .into()
                 } else if problem.contains("unverified") {
                     format!("run `{check} --check --json` and review the explicit install command")
                 } else {
@@ -5877,6 +6008,28 @@ fn execute(
     // It makes its own agent, and must never be handed a real one.
     if p.command == time_turns::COMMAND {
         return Ok(time_turns::command(p));
+    }
+    // Asked before an agent is made, so there is no bundle yet.
+    if p.command == "auth" && has(p, "can-keep") {
+        if let Some(other) = [
+            "check",
+            "delete",
+            "from-vault",
+            "credential-stdin",
+            "credential-file",
+        ]
+        .into_iter()
+        .find(|other| has(p, other) || flag(p, other).is_some())
+        {
+            return Ok(auth_refused(
+                format!(
+                    "`--can-keep` only asks about this machine, and `--{other}` does something with a credential"
+                ),
+                "pass one of them".into(),
+                "agent-runnable",
+            ));
+        }
+        return Ok(auth_can_keep(&ouro_daemon::OsKeychain));
     }
 
     let bundle_dir = match resolve_bundle_dir(p) {
@@ -6177,6 +6330,13 @@ fn execute_for_bundle(
                         } else {
                             format!("  see what is wrong: `{TOOL_NAME} doctor`")
                         });
+                    }
+                    let update = (cfg!(target_os = "macos") && daemon.bundle().agent.auto_update)
+                        .then(|| auto_update::read_state(user_home_dir().as_deref()))
+                        .and_then(|state| auto_update::no_answer(&state));
+                    if let Some(says) = update {
+                        lines.push(format!("  update: {says}"));
+                        data["update_check_failed"] = json!(says);
                     }
                     if live {
                         if let Some(files) = data["process_files"].as_object() {
@@ -8493,11 +8653,11 @@ fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
     let Some(root) = p.bundle.get() else {
         return;
     };
-    let Some(desc) = read_descriptor(root) else {
+    let Some(desc) = contact_descriptor(root) else {
         return;
     };
     #[cfg(windows)]
-    if !desc.may_contact(root) || (p.command == "down" && !desc.belongs_to_bundle(root)) {
+    if p.command == "down" && !desc.belongs_to_bundle(root) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
@@ -8539,6 +8699,45 @@ pub(crate) mod tests {
             matches!(reader.ended(), Some(early_end::Ended::Because(error)) if error.problem == why)
         );
         assert!(root.join("state/daemon.start-failed.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copied_daemon_record_is_not_used_for_credential_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("original.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "keeper",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let server = ouro_daemon::ControlServer::start(
+            daemon,
+            Arc::new(ouro_daemon::SyntheticModel),
+            None,
+            ouro_daemon::ControlConfig::default(),
+        )
+        .unwrap();
+        let copy = dir.path().join("copy.ouro");
+        std::fs::create_dir_all(copy.join("state")).unwrap();
+        std::fs::copy(
+            root.join("state/daemon.json"),
+            copy.join("state/daemon.json"),
+        )
+        .unwrap();
+        assert!(contact_descriptor(&root).is_some());
+        assert!(contact_descriptor(&copy).is_none());
+        assert_eq!(ToldDaemon::tell(&copy, "anthropic").state, "not-running");
+        assert_eq!(restart_cli::turns_running(&copy), Some(0));
+        drop(server);
     }
 
     #[test]
@@ -8765,6 +8964,126 @@ pub(crate) mod tests {
         assert_eq!(retained.secret.as_str(), "dummy-local");
         let alone = auth(&creds, dir.path(), &["anthropic", "--replace"], "");
         assert!(alone["text"].as_str().unwrap().contains("--from-vault"));
+    }
+
+    #[test]
+    fn a_check_says_when_the_vaults_is_used_because_this_machines_cant_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let from_vault = |_: &str| Ok(Some(Zeroizing::new("dummy-vault".to_string())));
+        let shut = || {
+            keychain_only()
+                .with_keychain(Arc::new(Shut))
+                .with_provider_vault(Arc::new(from_vault))
+        };
+        let open = || {
+            let creds = keychain_only();
+            creds.store("anthropic", "dummy-here").unwrap();
+            creds.with_provider_vault(Arc::new(from_vault))
+        };
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "ada", "outward": lane, "inner": lane});
+        let bundle = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+            root
+        };
+        let check = |creds, root: &Path| {
+            let said = auth(&creds, root, &["anthropic", "--check"], "");
+            assert_eq!(said["exit"], EXIT_DONE);
+            assert!(!said.to_string().contains("dummy-"), "{said}");
+            said
+        };
+        let advice = "--from-vault --replace";
+
+        let said = check(shut(), &bundle("stopped.ouro"));
+        assert_eq!(said["data"]["source"], "vault");
+        assert_eq!(said["data"]["vault_instead"]["why"], "fixture is shut");
+        let text = said["text"].as_str().unwrap();
+        for part in ["fixture is shut", "may be newer", advice] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let quiet = check(open(), &bundle("stopped.ouro"));
+        assert!(quiet["data"].get("vault_instead").is_none(), "{quiet}");
+        assert!(
+            !quiet["text"].as_str().unwrap().contains("vault"),
+            "{quiet}"
+        );
+
+        // Which one a running agent uses is the agent's to say, whatever this shell can read.
+        for (agents, shell, uses_vaults) in [(shut(), open(), true), (open(), shut(), false)] {
+            let root = bundle(&format!("{uses_vaults}.ouro"));
+            agents
+                .resolve("anthropic", &CredentialLookup::default())
+                .unwrap();
+            let daemon = Daemon::open(&root)
+                .unwrap()
+                .with_credentials(Arc::new(agents));
+            let daemon = Arc::new(daemon);
+            let config = ControlConfig::default();
+            let _server =
+                ControlServer::start(daemon, Arc::new(SyntheticModel), None, config).unwrap();
+            let said = check(shell, &root);
+            let text = said["text"].as_str().unwrap();
+            assert_eq!(text.contains(advice), uses_vaults, "{text}");
+            assert_eq!(text.contains("running agent uses the vault's"), uses_vaults);
+            let agents = said["data"].get("agent_vault_instead");
+            assert_eq!(agents.is_some(), uses_vaults, "{said}");
+
+            let live = live_status_for(&root).status.unwrap();
+            let own = bundle(&format!("{uses_vaults}-doctor.ouro"));
+            let other = if uses_vaults { open() } else { shut() };
+            other
+                .resolve("anthropic", &CredentialLookup::default())
+                .unwrap();
+            let doctor = Daemon::open(&own)
+                .unwrap()
+                .with_credentials(Arc::new(other));
+            let found = |live| doctor_report::vault_instead_findings(&doctor, live).len();
+            assert_eq!(found(Some(&live)), usize::from(uses_vaults));
+            assert_eq!(found(None), usize::from(!uses_vaults));
+        }
+
+        // One that runs and doesn't answer may be on a newer credential than the vault's.
+        let root = bundle("silent.ouro");
+        let unread = shut();
+        unread
+            .resolve("anthropic", &CredentialLookup::default())
+            .unwrap();
+        let doctor = Daemon::open(&root)
+            .unwrap()
+            .with_credentials(Arc::new(unread));
+        assert_eq!(
+            doctor_report::vault_instead_findings(&doctor, None).len(),
+            1
+        );
+        let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let desc = json!({"pid": std::process::id(), "token": "t", "agent": "ada",
+            "addr": hangs_up.local_addr().unwrap().to_string(), "started_at_ms": 1});
+        std::thread::spawn(move || hangs_up.incoming().for_each(drop));
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+        let said = check(shut(), &root);
+        let text = said["text"].as_str().unwrap();
+        assert!(text.contains("didn't answer"), "{text}");
+        assert!(!text.contains(advice), "{text}");
+        assert!(doctor_report::vault_instead_findings(&doctor, None).is_empty());
+    }
+
+    struct Shut;
+    impl ouro_daemon::KeychainBackend for Shut {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Err("fixture is shut".into())
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("fixture is shut".into())
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("fixture is shut".into())
+        }
+        fn backend_name(&self) -> &'static str {
+            "shut"
+        }
     }
 
     #[test]
@@ -9340,6 +9659,61 @@ pub(crate) mod tests {
         let refused = auth(&creds, dir.path(), &["anthropic", "--second"], "");
         let problem = refused["error"]["problem"].as_str().unwrap();
         assert!(problem.contains("only github-copilot"), "{problem}");
+    }
+
+    /// Keeps what it is given, and can't be asked to remove it.
+    struct WontDelete(ouro_daemon::MemoryKeychain);
+
+    impl ouro_daemon::KeychainBackend for WontDelete {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            self.0.get(service, account)
+        }
+
+        fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+            self.0.set(service, account, secret)
+        }
+
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("the keyring didn't answer".into())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "wont-delete"
+        }
+    }
+
+    #[test]
+    fn a_second_sign_in_gone_from_the_vault_is_not_called_still_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let removed = Arc::clone(&gone);
+        let creds =
+            CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
+                .with_keychain(Arc::new(WontDelete(ouro_daemon::MemoryKeychain::new())))
+                .with_provider_vault_save(Arc::new(move |_: &str, secret: Option<&str>| {
+                    removed.store(secret.is_none(), std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }));
+        let args = ["github-copilot", "--second", "--delete"];
+        let out = auth(&creds, dir.path(), &args, "");
+        let problem = out["error"]["problem"].as_str().unwrap();
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            problem.contains("`github-copilot --second` may still be on this machine")
+                && problem.contains("the keyring didn't answer"),
+            "{problem}"
+        );
+
+        let creds = keychain_only()
+            .with_keychain(Arc::new(WontDelete(ouro_daemon::MemoryKeychain::new())))
+            .with_provider_vault(Arc::new(|_: &str| Err("fixture refusal".into())));
+        let out = auth(&creds, dir.path(), &["anthropic", "--delete"], "");
+        let problem = out["error"]["problem"].as_str().unwrap();
+        assert!(problem.contains("the keyring didn't answer"), "{problem}");
+        assert!(
+            problem.contains("Couldn't check the agent's vault"),
+            "{problem}"
+        );
     }
 
     #[test]

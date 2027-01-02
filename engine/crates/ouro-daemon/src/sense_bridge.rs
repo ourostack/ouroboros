@@ -15,21 +15,24 @@
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::contacts::{PATIENCE, SavedPeople};
 use crate::hands::outbound_record::{Sent, sent_text};
+use crate::heart::hand_off;
 use crate::proprioception::receipts;
 use crate::recent_exchange::calls_of;
 use crate::{Daemon, TurnRequest};
+use ouro_core::policy::ApprovalStore;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
+use ouro_sense_host::control::{WaitWord, wait_word};
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
-use ouro_sense_host::identity::GroupChat;
+use ouro_sense_host::identity::{BoundSender, GroupChat};
 pub use ouro_sense_host::media::{MediaPolicy, brings_files};
 pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, Omission, OmissionBatcher, ReplyTo,
     ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced, Wrote,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
@@ -594,6 +597,47 @@ impl TurnRunner for DaemonTurnRunner {
         }
     }
 
+    fn hears(&self, session: &str, text: &str, from: &BoundSender, at: Hears) {
+        let me = &self.daemon.bundle().agent.name;
+        let Some(word) = wait_word(text, me) else {
+            return;
+        };
+        // An answer to what was asked says nothing about the jobs.
+        if at.answers && word == WaitWord::GoOn {
+            return;
+        }
+        let asker = match at.in_group {
+            false => None,
+            // There, people also say it to each other, and about what one of them asked for.
+            true if !at.to_me && wait_word(text, "").is_some() => return,
+            true => match from.friend_id.as_deref() {
+                Some(friend) => Some(friend),
+                None => return,
+            },
+        };
+        let Ok(arc) = self.daemon.arc_store() else {
+            return;
+        };
+        let session = self.daemon.canonical_session(session);
+        let now_ms = self.daemon.clock().now_ms();
+        let chat = (&*session, from.effective);
+        let jobs = hand_off::heard_word(&arc, chat, asker, (word, text, at.seq), now_ms);
+        self.daemon.telemetry_sink().emit(
+            TelemetryEvent::new("daemon", "jobs_told_to_wait_or_go_on", Level::Info, now_ms)
+                .attr("waits", word == WaitWord::Wait)
+                .attr("jobs", jobs),
+        );
+    }
+
+    fn hears_yes(&self, checkpoint_id: &str, seq: u64) {
+        if let Ok(arc) = self.daemon.arc_store()
+            && let Ok(Some(asked)) = arc.get(checkpoint_id)
+        {
+            let now_ms = self.daemon.clock().now_ms();
+            hand_off::heard_yes(&arc, &asked.session_id, seq, now_ms);
+        }
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         if let Err(error) = self
@@ -616,6 +660,11 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn wait_ready(&self) -> bool {
         self.daemon.wait_for_model(self.lane, self.model.as_ref())
+    }
+
+    fn is_ready(&self) -> bool {
+        let model = self.model.as_ref();
+        model.stopped() || self.daemon.worth_asking(self.lane, model)
     }
 
     fn abandon(&self, session: &str) {
@@ -960,6 +1009,14 @@ fn default_transport(sense_id: &str) -> &str {
         "voice" => "voice_pstn",
         other => other,
     }
+}
+
+/// The transport that begins the names of `sense_id`'s chats.
+pub(crate) fn transport_in(bundle_root: &Path, sense_id: &str) -> String {
+    let agent = std::fs::read(bundle_root.join("agent.json")).unwrap_or_default();
+    let agent: Value = serde_json::from_slice(&agent).unwrap_or_default();
+    let set = agent["senses"][sense_id]["transport"].as_str();
+    set.unwrap_or_else(|| default_transport(sense_id)).into()
 }
 
 /// Default Unix domain socket path for out-of-process sense plugins (`<bundle>/state/sense.sock`).

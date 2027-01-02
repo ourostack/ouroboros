@@ -1,11 +1,13 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::{MockHost, PATIENCE};
-use ouro_sense_sdk::{Frame, Limits, MemorySink, NullSink, method};
+use ouro_sense_sdk::{
+    Frame, Limits, MemorySink, NullSink, OutboundKind, OutboundParams, RpcError, code, method,
+};
 use rsa::pkcs8::DecodePublicKey;
 use sense_mail::adapters::{
-    HeyAdapter, ImapAdapter, ImapConfig, ImapStream, MailAdapter, WorkSubstrateAdapter,
-    WorkSubstrateConfig,
+    HeyAdapter, ImapAdapter, ImapConfig, ImapStream, MailAdapter, MailOutboundRequest, MailPoll,
+    WorkSubstrateAdapter, WorkSubstrateConfig,
 };
 use sense_mail::contract::{
     EncryptedPayload, EnvelopeAlgorithm, InboundMailInput, InboundMailOutcome,
@@ -840,19 +842,19 @@ fn work_substrate_send_outbound_classifies_http_errors_and_surfaces_detail() {
         (
             500,
             r#"{"ok":false,"error":"Cloudflare Email Sending failed: upstream error"}"#.to_string(),
-            code::RETRYABLE,
+            code::UNCONFIRMED,
             "work-substrate send HTTP 500: Cloudflare Email Sending failed: upstream error",
         ),
         (
             501,
             r#"{"ok":false,"error":"outbound mail sender is not configured"}"#.to_string(),
-            code::RETRYABLE,
+            code::UNCONFIRMED,
             "work-substrate send HTTP 501: outbound mail sender is not configured",
         ),
         (
             502,
             "<html>Bad Gateway</html>".to_string(),
-            code::RETRYABLE,
+            code::UNCONFIRMED,
             "work-substrate send HTTP 502",
         ),
     ];
@@ -888,7 +890,11 @@ fn work_substrate_send_outbound_classifies_http_errors_and_surfaces_detail() {
     .unwrap();
     let err = adapter.send_outbound(&sample_req).unwrap_err();
     assert_eq!(err.code, ouro_sense_sdk::code::RETRYABLE);
-    assert_eq!(err.message, "work-substrate send failed");
+    assert!(
+        err.message.starts_with("work-substrate send failed: "),
+        "{err:?}"
+    );
+    assert_eq!(err.data, Some(json!({"may_have_arrived": false})));
 }
 
 #[test]
@@ -1152,4 +1158,515 @@ fn one_senders_waiting_mail_is_read_a_part_at_a_time() {
     let hey = HeyAdapter::new("hey", "ari@example.com");
     let hey = hey.waiting_from("bo@example.com", None).unwrap_err();
     assert!(hey.message.contains("only a hosted mailbox"), "{hey:?}");
+}
+
+struct HeyStandIn {
+    sent: Arc<std::sync::Mutex<Vec<String>>>,
+    fail_after_send: bool,
+}
+
+struct TerminalOnceAdapter {
+    calls: Arc<std::sync::Mutex<usize>>,
+}
+
+impl MailAdapter for TerminalOnceAdapter {
+    fn name(&self) -> &'static str {
+        "terminal-once"
+    }
+
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        Ok(MailPoll::default())
+    }
+
+    fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            Err(RpcError::new(
+                code::TERMINAL,
+                "recipient refused the message",
+            ))
+        } else {
+            Ok(format!("sent:{}", req.idempotency_key))
+        }
+    }
+}
+
+impl MailAdapter for HeyStandIn {
+    fn name(&self) -> &'static str {
+        "hey-stand-in"
+    }
+
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        Ok(MailPoll::default())
+    }
+
+    fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
+        self.sent.lock().unwrap().push(req.idempotency_key.clone());
+        if self.fail_after_send {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "the stand-in delivered the message but lost its confirmation",
+            ));
+        }
+        Ok(format!("hey-sent:{}", req.idempotency_key))
+    }
+}
+
+fn mail_outbound(host: &MockHost, key: &str) -> OutboundParams {
+    OutboundParams {
+        meta: host.meta(),
+        idempotency_key: key.into(),
+        transport: "mail".into(),
+        conversation_id: "friend@example.com".into(),
+        thread_id: None,
+        in_reply_to: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Hello from the stand-in".into(),
+        composed_ui: None,
+        attachments: vec![],
+    }
+}
+
+fn start_mail_with_receipt_path(
+    receipt_path: &std::path::Path,
+    connector: impl ouro_sense_sdk::transport::Connector + 'static,
+    adapter: Arc<dyn MailAdapter>,
+) -> MailSense {
+    let (_, pub_pem, _) = generate_rsa_keypair("receipt-test").unwrap();
+    let cfg = MailSenseConfig {
+        resolved_mailbox: sample_mailbox("k1", &pub_pem),
+        private_keys: BTreeMap::new(),
+        autonomy_policy: Some(MailAutonomyPolicy {
+            schema_version: 1,
+            policy_id: "p-receipt".into(),
+            agent_id: "assistant".into(),
+            mailbox_address: "assistant@ouro.bot".into(),
+            enabled: true,
+            kill_switch: false,
+            allowed_recipients: vec!["friend@example.com".into()],
+            allowed_domains: vec![],
+            max_recipients_per_message: 1,
+            rate_limit: MailAutonomyRateLimit {
+                max_sends: 5,
+                window_ms: 60_000,
+            },
+        }),
+        poll_interval: Duration::ZERO,
+        embedded_smtp_enabled: false,
+        threads_file: Some(receipt_path.to_path_buf()),
+    };
+    MailSense::start(
+        cfg,
+        "tok-mail-receipt",
+        Arc::new(connector),
+        adapter,
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+fn send_mail(host: &MockHost, id: u64, key: &str) -> Result<serde_json::Value, RpcError> {
+    assert!(host.push(method::OUTBOUND, &mail_outbound(host, key), Some(id)));
+    loop {
+        match host.recv(Duration::from_secs(3)) {
+            Some(Frame::Response { id: got, outcome }) if got == id => return outcome,
+            Some(_) => {}
+            None => panic!("the mail sense gave no outbound response"),
+        }
+    }
+}
+
+#[test]
+fn a_receipt_survives_a_restart_when_the_host_loses_the_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt_path = dir.path().join("threads.json");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(HeyStandIn {
+        sent: sent.clone(),
+        fail_after_send: false,
+    });
+
+    let (first_host, first_connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipt_path, first_connector, adapter.clone());
+    assert!(first.client().wait_connected(Duration::from_secs(3)));
+    // The external send completes, but its reply is discarded to model a lost confirmation.
+    assert!(send_mail(&first_host, 81, "lost-confirmation").is_ok());
+    first.stop();
+
+    let (second_host, second_connector) =
+        MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipt_path, second_connector, adapter);
+    assert!(second.client().wait_connected(Duration::from_secs(3)));
+    let replay = send_mail(&second_host, 82, "lost-confirmation").unwrap();
+    assert_eq!(replay["external_message_id"], "hey-sent:lost-confirmation");
+    assert_eq!(sent.lock().unwrap().as_slice(), ["lost-confirmation"]);
+    second.stop();
+}
+
+#[test]
+fn an_unconfirmed_hey_send_is_not_retried_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt_path = dir.path().join("threads.json");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(HeyStandIn {
+        sent: sent.clone(),
+        fail_after_send: true,
+    });
+
+    let (first_host, first_connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipt_path, first_connector, adapter.clone());
+    assert!(first.client().wait_connected(Duration::from_secs(3)));
+    let first_error = send_mail(&first_host, 83, "uncertain-send").unwrap_err();
+    assert_eq!(first_error.code, code::UNCONFIRMED);
+    assert!(first_error.message.contains("Do not resend"));
+    first.stop();
+
+    let (second_host, second_connector) =
+        MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipt_path, second_connector, adapter);
+    assert!(second.client().wait_connected(Duration::from_secs(3)));
+    let replay_error = send_mail(&second_host, 84, "uncertain-send").unwrap_err();
+    assert_eq!(replay_error.code, code::UNCONFIRMED);
+    assert!(replay_error.message.contains("Do not resend"));
+    assert_eq!(sent.lock().unwrap().as_slice(), ["uncertain-send"]);
+    second.stop();
+}
+
+#[test]
+fn a_definitive_mail_refusal_does_not_poison_the_idempotency_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt_path = dir.path().join("threads.json");
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let adapter = Arc::new(TerminalOnceAdapter {
+        calls: calls.clone(),
+    });
+
+    let (first_host, first_connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipt_path, first_connector, adapter.clone());
+    assert!(first.client().wait_connected(Duration::from_secs(3)));
+    let refused = send_mail(&first_host, 85, "definitive-refusal").unwrap_err();
+    assert_eq!(refused.code, code::TERMINAL);
+    first.stop();
+
+    let (second_host, second_connector) =
+        MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipt_path, second_connector, adapter);
+    assert!(second.client().wait_connected(Duration::from_secs(3)));
+    let receipt = send_mail(&second_host, 86, "definitive-refusal").unwrap();
+    assert_eq!(receipt["external_message_id"], "sent:definitive-refusal");
+    assert_eq!(*calls.lock().unwrap(), 2);
+    second.stop();
+}
+
+fn fake_hey(dir: &std::path::Path, confirmed: bool) -> std::path::PathBuf {
+    let log = dir.join("sent.txt");
+    let exit = if confirmed { 0 } else { 1 };
+    #[cfg(windows)]
+    let (name, script) = (
+        "hey-stand-in.cmd",
+        format!(
+            "@echo off\r\necho sent>>\"{}\"\r\nexit /b {exit}\r\n",
+            log.display()
+        ),
+    );
+    #[cfg(not(windows))]
+    let (name, script) = (
+        "hey-stand-in",
+        format!(
+            "#!/bin/sh\nprintf 'sent\\n' >> '{}'\nexit {exit}\n",
+            log.display().to_string().replace('\'', "'\\''")
+        ),
+    );
+    let binary = dir.join(name);
+    std::fs::write(&binary, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    binary
+}
+
+#[test]
+fn the_real_hey_adapter_preserves_confirmed_and_uncertain_sends_across_restart() {
+    for confirmed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_hey(dir.path(), confirmed);
+        let receipts = dir.path().join("threads.json");
+        let adapter = Arc::new(HeyAdapter::new(
+            binary.to_str().unwrap(),
+            "assistant@example.invalid",
+        ));
+        let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+        let first = start_mail_with_receipt_path(&receipts, connector, adapter.clone());
+        assert!(first.client().wait_connected(PATIENCE));
+        let result = send_mail(&host, 91, "real-hey-boundary");
+        if confirmed {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_eq!(result.unwrap_err().code, code::UNCONFIRMED);
+        }
+        first.stop();
+        let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+        let second = start_mail_with_receipt_path(&receipts, connector, adapter);
+        assert!(second.client().wait_connected(PATIENCE));
+        let result = send_mail(&host, 92, "real-hey-boundary");
+        if confirmed {
+            assert_eq!(
+                result.unwrap()["external_message_id"],
+                "hey-sent:real-hey-boundary"
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, code::UNCONFIRMED);
+            assert!(error.message.contains("Do not resend"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sent.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        second.stop();
+    }
+}
+
+#[test]
+fn a_hey_command_that_could_not_start_remains_safely_retryable_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("threads.json");
+    let absent = dir.path().join("absent-hey");
+    let adapter = Arc::new(HeyAdapter::new(
+        absent.to_str().unwrap(),
+        "assistant@example.invalid",
+    ));
+    let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipts, connector, adapter);
+    assert!(first.client().wait_connected(PATIENCE));
+    let error = send_mail(&host, 93, "not-started").unwrap_err();
+    assert_eq!(error.code, code::RETRYABLE);
+    assert_eq!(error.data, Some(json!({"may_have_arrived": false})));
+    first.stop();
+    let binary = fake_hey(dir.path(), true);
+    let adapter = Arc::new(HeyAdapter::new(
+        binary.to_str().unwrap(),
+        "assistant@example.invalid",
+    ));
+    let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipts, connector, adapter);
+    assert!(second.client().wait_connected(PATIENCE));
+    assert!(send_mail(&host, 94, "not-started").is_ok());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("sent.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    second.stop();
+}
+
+struct ExitAfterHey(HeyAdapter);
+
+impl MailAdapter for ExitAfterHey {
+    fn name(&self) -> &'static str {
+        "hey-crash-fixture"
+    }
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        Ok(MailPoll::default())
+    }
+    fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
+        self.0.send_outbound(req)?;
+        std::process::exit(0);
+    }
+}
+
+#[test]
+#[ignore = "subprocess fixture invoked by the restart test"]
+fn hey_crash_child() {
+    let dir = std::env::current_dir().unwrap();
+    #[cfg(windows)]
+    let binary = dir.join("hey-stand-in.cmd");
+    #[cfg(not(windows))]
+    let binary = dir.join("hey-stand-in");
+    let adapter = Arc::new(ExitAfterHey(HeyAdapter::new(
+        binary.to_str().unwrap(),
+        "assistant@example.invalid",
+    )));
+    let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let sense = start_mail_with_receipt_path(&dir.join("threads.json"), connector, adapter);
+    assert!(sense.client().wait_connected(PATIENCE));
+    let _ = send_mail(&host, 95, "crash-before-receipt");
+    panic!("the fixture did not exit at the crash boundary");
+}
+
+#[test]
+fn a_process_exit_after_hey_sends_but_before_saving_confirmation_cannot_duplicate_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = fake_hey(dir.path(), true);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mail::hey_crash_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(dir.path())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the owned crash fixture exceeded its deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+    let adapter = Arc::new(HeyAdapter::new(
+        binary.to_str().unwrap(),
+        "assistant@example.invalid",
+    ));
+    let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&dir.path().join("threads.json"), connector, adapter);
+    assert!(second.client().wait_connected(PATIENCE));
+    let error = send_mail(&host, 96, "crash-before-receipt").unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED);
+    assert!(error.message.contains("Do not resend"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("sent.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    second.stop();
+}
+
+fn receipt_handler(
+    path: Option<std::path::PathBuf>,
+    adapter: Arc<dyn MailAdapter>,
+) -> sense_mail::MailHandler {
+    let cfg = MailSenseConfig {
+        resolved_mailbox: sample_mailbox("unused", ""),
+        private_keys: BTreeMap::new(),
+        autonomy_policy: None,
+        poll_interval: Duration::ZERO,
+        embedded_smtp_enabled: false,
+        threads_file: path,
+    };
+    sense_mail::MailHandler::new(
+        adapter,
+        &cfg,
+        Arc::new(sense_mail::threads::ThreadBook::in_memory()),
+        Arc::new(sense_mail::sense::ShutdownSignal::default()),
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+#[test]
+fn confirmed_mail_is_not_forgotten_when_many_other_sends_complete() {
+    use ouro_sense_sdk::SenseHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("threads.json");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(HeyStandIn {
+        sent: sent.clone(),
+        fail_after_send: false,
+    });
+    let (host, _) = MockHost::new("tok", Limits::default(), true);
+    let first = receipt_handler(Some(path.clone()), adapter.clone());
+    first
+        .outbound(mail_outbound(&host, "lost-old-confirmation"))
+        .unwrap();
+    for n in 0..512 {
+        first
+            .outbound(mail_outbound(&host, &format!("other-{n}")))
+            .unwrap();
+    }
+    drop(first);
+    let second = receipt_handler(Some(path), adapter);
+    second
+        .outbound(mail_outbound(&host, "lost-old-confirmation"))
+        .unwrap();
+    assert_eq!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|key| *key == "lost-old-confirmation")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_nonpersistent_control_repeats_a_send_after_restart() {
+    use ouro_sense_sdk::SenseHandler;
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(HeyStandIn {
+        sent: sent.clone(),
+        fail_after_send: false,
+    });
+    let (host, _) = MockHost::new("tok", Limits::default(), true);
+    for _ in 0..2 {
+        receipt_handler(None, adapter.clone())
+            .outbound(mail_outbound(&host, "control"))
+            .unwrap();
+    }
+
+    assert_eq!(sent.lock().unwrap().as_slice(), ["control", "control"]);
+}
+
+#[test]
+fn definitely_unsent_hosted_mail_can_be_sent_after_restart() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let closed = near.local_addr().unwrap();
+    let config = |address| WorkSubstrateConfig {
+        base_url: format!("http://{address}"),
+        bearer_token: "synthetic-token".into(),
+        agent_id: "assistant".into(),
+        allow_loopback_http: true,
+        timeout: PATIENCE,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("threads.json");
+    let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(
+        &path,
+        connector,
+        Arc::new(WorkSubstrateAdapter::new(config(closed)).unwrap()),
+    );
+    assert!(first.client().wait_connected(PATIENCE));
+    assert_eq!(
+        send_mail(&host, 97, "closed-provider").unwrap_err().code,
+        code::RETRYABLE
+    );
+    first.stop();
+    let (address, received) = spawn_single_response_server(
+        "/v1/outbound/send",
+        202,
+        r#"{"messageId":"synthetic-sent"}"#.into(),
+    );
+    let (host, connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(
+        &path,
+        connector,
+        Arc::new(WorkSubstrateAdapter::new(config(address)).unwrap()),
+    );
+    assert!(second.client().wait_connected(PATIENCE));
+    assert_eq!(
+        send_mail(&host, 98, "closed-provider").unwrap()["external_message_id"],
+        "synthetic-sent"
+    );
+    received.recv_timeout(PATIENCE).unwrap();
+    second.stop();
 }

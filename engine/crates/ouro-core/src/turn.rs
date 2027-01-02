@@ -13,6 +13,7 @@ use crate::exec::{
     ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
     collect_response_streaming, offered_tools, random_hex,
 };
+use crate::going_on::{Heard, Running};
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
@@ -25,8 +26,11 @@ use crate::policy::{
     StoredApproval, validate_answer_against_checkpoint,
 };
 use crate::redact::SecretRedactor;
-use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use crate::waiting::{NOT_SENT, StillGoes, Wait, Waiting, go_ahead, is_rest, still_goes};
+use crate::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn, TurnScope};
+use crate::waiting::{
+    NOT_SENT, StillGoes, TOLD_ALREADY, Wait, Waiting, after_more, go_ahead, is_rest,
+    may_open_with_more, still_goes,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -70,6 +74,10 @@ const NOT_RUN_YET: &str = "this did not run yet, so you can read this first. Mak
 /// Result text for the calls made after a held one in the same step.
 const REMINDED_SKIP: &str =
     "the call before it was held for you to read something. Make this one again if it still fits";
+
+/// Result text for a call skipped because the daemon stops while the turn stands still.
+const HELD_SKIP: &str = "this did not run: they said to wait, and Ouro is stopping now. Call it again \
+    when you go on";
 
 /// Result text for a change skipped because the job was told something its turn hasn't read.
 const TOLD_SKIP: &str = "this did not run: something new came for this job, or it was cancelled. \
@@ -241,7 +249,15 @@ pub const STEP_END: &str = "\u{1e}";
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type OnCallEnd<'a> = &'a mut dyn FnMut(&ContentBlock);
-type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
+type News<'a> = &'a mut dyn FnMut(&[Message], &mut NewsStep) -> Result<Vec<String>, String>;
+
+/// What is arriving with this step, not what is still queued for the next one.
+pub struct NewsStep {
+    pub guided: bool,
+    pub tool_result: bool,
+    /// Advance only when showing a reading. It is committed with the news.
+    pub clock: Option<crate::TurnClock>,
+}
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -260,9 +276,6 @@ pub struct TurnObserver<'a> {
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
     pub news: Option<News<'a>>,
-    /// What its `turn_start` and `turn_end` records carry, for a host whose own records point to
-    /// them. `None` for a new one.
-    pub turn_id: Option<i64>,
 }
 
 impl TurnObserver<'_> {
@@ -834,20 +847,24 @@ pub fn new_turn_id() -> i64 {
     i64::from_ne_bytes(bytes)
 }
 
-// Pair overlapping turns without putting a session identifier in the diagnostic store.
-fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: Option<i64>) -> i64 {
-    let id = id.unwrap_or_else(new_turn_id);
+/// Begins the turn's records. It is the turn its host began on this thread for the same session,
+/// or a new one.
+fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> TurnScope {
+    let turn = Turn::current()
+        .filter(|turn| *turn.session == *cfg.session_id)
+        .unwrap_or_else(|| Turn::new(&cfg.session_id, deps.clock.now_ms()));
+    deps.cancel.set_turn_id(turn.id);
+    let scope = Turn::enter(Some(turn));
     deps.telemetry
-        .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
-    deps.cancel.set_turn_id(id);
+        .emit(event(deps, cfg, "turn_start", Level::Info).in_turn());
     deps.cancel.set_ready(true);
-    id
+    scope
 }
 
-fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: i64, failed: bool) {
+fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, failed: bool) {
     let level = if failed { Level::Warn } else { Level::Info };
     deps.telemetry
-        .emit(event(deps, cfg, "turn_end", level).attr("turn_id", id));
+        .emit(event(deps, cfg, "turn_end", level).in_turn());
 }
 
 /// Times one step: the model's reply, then the calls it asked for. It says so when dropped, which
@@ -1036,13 +1053,15 @@ pub fn run_turn_observed(
     user: Message,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    let trace = begin_turn_trace(deps, cfg, observer.turn_id);
+    let _turn = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
+    let turn_clock = user.turn_clock.clone();
     history.push(user);
     let mut usage = Usage::default();
     let mut no_commit: Option<OnHistoryCommit<'_>> = None;
     let mut dctx = DriveContext {
         turn_start,
+        turn_clock,
         prior_tool_effect: false,
         observer: &mut observer,
         commit_history: &mut no_commit,
@@ -1052,7 +1071,7 @@ pub fn run_turn_observed(
         suspended_successor_generation: None,
     };
     let outcome = drive(deps, cfg, history, &mut usage, &mut dctx);
-    end_turn_trace(deps, cfg, trace, outcome.is_err());
+    end_turn_trace(deps, cfg, outcome.is_err());
     outcome
 }
 
@@ -1112,7 +1131,7 @@ pub fn resume_turn_durable(
     observer: TurnObserver<'_>,
     commit_history: Option<OnHistoryCommit<'_>>,
 ) -> ResumeReport {
-    let trace = begin_turn_trace(deps, cfg, None);
+    let _turn = begin_turn_trace(deps, cfg);
     let report = resume_turn_durable_with_liveness(
         deps,
         cfg,
@@ -1122,7 +1141,7 @@ pub fn resume_turn_durable(
         commit_history,
         &is_os_pid_alive,
     );
-    end_turn_trace(deps, cfg, trace, report.result.is_err());
+    end_turn_trace(deps, cfg, report.result.is_err());
     report
 }
 
@@ -1759,6 +1778,7 @@ pub fn resume_turn_durable_with_liveness(
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
+                        turn_clock: checkpoint.turn_clock.as_ref(),
                         assistant_message: history.last(),
                         assistant_message_id,
                         assistant_message_index,
@@ -3473,6 +3493,14 @@ fn run_fenced_executed_turn(
         caller_cancel: deps.cancel,
     };
     with_checkpoint_heartbeat(hcfg, |fence| {
+        // A retry can restore the call after its result: overflow may have cut
+        // the original call and the opening. Match the saved step by approval.
+        let prepared = history
+            .iter()
+            .rev()
+            .filter_map(|m| m.turn_clock.as_ref())
+            .find(|clock| clock.approval_id.as_deref() == Some(checkpoint.id.as_str()))
+            .cloned();
         if let Some(init) = initial_commit {
             fence.verify_still_owner()?;
             if init.needs_restore {
@@ -3486,7 +3514,10 @@ fn run_fenced_executed_turn(
             {
                 last.id = checkpoint.assistant_message_id.clone();
             }
-            history.push(Message::user(init.results));
+            history.push(Message {
+                turn_clock: prepared.clone(),
+                ..Message::user(init.results)
+            });
             commit_step(history, observer, commit_history, Some(fence))?;
             // Re-verify ownership right AFTER initial `commit_history` returns so a stalled
             // commit that lost its lease to a remote takeover NEVER enters `drive()`.
@@ -3515,6 +3546,7 @@ fn run_fenced_executed_turn(
         };
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
+            turn_clock: prepared.or_else(|| checkpoint.turn_clock.clone()),
             prior_tool_effect: true,
             observer,
             commit_history,
@@ -5985,18 +6017,25 @@ fn append_uncached_system_note(system: &mut Vec<SystemBlock>, note: String) {
     system.push(SystemBlock::plain(note));
 }
 
+/// When the turn must be over, later by as long as it was paused.
+fn deadline_ms(cfg: &TurnConfig, cancel: &CancelToken) -> Option<u64> {
+    let paused = u64::try_from(cancel.paused_for().as_millis()).unwrap_or(u64::MAX);
+    cfg.deadline_ms.map(|d| d.saturating_add(paused))
+}
+
 fn format_bound_orientation(
     cfg: &TurnConfig,
     step: u32,
     usage: &Usage,
     now_ms: u64,
+    deadline_ms: Option<u64>,
 ) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(budget) = cfg.step_budget {
         let left = budget.saturating_sub(step);
         parts.push(format!("step {step}/{budget} ({left} remaining)"));
     }
-    if let Some(deadline) = cfg.deadline_ms {
+    if let Some(deadline) = deadline_ms {
         let secs = deadline.saturating_sub(now_ms).div_ceil(1000);
         parts.push(format!("{secs}s left"));
     }
@@ -6042,6 +6081,7 @@ fn rests(step: &ModelResponse) -> bool {
 
 /// Show live guidance to the news callback, but keep it queued until the step
 /// succeeds. Roll back the preview if news or a fenced history commit fails.
+/// Says whether there was any.
 fn deliver_steering(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -6049,7 +6089,8 @@ fn deliver_steering(
     dctx: &mut DriveContext<'_, '_, '_>,
     wait: &mut Option<Wait>,
     kept_back: bool,
-) -> Result<(), TurnError> {
+    tool_result: bool,
+) -> Result<bool, TurnError> {
     let (count, read_before, blocks) = deps.cancel.preview_guidance();
     if kept_back && deps.cancel.person_before_news(count) {
         disown_cut_reply(history);
@@ -6069,11 +6110,17 @@ fn deliver_steering(
     let before = history.len();
     let tail = history.last().map_or(0, |m| m.content.len());
     let waited = history.last().and_then(|m| m.wait);
+    let prior_clock = history.last().and_then(|m| m.turn_clock.clone());
+    let mut step = NewsStep {
+        guided: !blocks.is_empty(),
+        tool_result,
+        clock: dctx.turn_clock.clone(),
+    };
     push_user_blocks(history, blocks);
-    let mut prior_ids = None;
+    let (mut prior_ids, mut any) = (None, false);
     let result = (|| {
         let news = match dctx.observer.news.as_deref_mut() {
-            Some(news) => news(history).map_err(TurnError::HistoryPersist)?,
+            Some(news) => news(history, &mut step).map_err(TurnError::HistoryPersist)?,
             None => Vec::new(),
         };
         if count == 0 && news.is_empty() {
@@ -6088,12 +6135,17 @@ fn deliver_steering(
         }
         if let Some(last) = history.last_mut() {
             last.wait = waits;
+            if step.clock != dctx.turn_clock {
+                last.turn_clock = step.clock.clone();
+            }
         }
         persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
+        dctx.turn_clock = step.clock;
         // The host records which messages this checkpoint contains by counting
         // what remains in the mailbox. Later arrivals must still be there.
         deps.cancel.finish_guidance(count, read_before, true);
         dctx.observer.step_complete(history);
+        any = true;
         Ok(())
     })();
     if let Err(error) = result {
@@ -6105,6 +6157,7 @@ fn deliver_steering(
         if let Some(last) = history.last_mut() {
             last.content.truncate(tail);
             last.wait = waited;
+            last.turn_clock = prior_clock;
         }
         return Err(error);
     }
@@ -6113,12 +6166,13 @@ fn deliver_steering(
         deps.telemetry
             .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
     }
-    Ok(())
+    Ok(any)
 }
 
 struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
+    turn_clock: Option<crate::TurnClock>,
     prior_tool_effect: bool,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
@@ -6137,25 +6191,37 @@ fn drive(
 ) -> Result<TurnOutcome, TurnError> {
     let mut fallback = None;
     let mut first_word = FirstWord::default();
-    let outcome = drive_on(
-        deps,
-        cfg,
-        history,
-        usage,
-        dctx,
-        &mut fallback,
-        &mut first_word,
-    );
+    let outcome = std::thread::scope(|requests| {
+        drive_on(
+            (deps, requests),
+            cfg,
+            history,
+            usage,
+            dctx,
+            &mut fallback,
+            &mut first_word,
+        )
+    });
     first_word.record(deps, cfg, "first_word_none");
-    record_block(deps, cfg, fallback.map(|(to, _)| to), &outcome);
+    record_block(deps, cfg, fallback, &outcome);
     outcome
 }
 
-/// Emits how a turn's block ended, once for the turn.
+/// Who answers the rest of a turn whose model was blocked.
+type StandIn = Option<(crate::exec::ModelFallback, Blocked)>;
+
+/// Why a turn's model was blocked, and when.
+#[derive(Clone)]
+struct Blocked {
+    category: String,
+    at_ms: u64,
+}
+
+/// Emits how a turn's block ended, once for the turn, as of when it came.
 fn record_block(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    fallback: Option<crate::exec::ModelFallback>,
+    fallback: StandIn,
     outcome: &Result<TurnOutcome, TurnError>,
 ) {
     let refused = match outcome {
@@ -6165,6 +6231,7 @@ fn record_block(
     if refused.is_none() && fallback.is_none() {
         return;
     }
+    let (fallback, blocked) = fallback.unzip();
     let by = (fallback.as_ref()).filter(|f| refused.is_none() && f.answered);
     let by = by.map(|f| f.to.clone());
     let mut tried = fallback.map(|f| f.tried).unwrap_or_default();
@@ -6181,22 +6248,22 @@ fn record_block(
             });
         }
     }
-    let now = deps.clock.now_ms();
+    let at = blocked.map_or_else(|| deps.clock.now_ms(), |b| b.at_ms);
     deps.telemetry.emit(
-        TelemetryEvent::model_blocked("engine", now, cfg.lane.as_str(), &tried, by.as_deref())
+        TelemetryEvent::model_blocked("engine", at, cfg.lane.as_str(), &tried, by.as_deref())
             .attr("session_id", cfg.session_id.as_str()),
     );
 }
 
 /// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
-/// turn, and the category it was for.
-fn drive_on(
-    deps: &TurnDeps,
+/// turn, and the category it was for. A request that goes on beside another runs in `requests`.
+fn drive_on<'scope>(
+    (deps, requests): (&'scope TurnDeps, &'scope std::thread::Scope<'scope, '_>),
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     usage: &mut Usage,
     dctx: &mut DriveContext<'_, '_, '_>,
-    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    fallback: &mut StandIn,
     first_word: &mut FirstWord,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
@@ -6207,6 +6274,7 @@ fn drive_on(
     let mut emitted_prior_step = false;
     // Who the readers of the streamed steps were last told of.
     let mut labelled_step = String::new();
+    let mut sent_len = 0;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether words beside a `rest` were already handed back this turn ([`WORDS_NOT_SENT`]).
@@ -6223,6 +6291,8 @@ fn drive_on(
     // The step a turn that has read news was writing when somebody wrote: it is asked whether that
     // still goes.
     let mut in_question: Option<ModelResponse> = None;
+    // The request that had said nothing when a first word became due. It goes on meanwhile.
+    let mut kept: Option<Running> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6235,6 +6305,7 @@ fn drive_on(
         if wrote {
             dctx.observer.on_delta = None;
         }
+        deps.cancel.wait_while_paused();
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
@@ -6242,7 +6313,8 @@ fn drive_on(
             return Ok(TurnOutcome::Cancelled);
         }
         let now_ms = deps.clock.now_ms();
-        if cfg.deadline_ms.is_some_and(|d| now_ms >= d) {
+        let deadline_ms = deadline_ms(cfg, deps.cancel);
+        if deadline_ms.is_some_and(|d| now_ms >= d) {
             return Ok(TurnOutcome::TimedOut { usage: *usage });
         }
         if cfg
@@ -6265,7 +6337,14 @@ fn drive_on(
         };
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
         deps.cancel.set_ready(false);
-        deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back)?;
+        // A blank reply can resend a result already prepared.
+        let tool_result =
+            history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
+        if deliver_steering(deps, cfg, history, dctx, &mut wait, kept_back, tool_result)? {
+            // It was asked before they wrote this.
+            kept = None;
+        }
+        sent_len = history.len();
         deps.cancel.beat();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
@@ -6278,6 +6357,7 @@ fn drive_on(
             message.read_notes.clear();
             message.group_all_family = None;
             message.pending_trim = None;
+            message.turn_clock = None;
             message.wait = None;
             for block in &mut message.content {
                 if let ContentBlock::ToolResult { tool_search, .. } = block {
@@ -6306,6 +6386,7 @@ fn drive_on(
         let may_ask = steps_left
             && !continuing
             && in_question.is_none()
+            && (kept.as_ref()).is_none_or(|first| first.cancel.leaves_room())
             && cfg.rest_enabled
             && dctx.ownership_fence.is_none()
             && (live || tools.iter().any(|t| t.name == "send_message"));
@@ -6335,7 +6416,8 @@ fn drive_on(
         }
 
         let mut system = cfg.system.clone();
-        if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
+        let steps = breaker.steps();
+        if let Some(bounds) = format_bound_orientation(cfg, steps, usage, now_ms, deadline_ms) {
             append_uncached_system_note(&mut system, bounds);
         }
 
@@ -6353,6 +6435,7 @@ fn drive_on(
         request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
         request.never_stand_in.clone_from(&cfg.never_stand_in);
         request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
+        request.beside_another = word_step && kept.is_some();
         let answers_a_chat = cfg.rest_enabled && cfg.chat.is_some();
         let asks_again =
             (!ran_tool || answers_a_chat || cfg.expects_result) && !empty_retried && steps_left;
@@ -6388,10 +6471,6 @@ fn drive_on(
         };
         // A `rest` in answer to the request for a word: nothing beside it goes out either.
         let no_word = |resp: &ModelResponse| word_step && held && rests(resp);
-        let asking = match word_due {
-            Some(due) if !word_step => deps.cancel.child_until(due),
-            _ => deps.cancel.clone(),
-        };
         // What it says about the step in question, and whether nothing goes out yet.
         let read = |resp: &Result<ModelResponse, ModelError>| {
             let goes = match resp {
@@ -6405,13 +6484,47 @@ fn drive_on(
             (goes, overtaken)
         };
         let (mut goes, mut overtaken) = (None, false);
+        let until = word_due.filter(|_| !word_step);
+        let mut repaired = false;
+        // Whether this is the answer that a word said was still to come.
+        let mut promised;
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
-            let sent = match deps.model.complete(&request, &asking) {
+            let beside = kept.as_ref().filter(|_| word_step);
+            let asking = match beside {
+                Some(first) => deps.cancel.word_beside(&first.cancel),
+                None => deps.cancel.clone(),
+            };
+            let beside = beside.is_some();
+            // A panic while the word is read ends its request too.
+            let _ends = beside.then(|| EndsWith(asking.clone()));
+            let first = kept.take_if(|_| !word_step);
+            promised = first.as_ref().is_some_and(|first| first.promised);
+            let heard = match (first, until) {
+                (Some(first), _) => first.hear(until),
+                (None, Some(until)) => {
+                    let own = deps.cancel.first_request();
+                    Running::ask(requests, deps.model, &request, own, until)
+                }
+                (None, None) => Heard::Answer(deps.model.complete(&request, &asking)),
+            };
+            let sent = match heard {
+                Heard::Answer(sent) => sent,
+                Heard::Silence(first) => {
+                    // News is asked about once more before it goes out, so that isn't kept.
+                    kept = (!held).then_some(first);
+                    break None;
+                }
+            };
+            if sent.is_err() {
+                asking.take();
+            }
+            let stream = match sent {
+                Ok(stream) => stream,
                 // The older model gets the blocked request as it is or not at all.
-                Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
+                Err(ModelError::InvalidRequest(why)) if !repaired && !request.is_handed_over() => {
                     deps.telemetry.emit(
                         event(deps, cfg, "invalid_request_repaired", Level::Warn)
                             .attr("step", breaker.steps())
@@ -6419,24 +6532,22 @@ fn drive_on(
                     );
                     // Blocked next, it is this one the older model gets.
                     request = request.repaired();
-                    deps.model.complete(&request, &asking)
+                    repaired = true;
+                    continue;
                 }
-                other => other,
-            };
-            let stream = match sent {
-                Ok(stream) => stream,
+                Err(error) if no_word_came(&error, beside) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 Err(ModelError::RefusedForNow {
                     category,
                     fallback: to,
                 }) => {
                     let to = take_over(deps, cfg, fallback, category, *to)?;
+                    kept = None;
                     request.system.clone_from(&system);
                     append_uncached_system_note(&mut request.system, to.note());
                     request.fallback = Some(to);
                     continue;
                 }
-                Err(ModelError::Cancelled) if asking.ran_out() => break None,
                 Err(err) => {
                     if let Some(fence) = dctx.ownership_fence
                         && fence.is_lost()
@@ -6462,12 +6573,13 @@ fn drive_on(
                     event,
                     Ok(crate::exec::ModelEvent::Block(ContentBlock::ToolUse { .. }))
                 );
-                if (text || call) && !begun.keep() {
+                if (text || call) && !begun.begin() {
                     return Err(ModelError::Cancelled);
                 }
                 event
             }));
             let on_delta = dctx.observer.on_delta.as_deref_mut();
+            let mut shown_some = false;
             let response_res = match on_delta.filter(|_| live || !word_step) {
                 Some(cb) => {
                     let mut emitted_this_step = false;
@@ -6494,12 +6606,14 @@ fn drive_on(
                         if checking {
                             pending.push_str(chunk);
                             checking = held
+                                || word_step && may_open_with_more(&pending)
                                 || match &so_far {
                                     Some(so_far) => may_restart(so_far, &pending),
                                     None => crate::may_become_silent(&pending),
                                 };
                             if !checking {
-                                emit(without_restart(so_far.as_deref(), &pending));
+                                let more = after_more(&pending).filter(|_| word_step);
+                                emit(more.unwrap_or(without_restart(so_far.as_deref(), &pending)));
                             }
                         } else {
                             emit(chunk);
@@ -6520,8 +6634,10 @@ fn drive_on(
                             .is_ok_and(|resp| !keeps(resp) && !no_word(resp))
                         && (continuing || !crate::is_silent_reply(&pending))
                     {
-                        emit(without_restart(so_far.as_deref(), &pending));
+                        let more = after_more(&pending).filter(|_| word_step);
+                        emit(more.unwrap_or(without_restart(so_far.as_deref(), &pending)));
                     }
+                    shown_some = emitted_this_step;
                     if emitted_this_step {
                         match &resp {
                             Ok(_) => emitted_prior_step = true,
@@ -6545,9 +6661,10 @@ fn drive_on(
                     resp
                 }
             };
+            asking.take();
             match response_res {
                 Ok(resp) => break Some(resp),
-                Err(ModelError::Cancelled) if asking.ran_out() => break None,
+                Err(error) if no_word_came(&error, beside && !shown_some) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 // What it had begun to say isn't kept, as its docs ask.
                 Err(ModelError::RefusedForNow {
@@ -6555,6 +6672,7 @@ fn drive_on(
                     fallback: to,
                 }) => {
                     let to = take_over(deps, cfg, fallback, category, *to)?;
+                    kept = None;
                     request.system.clone_from(&system);
                     append_uncached_system_note(&mut request.system, to.note());
                     request.fallback = Some(to);
@@ -6575,6 +6693,10 @@ fn drive_on(
             }
         };
         let Some(mut response) = response else {
+            // Unless the first request began to answer, a word was asked for and didn't come.
+            if word_step && (kept.as_ref()).is_some_and(|first| first.cancel.leaves_room()) {
+                first_word.asked(&[]);
+            }
             first_word.let_go = true;
             first_word.had_request = true;
             continue;
@@ -6591,6 +6713,15 @@ fn drive_on(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
+        // It didn't know of the word, so its silence doesn't say that nothing is to come.
+        if promised
+            && !says_or_does(&response)
+            && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
+        {
+            continue;
+        }
+        // Goes on if the word leaves the answer to it.
+        let first = kept.take();
         let no_word = !overtaken && no_word(&response);
         if no_word {
             // Asked again, it might send what it just chose to keep to itself.
@@ -6621,11 +6752,16 @@ fn drive_on(
             _ => {}
         }
         crate::message::keep_only_said(&mut response.blocks, continuing);
-        let first = response.blocks.iter_mut().find_map(|b| match b {
+        let more =
+            word_step && (cfg.waiting.as_ref()).is_some_and(|w| w.take_more(&mut response.blocks));
+        if more {
+            response.blocks.retain(|block| !is_rest(block));
+        }
+        let opening = response.blocks.iter_mut().find_map(|b| match b {
             ContentBlock::Text { text, .. } => Some(text),
             _ => None,
         });
-        if let Some(text) = first {
+        if let Some(text) = opening {
             *text = without_restart(so_far.as_deref(), text).to_string();
         }
         let mut text = response.text();
@@ -6692,13 +6828,14 @@ fn drive_on(
             if text.trim().is_empty() {
                 // Nothing came of it, so the turn goes on as it was.
                 if asked.is_empty() {
+                    kept = first;
                     continue;
                 }
             } else if let (false, Some(w)) = (live, &cfg.waiting) {
                 let sends = asked.iter().any(|call| w.reaches_them(call));
                 if !sends {
                     let id = format!("word_{}", random_hex(deps.rng, 8));
-                    send_text(&mut message, w.word(&text, wait.as_ref()), id);
+                    send_text(&mut message, w.word(&text, wait.as_ref(), false), id);
                     text.clear();
                 }
             } else if asked.is_empty() {
@@ -6726,8 +6863,25 @@ fn drive_on(
                     cb(&format!("\n\n{}", to.label()));
                 }
                 dctx.observer.step_end(true);
+                kept = first.filter(|_| more).map(Running::promise);
                 continue;
             }
+        }
+        // The answer a word promised goes out as it is. The `rest` waits until what they wrote since
+        // is read.
+        if promised
+            && wrote
+            && !silent
+            && stop == StopReason::EndTurn
+            && asked.is_empty()
+            && let Some(w) = &cfg.waiting
+        {
+            let id = format!("answer_{}", random_hex(deps.rng, 8));
+            send_text(&mut message, w.word(&text, wait.as_ref(), true), id);
+            let id = format!("rest_{}", random_hex(deps.rng, 8));
+            let rest = ContentBlock::tool_use(id, "rest", serde_json::json!({}));
+            message.content.push(rest);
+            text.clear();
         }
         if let Some((to, _)) = &fallback {
             label_sends(&mut message, &history[dctx.turn_start..], &to.label());
@@ -6769,6 +6923,10 @@ fn drive_on(
         }
         wrote_calls = 0;
         if calls.is_empty() {
+            // Otherwise it wrote this before it read what they said since, so it writes it again.
+            if !deps.cancel.reply_stands() {
+                continue;
+            }
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
@@ -6904,13 +7062,28 @@ fn drive_on(
             && !crate::is_silent_reply(&words)
             && !words_handed_back
             && steps_left;
+        let to_them = |call: &ToolCall| cfg.waiting.as_ref().is_some_and(|w| w.reaches_them(call));
+        // A word of its own beside its work, which would say the same again.
+        let results = match calls.as_slice() {
+            [word, work @ ..]
+                if promised
+                    && to_them(word)
+                    && work
+                        .iter()
+                        .any(|call| call.name != "rest" && !to_them(call)) =>
+            {
+                vec![skip(word, TOLD_ALREADY)]
+            }
+            _ => Vec::new(),
+        };
         let batch = CallBatch {
             calls: &calls,
             history,
             turn_start: dctx.turn_start,
-            start: 0,
-            results: Vec::new(),
+            start: results.len(),
+            results,
             forced: None,
+            turn_clock: dctx.turn_clock.as_ref(),
             assistant_message: history.last(),
             assistant_message_id,
             assistant_message_index: Some(assistant_message_index),
@@ -6935,8 +7108,11 @@ fn drive_on(
             Step::OwnershipLost(_) => &[],
         };
         let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, results));
+        // With another call beside the word, what comes next builds on its result.
+        kept = first.filter(|_| more && calls.len() == 1 && to_them(&calls[0]));
         if sent {
             first_word.record(deps, cfg, reached);
+            kept = kept.map(Running::promise);
         }
         match ran {
             Step::Rested(results) => {
@@ -7012,6 +7188,21 @@ fn drive_on(
             Step::OwnershipLost(err) => return Err(err),
         }
     }
+}
+
+/// Cancels this request once the turn is done with it.
+struct EndsWith(CancelToken);
+
+impl Drop for EndsWith {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Whether a word ended with `error` while the request it was asked for `beside` goes on, which then
+/// answers instead. A model that blocked it hands the turn on to another.
+fn no_word_came(error: &ModelError, beside: bool) -> bool {
+    beside && !matches!(error, ModelError::RefusedForNow { .. })
 }
 
 /// How many times a turn asks for a word before it leaves one message without it. Chosen by the
@@ -7207,11 +7398,11 @@ fn send_text(message: &mut Message, input: serde_json::Value, id: String) {
 fn after_a_stand_in(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    fallback: &mut StandIn,
     request: &ModelRequest,
     err: ModelError,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
-    let Some((to, category)) = fallback.clone() else {
+    let Some((to, Blocked { category, .. })) = fallback.clone() else {
         return Err(err.into());
     };
     if !request.is_handed_over() || !err.passes_over_a_stand_in() {
@@ -7230,7 +7421,7 @@ fn after_a_stand_in(
 fn take_over(
     deps: &TurnDeps,
     cfg: &TurnConfig,
-    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    fallback: &mut StandIn,
     category: String,
     to: crate::exec::ModelFallback,
 ) -> Result<crate::exec::ModelFallback, TurnError> {
@@ -7238,13 +7429,14 @@ fn take_over(
     if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
         return Err(ModelError::Refused(category.into()).into());
     }
+    let now = event(deps, cfg, "refusal_fallback", Level::Warn);
+    let at_ms = (fallback.as_ref()).map_or(now.ts_ms, |(_, first)| first.at_ms);
     deps.telemetry.emit(
-        event(deps, cfg, "refusal_fallback", Level::Warn)
-            .attr("from", to.from.as_str())
+        now.attr("from", to.from.as_str())
             .attr("to", to.to.as_str())
             .attr("category", category.as_str()),
     );
-    *fallback = Some((to.clone(), category));
+    *fallback = Some((to.clone(), Blocked { category, at_ms }));
     Ok(to)
 }
 
@@ -7645,7 +7837,9 @@ fn execute_group(
     let slots: Vec<Mutex<Ran>> = group.iter().map(|_| Mutex::default()).collect();
     let fence_err: Mutex<Option<TurnError>> = Mutex::new(None);
     let next = AtomicUsize::new(0);
+    let turn = Turn::current();
     let worker = || {
+        let _turn = Turn::enter(turn.clone());
         loop {
             let k = next.fetch_add(1, Ordering::SeqCst);
             let (Some(member), Some(slot)) = (group.get(k), slots.get(k)) else {
@@ -7935,6 +8129,7 @@ struct CallBatch<'a> {
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
+    turn_clock: Option<&'a crate::TurnClock>,
     assistant_message: Option<&'a Message>,
     assistant_message_id: Option<&'a str>,
     assistant_message_index: Option<usize>,
@@ -7978,6 +8173,7 @@ fn process_calls(
         start,
         mut results,
         mut forced,
+        turn_clock,
         assistant_message,
         assistant_message_id,
         assistant_message_index,
@@ -8024,6 +8220,20 @@ fn process_calls(
     let mut forced_disposition: Option<ApprovalDisposition> = None;
     let mut i = start;
     while i < calls.len() {
+        deps.cancel.wait_while_paused();
+        // The daemon stops while the turn stands still. A wait since their yes is the newer word, and
+        // their no still counts.
+        let denied = matches!(forced, Some((_, false)));
+        if deps.cancel.is_paused() && !deps.cancel.is_cancelled() && !denied {
+            if forced.is_some() {
+                forced_disposition = Some(ApprovalDisposition::Cancelled);
+            }
+            skipped(calls, i, &mut results, HELD_SKIP);
+            return CallStep {
+                step: Step::Steered(results),
+                forced_disposition,
+            };
+        }
         if let Some(fence) = ownership_fence
             && let Err(err) = fence.verify_still_owner()
         {
@@ -8310,6 +8520,10 @@ fn process_calls(
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
+        cp.turn_clock = turn_clock.cloned();
+        if let Some(clock) = &mut cp.turn_clock {
+            clock.approval_id = Some(cp.id.clone());
+        }
         cp.assistant_message_id = assistant_message_id
             .map(str::to_string)
             .or_else(|| assistant_message.and_then(|m| m.id.clone()));

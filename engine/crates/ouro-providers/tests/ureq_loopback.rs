@@ -210,12 +210,11 @@ fn a_silent_server_times_out_on_every_request_not_only_the_first() {
 
 const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
 
-/// Asks a server that sends `first` and then nothing more until it is let go, with a limit of
-/// `within`. `until` waits for what lets it go, given the limit and what tells that the client is
-/// done. Gives what came, and how the request ended.
-fn asked_with_a_limit(
+/// Asks a server that sends `first` and then nothing more until it is let go. `until` waits for
+/// what lets it go, given the request's own token and what tells that the client is done. Gives
+/// what came, and how the request ended.
+fn asked_beside_a_word(
     first: String,
-    within: Duration,
     until: impl FnOnce(&CancelToken, &mpsc::Receiver<()>) + Send + 'static,
 ) -> (Vec<ModelEvent>, Option<ModelError>) {
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -244,9 +243,8 @@ data: {\"type\":\"message_stop\"}\n\n";
     );
     let mut request = req("claude-test");
     request.silent_chat = Some("teams:c1".into());
-    let turn = CancelToken::new();
-    let limit = turn.child_until(Instant::now() + within);
-    let watched = limit.clone();
+    let own = CancelToken::new().first_request();
+    let watched = own.clone();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let watcher = thread::spawn(move || {
         until(&watched, &done_rx);
@@ -254,7 +252,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     });
     let mut events = Vec::new();
     let mut end = None;
-    match model.complete(&request, &limit) {
+    match model.complete(&request, &own) {
         Err(e) => end = Some(e),
         Ok(stream) => {
             for event in stream {
@@ -272,14 +270,15 @@ data: {\"type\":\"message_stop\"}\n\n";
 }
 
 /// The server stays silent, so a client that is done has left it.
-fn has_left(_: &CancelToken, done: &mpsc::Receiver<()>) {
+fn is_let_go(own: &CancelToken, done: &mpsc::Receiver<()>) {
+    thread::sleep(Duration::from_millis(100));
+    own.cancel();
     done.recv_timeout(FAILSAFE)
         .expect("the client waited for the silent server");
 }
 
 #[test]
-fn a_model_that_says_nothing_is_left_when_the_time_runs_out() {
-    let within = Duration::from_millis(100);
+fn a_model_that_says_nothing_is_left_when_its_request_is_let_go() {
     let thinking = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n\
 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
 data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n";
@@ -290,22 +289,23 @@ data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinki
         // The start of an answer that isn't a stream.
         HEAD.to_string() + &chunk("{"),
     ] {
-        let (_, end) = asked_with_a_limit(first, within, has_left);
+        let (_, end) = asked_beside_a_word(first, is_let_go);
         assert_eq!(end, Some(ModelError::Cancelled));
     }
 }
 
 #[test]
-fn a_call_the_model_has_begun_to_write_is_waited_for() {
+fn a_call_the_model_has_begun_to_write_leaves_no_room_for_a_word() {
     let call = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n\
 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"shell\",\"input\":{}}}\n\n";
-    // The rest is held back until the limit is off.
-    let (events, end) =
-        asked_with_a_limit(HEAD.to_string() + &chunk(call), FAILSAFE, |limit, _| {
-            while limit.is_timed() && !limit.ran_out() {
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
+    // The rest is held back until the word would be let go.
+    let (events, end) = asked_beside_a_word(HEAD.to_string() + &chunk(call), |own, _| {
+        let asked = Instant::now();
+        while own.leaves_room() && asked.elapsed() < FAILSAFE {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!own.leaves_room());
+    });
     assert_eq!(end, None);
     assert!(matches!(&events[0], ModelEvent::Block(_)), "{events:?}");
 }

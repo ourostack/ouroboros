@@ -20,7 +20,8 @@
 //! `agent.json`, or no remote, there are no copies and none of this runs.
 //!
 //! Doctor lists the copies from their notes ([`report`]) and judges them ([`health`]): the agent
-//! is safe from losing a machine only while two copies are alive on two hosts.
+//! is safe from losing a machine only while two copies are alive on two hosts. Whether each of
+//! them can answer people is judged apart ([`readiness`]).
 
 use crate::Daemon;
 use crate::canonical_session;
@@ -41,6 +42,7 @@ use ouro_arc::{
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use ouro_sense_sdk::HealthStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -74,6 +76,10 @@ const REFS: &str = "refs/ouro/copies/";
 /// What was said in a copy's chats has a commit of its own at `<WORDS><machine>`, so a beat that
 /// has nothing new to tell of them sends none of it again.
 const WORDS: &str = "refs/ouro/words/";
+/// How far ahead of this machine's clock a note may be and still be dated: two clocks never agree
+/// exactly, and a note can be read moments after it is written.
+// 30 s: slugger-mini-ouroboros-holds 2026-12-27, #3910, one beat; guess, not measured
+const CLOCK_SLACK: u64 = BEAT;
 const MINUTE: u64 = 60_000;
 /// How often a copy with company publishes its note and reads the others'.
 const BEAT: u64 = 30_000;
@@ -165,6 +171,12 @@ struct Note {
     /// It stopped on purpose, so nobody needs to wait for it.
     #[serde(default)]
     stopped: bool,
+    /// Separate from `senses`: a paused sense is still connected, including for routing.
+    /// A build that doesn't say is not evidence of a working second copy.
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    people_senses: Option<Vec<String>>,
     #[serde(default)]
     senses: Vec<String>,
     /// How long each sense every copy hears ([`HEARD_BY_EVERY_COPY`]) has not been connected
@@ -420,6 +432,8 @@ struct GivenUp {
 pub struct Here {
     /// The connected senses.
     pub senses: Vec<String>,
+    /// Enabled senses for people that aren't paused or reporting a fault.
+    pub people_senses: Vec<String>,
     /// Whether it can phone someone.
     pub phones: bool,
     /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages,
@@ -458,8 +472,20 @@ impl Here {
             answers.push(For::ReadChat.tool().into());
             answers.push(For::ContactCards.tool().into());
         }
+        let mut people_senses = daemon.bundle().agent.enabled_senses();
+        people_senses.retain(|id| {
+            crate::nerves::sense_checks::reaches_people(id)
+                && host.is_some_and(|h| {
+                    h.is_connected(id)
+                        && !daemon.is_sense_paused(id)
+                        && !h.health(id).is_some_and(|r| {
+                            matches!(r.status, HealthStatus::NeedsConfig | HealthStatus::Error)
+                        })
+                })
+        });
         Self {
             senses: Vec::new(),
+            people_senses: people_senses.into_iter().map(str::to_owned).collect(),
             phones: host.is_some_and(crate::hands::tools::phones),
             answers,
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
@@ -1586,6 +1612,9 @@ impl Copies {
             let state = lock(&self.state);
             (state.before.clone(), state.older, state.lost)
         };
+        // Only what is linked now: a sense may have closed since it was looked at.
+        let mut people_senses = here.people_senses;
+        people_senses.retain(|id| here.senses.contains(id));
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
             let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
                 let kept = store.session_history_blob_with_generation(session);
@@ -1729,6 +1758,8 @@ impl Copies {
             at_ms: now,
             acted_ms,
             stopped,
+            paused: store.flag(crate::PAUSE_CONTROL_FLAG).ok(),
+            people_senses: Some(people_senses),
             senses: here.senses,
             without,
             asking: here.asking,
@@ -3295,7 +3326,10 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "here": here,
                 "alive": alive,
                 "stopped": n.stopped,
+                "paused": n.paused,
+                "people_senses": n.people_senses,
                 "seen_s_ago": ago(n.at_ms),
+                "clock_ahead": n.at_ms > now + CLOCK_SLACK,
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
                 "answers": n.answers,
@@ -3463,6 +3497,63 @@ pub const COPY_NOT_HEARD: &str = "copy_not_heard";
 pub const COPIES_TOO_FEW: &str = "copies_too_few";
 /// The live copies can't be told to run on two machines, so losing one may leave it dark.
 pub const COPIES_ONE_MACHINE: &str = "copies_one_machine";
+/// Two machines are alive, but fewer than two can both answer people and start
+/// the agent's own work.
+pub const COPIES_NOT_READY: &str = "copies_not_ready";
+
+/// Whether a live copy could take over, as far as its note says: answer people, and start the
+/// agent's own work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    /// It still answers whoever writes, but its check-ins and reminders wait for the resume.
+    Paused,
+    NoSense,
+    /// Teams is its only sense for people, and the bot points at another copy.
+    Standby,
+    /// Teams is its only sense for people, and it didn't say where the bot points.
+    TeamsUnclear,
+    /// Teams is its only sense for people, and what it says of the bot names a fault or doesn't
+    /// show that messages reach it.
+    TeamsUnproved,
+    /// Its note doesn't say, as an older build's doesn't.
+    Unknown,
+    /// Its note is too old, or dated in the future.
+    Stale,
+}
+
+/// Liveness has a grace period for a machine that writes seldom. Its last word about
+/// being able to answer is only as good as a peer's word during a turn.
+pub fn readiness(copy: &Value) -> Readiness {
+    if copy["clock_ahead"] == true {
+        return Readiness::Stale;
+    }
+    let Some(age) = copy["seen_s_ago"].as_u64() else {
+        return Readiness::Unknown;
+    };
+    if copy["alive"] != true || age >= SILENT / 1000 {
+        return Readiness::Stale;
+    }
+    match (copy["paused"].as_bool(), copy["people_senses"].as_array()) {
+        (Some(true), _) => Readiness::Paused,
+        (Some(false), Some(senses)) if senses.is_empty() => Readiness::NoSense,
+        (Some(false), Some(senses)) if senses.iter().all(|s| s == "teams") => {
+            by_teams(&copy["teams"])
+        }
+        (Some(false), Some(_)) => Readiness::Ready,
+        _ => Readiness::Unknown,
+    }
+}
+
+/// A linked sense-teams isn't enough to be reached: a bot has one address, on one machine.
+fn by_teams(word: &Value) -> Readiness {
+    match (word["verdict"]["kind"].as_str(), word["why"].as_str()) {
+        (Some("here"), None) => Readiness::Ready,
+        (Some("held" | "doubted" | "lost"), _) => Readiness::Standby,
+        (None | Some("off" | "unreadable"), _) => Readiness::TeamsUnclear,
+        _ => Readiness::TeamsUnproved,
+    }
+}
 
 /// Whether the agent outlives the loss of any one machine, judged from [`report`] alone, so a
 /// report fetched from another machine gets the same verdict.
@@ -3473,6 +3564,8 @@ pub struct Health {
     pub live: Vec<String>,
     /// The machines those run on ([`host_id`]), each once.
     pub hosts: Vec<String>,
+    /// How many distinct machines have a working sense for people ([`readiness`]). It is no part of `problem`.
+    pub ready_hosts: usize,
     /// Live copies that don't say which machine they run on: none counts as a machine of its
     /// own.
     pub unplaced: Vec<String>,
@@ -3516,6 +3609,12 @@ pub fn health(copies: &Value) -> Health {
     let mut hosts: Vec<String> = live.iter().filter_map(|c| host(c)).collect();
     hosts.sort();
     hosts.dedup();
+    let ready_hosts = live
+        .iter()
+        .filter(|c| readiness(c) == Readiness::Ready)
+        .filter_map(|c| host(c))
+        .collect::<HashSet<_>>()
+        .len();
     let unplaced = live.iter().filter(|c| host(c).is_none()).map(|c| name(c));
     let heard = live.iter().any(|c| c["here"] == true);
     let problem = if known.iter().any(|c| c["unreadable"] == true) {
@@ -3532,6 +3631,7 @@ pub fn health(copies: &Value) -> Health {
     Health {
         live: live.iter().map(|c| name(c)).collect(),
         hosts,
+        ready_hosts,
         unplaced: unplaced.collect(),
         problem,
         ..Health::default()
@@ -3598,7 +3698,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         no_calls: None,
     };
     let board = |at| view.board(at, None).render().unwrap_or_default();
-    let idle = |at| board(at).contains("nothing I can see running");
+    let idle = |at| board(at).contains(" idle cards (");
     let dir = here.place.bundle.join("desk/trips/boat");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
@@ -3614,14 +3714,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         let mut note = note.clone();
         note["watching"] = json!([watch]);
         hear(note);
-        let seen = board(now);
-        let offered = seen.contains("names no card and may cover some");
-        assert_eq!(
-            offered,
-            seen.contains("nothing I can see running"),
-            "{seen}"
-        );
-        !offered
+        !idle(now)
     };
     for (title, prompt, command, names_one) in [
         ("Follow trips/boat", "Call Sam", "wait", true),

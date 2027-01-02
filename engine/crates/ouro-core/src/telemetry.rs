@@ -4,9 +4,11 @@ use crate::exec::{ModelError, TriedModel};
 use crate::redact::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::Mutex;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +126,52 @@ impl PreparationPhase {
 
 const MODEL_BLOCKED: &str = "model_blocked";
 
+thread_local! {
+    static TURN: RefCell<Option<Turn>> = const { RefCell::new(None) };
+}
+
+/// The turn a thread works for. What the thread reports meanwhile belongs to it
+/// ([`TelemetryEvent::in_turn`]), whichever part of the program reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub id: i64,
+    /// Its chat, or what it is instead, such as `habit:<id>`.
+    pub session: Arc<str>,
+    pub began_ms: u64,
+}
+
+impl Turn {
+    /// A new turn in `session`.
+    pub fn new(session: &str, now_ms: u64) -> Self {
+        Self {
+            id: crate::turn::new_turn_id(),
+            session: session.into(),
+            began_ms: now_ms,
+        }
+    }
+
+    /// This thread's turn.
+    pub fn current() -> Option<Self> {
+        TURN.with_borrow(Clone::clone)
+    }
+
+    /// Makes `turn` this thread's until the scope is dropped. A thread that works for another
+    /// one's turn is given that one's [`Self::current`].
+    pub fn enter(turn: Option<Self>) -> TurnScope {
+        TurnScope(TURN.replace(turn), PhantomData)
+    }
+}
+
+/// Puts back the turn the thread had before.
+#[must_use]
+pub struct TurnScope(Option<Turn>, PhantomData<*const ()>);
+
+impl Drop for TurnScope {
+    fn drop(&mut self) {
+        TURN.set(self.0.take());
+    }
+}
+
 impl TelemetryEvent {
     pub fn new(component: &str, name: &str, level: Level, ts_ms: u64) -> Self {
         Self {
@@ -138,6 +186,17 @@ impl TelemetryEvent {
     pub fn attr(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.attrs.insert(key.into(), value.into());
         self
+    }
+
+    /// Says which turn it is of: this thread's, in which chat, and how far into it this was.
+    pub fn in_turn(self) -> Self {
+        let Some(turn) = Turn::current() else {
+            return self;
+        };
+        let into = self.ts_ms.saturating_sub(turn.began_ms);
+        self.attr("turn_id", turn.id)
+            .attr("session_id", &*turn.session)
+            .attr("turn_ms", into)
     }
 
     /// Only fixed numeric startup measurements and flags, never account or message attributes.

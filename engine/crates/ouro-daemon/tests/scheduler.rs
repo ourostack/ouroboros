@@ -1118,6 +1118,191 @@ fn resolve_habit_trust_defaults_to_family_takes_the_lower_level_and_refuses_unkn
     assert!(not_text.contains("must be a string"), "{not_text}");
 }
 
+/// A daemon at half past eleven at night in Tokyo, where its owner Sam is. Pat is in London.
+fn late_in_tokyo(dir: &Path) -> (Daemon, Arc<ManualClock>) {
+    let root = make_bundle(dir, "habit-clock", json!({}));
+    write_file(
+        &root,
+        "habits/brief.md",
+        "---\ntitle: Brief\ncadence: daily\nstatus: active\n---\nCheck the train.\n",
+    );
+    write_file(
+        &root,
+        "friends/sam.json",
+        r#"{"id":"sam","name":"Sam","kind":"human","trustLevel":"family","externalIds":[{"provider":"local","externalId":"sam"}]}"#,
+    );
+    write_file(
+        &root,
+        "friends/_rhythms/sam.json",
+        r#"{"friendId":"sam","timeZone":"Asia/Tokyo","timeZoneBasis":"stated"}"#,
+    );
+    write_file(
+        &root,
+        "friends/pat.json",
+        r#"{"id":"pat","name":"Pat","kind":"human","trustLevel":"friend","externalIds":[{"provider":"local","externalId":"pat"}]}"#,
+    );
+    write_file(
+        &root,
+        "friends/_rhythms/pat.json",
+        r#"{"friendId":"pat","timeZone":"Europe/London","timeZoneBasis":"stated"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(
+        parse_iso8601_utc_ms("2026-12-20T14:30:00Z").unwrap(),
+    ));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    (daemon, clock)
+}
+
+/// Runs work whose first tool result comes back 1 ms past an hour, when midnight has passed for
+/// the owner. Returns the two requests that work made.
+fn work_past_midnight(
+    start: impl FnOnce(&Daemon, Arc<ouro_mind::testing::ScriptedModel>),
+) -> [ModelRequest; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, clock) = late_in_tokyo(dir.path());
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |request, _| {
+            let last = request.messages.last().unwrap();
+            let call = |name: &str, input: Value| {
+                Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use("call", name, input)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            };
+            if !matches!(last.content[0], ContentBlock::ToolResult { .. }) {
+                if last.text().contains("Check the train.") {
+                    clock.advance(3_600_001);
+                    return call("list_scheduled_tasks", json!({}));
+                }
+                return call("run_habit_now", json!({"id": "brief"}));
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("OK".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        },
+    )));
+    start(&daemon, model.clone());
+    let mut seen = model.requests();
+    seen.retain(|request| {
+        request
+            .messages
+            .iter()
+            .any(|m| m.text().contains("Check the train."))
+    });
+    seen.try_into()
+        .unwrap_or_else(|seen: Vec<ModelRequest>| panic!("{} requests", seen.len()))
+}
+
+const PAST_MIDNIGHT: &str = "local_time: Mon 21 Dec 12:30am, night (Asia/Tokyo, Sam's time)";
+
+#[test]
+fn mid_turn_clock_refreshes_the_owner_time_of_a_manually_started_habit() {
+    let [first, second] = work_past_midnight(|daemon, model| {
+        run_habit_now_on_daemon(daemon, model, "brief").unwrap();
+    });
+    let opening = turn_context_of(first.messages.last().unwrap()).unwrap();
+    assert!(opening.contains("local_time: Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"));
+    assert!(
+        second
+            .messages
+            .last()
+            .unwrap()
+            .text()
+            .contains(PAST_MIDNIGHT)
+    );
+}
+
+#[test]
+fn mid_turn_clock_reaches_a_habit_the_agent_starts_during_a_turn() {
+    let [first, second] = work_past_midnight(|daemon, model| {
+        let mut req = TurnRequest::new("cli:trip", "Run the brief.");
+        req.trust = Trust::Family;
+        daemon.run_turn_arc(&req, model).unwrap();
+    });
+    let opening = turn_context_of(first.messages.last().unwrap()).unwrap();
+    assert!(
+        opening.contains("time_utc: 2026-12-20T14:30:00Z"),
+        "{opening}"
+    );
+    let step = second.messages.last().unwrap().text();
+    assert!(step.contains(PAST_MIDNIGHT), "{step}");
+}
+
+#[test]
+fn mid_turn_clock_reaches_a_sub_agent() {
+    let [first, second] = work_past_midnight(|daemon, model| {
+        daemon
+            .delegate_subagent(
+                "cli:trip",
+                "Check the train.",
+                LaneName::Inner,
+                Trust::Family,
+                model,
+            )
+            .unwrap();
+    });
+    let evidence = &first.system.last().unwrap().text;
+    assert!(evidence.contains("Sun 20 Dec 11:30pm"), "{evidence}");
+    let step = second.messages.last().unwrap().text();
+    assert!(step.contains(PAST_MIDNIGHT), "{step}");
+}
+
+#[test]
+fn mid_turn_clock_opens_a_sub_agent_started_late_with_the_senders_time_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, clock) = late_in_tokyo(dir.path());
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |request, _| {
+            let last = request.messages.last().unwrap();
+            let call = |name: &str, input: Value| {
+                Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use(name, name, input)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            };
+            if last.text().contains("Check the train.") {
+                return Ok(vec![
+                    ModelEvent::TextDelta("On time.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+            match &last.content[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == "subagent_spawn" => {
+                    let child: Value = serde_json::from_str(content).unwrap();
+                    call("subagent_wait", json!({"id": child["id"]}))
+                }
+                ContentBlock::ToolResult { .. } => Ok(vec![
+                    ModelEvent::TextDelta("It's on time.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]),
+                _ => {
+                    clock.advance(3 * 3_600_000);
+                    call("subagent_spawn", json!({"task": "Check the train."}))
+                }
+            }
+        },
+    )));
+    let mut req = TurnRequest::new("cli:trip", "Is our train on time?");
+    req.trust = Trust::Family;
+    req.friend_id = Some("pat".into());
+    daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let seen = model.requests();
+    let task = seen
+        .iter()
+        .map(|request| request.messages.last().unwrap().text())
+        .find(|text| text.contains("Check the train."))
+        .unwrap();
+    assert!(
+        task.contains("local_time: Sun 20 Dec 5:30pm, evening (Europe/London, Pat's time)"),
+        "{task}"
+    );
+}
+
 #[test]
 fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
     let dir = tempfile::tempdir().unwrap();
@@ -3537,5 +3722,232 @@ mod finished_cards_nobody_was_told_about {
         assert_eq!(desk.turns_in(10 * MINUTE), 0);
         desk.card("delivered", "pending", "She asked again");
         assert_eq!(desk.turns_in(10 * DAY), 3);
+    }
+}
+
+/// A wish somebody said yes to goes on being checked after it's made (#4137).
+mod things_somebody_goes_on_using {
+    use super::*;
+
+    const MINUTE: u64 = 60 * 1000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    const LIVE: &str = "desk/island/ferry-page/task.md";
+    const ARCHIVED: &str = "desk/island/_archive/ferry-page/task.md";
+    const DAILY: &str = "## Keep checking\n\nEvery: 1d\n\
+         Look at: https://ferry.example\nCompare with: https://timetable.example\n\n";
+
+    struct Desk {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        clock: Arc<ManualClock>,
+        daemon: Arc<Daemon>,
+        model: Arc<RecordingModel>,
+        scheduler: BackgroundScheduler,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_bundle(dir.path(), "checks", json!({}));
+            let noon = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+            let clock = Arc::new(ManualClock::new(noon));
+            let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+            let model = Arc::new(RecordingModel::new());
+            let config = SchedulerConfig::default();
+            let scheduler = BackgroundScheduler::new(daemon.clone(), model.clone(), config);
+            Self {
+                _dir: dir,
+                root,
+                clock,
+                daemon,
+                model,
+                scheduler,
+            }
+        }
+
+        fn card(&self, file: &str, status: &str, build: &str, section: &str) {
+            let now = ouro_arc::format_iso8601_utc(ouro_core::Clock::now_ms(&*self.clock));
+            let card = format!(
+                "---\nstatus: {status}\ncreated: '2026-12-10T11:58:00Z'\nupdated: '{now}'\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | build | — | — | {build} | |\n\n{section}## Next step\n"
+            );
+            write_file(&self.root, file, &card);
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            let mut prompts = self.model.prompts();
+            prompts.retain(|p| p.contains("one such check"));
+            prompts
+        }
+
+        /// How many checks start in `ms` from now.
+        fn checks_in(&self, ms: u64) -> usize {
+            let before = self.prompts().len();
+            for _ in 0..ms / (5 * MINUTE) {
+                self.clock.advance(5 * MINUTE);
+                let report = self.scheduler.tick();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+            }
+            self.prompts().len() - before
+        }
+
+        fn running(&self) -> Vec<String> {
+            let tasks = self.daemon.arc_store().unwrap().list_scheduled_tasks();
+            let tasks = tasks.unwrap().into_iter();
+            let on = tasks.filter(|t| t.enabled && t.id.starts_with("check-"));
+            on.map(|t| t.id).collect()
+        }
+    }
+
+    #[test]
+    fn a_go_on_a_wish_starts_one_check_that_outlives_its_card() {
+        let desk = Desk::new();
+        desk.card(LIVE, "processing", "in progress", DAILY);
+        assert_eq!(desk.checks_in(2 * DAY), 0);
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        assert_eq!(desk.running().len(), 1);
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        std::fs::remove_file(desk.root.join(LIVE)).unwrap();
+        desk.card(ARCHIVED, "done", "delivered", DAILY);
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        assert_eq!(desk.running().len(), 1);
+    }
+
+    #[test]
+    fn a_wish_still_being_talked_about_starts_none() {
+        let desk = Desk::new();
+        desk.card(LIVE, "drafting", "delivered", DAILY);
+        assert_eq!(desk.checks_in(3 * DAY), 0);
+        assert!(desk.running().is_empty());
+    }
+
+    #[test]
+    fn the_check_compares_with_the_real_world() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        assert_eq!(desk.checks_in(DAY + HOUR), 1);
+        let prompt = desk.prompts().pop().unwrap();
+        for said in [
+            "island/ferry-page",
+            "look up the same facts at the source",
+            "hasn't passed",
+            "set the card to `processing`",
+        ] {
+            assert!(prompt.contains(said), "{said}: {prompt}");
+        }
+        assert!(!prompt.contains("once a day"), "{prompt}");
+    }
+
+    #[test]
+    fn a_plan_on_paper_starts_none() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", "");
+        assert_eq!(desk.checks_in(3 * DAY), 0);
+    }
+
+    #[test]
+    fn a_check_goes_on_while_what_it_found_is_put_right() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        assert_eq!(desk.checks_in(DAY + HOUR), 1);
+        desk.card(LIVE, "processing", "pending", DAILY);
+        assert_eq!(desk.checks_in(DAY), 1);
+    }
+
+    #[test]
+    fn a_check_ends_with_its_section_or_card_and_starts_again_with_it() {
+        let desk = Desk::new();
+        for (status, section) in [("done", ""), ("cancelled", DAILY)] {
+            desk.card(LIVE, "done", "delivered", DAILY);
+            desk.checks_in(HOUR);
+            assert_eq!(desk.running().len(), 1, "{status}");
+            desk.card(LIVE, status, "delivered", section);
+            desk.checks_in(HOUR);
+            assert!(desk.running().is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_check_somebody_cancelled_stays_off_until_the_card_asks_for_another() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        let arc = desk.daemon.arc_store().unwrap();
+        arc.cancel_scheduled_task(&desk.running()[0]).unwrap();
+        assert_eq!(desk.checks_in(2 * DAY), 0);
+        desk.card(LIVE, "done", "delivered", "");
+        desk.checks_in(HOUR);
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        assert_eq!(desk.running().len(), 1);
+        desk.card(LIVE, "done", "delivered", &DAILY.replace("1d", "6h"));
+        assert_eq!(desk.checks_in(DAY), 4);
+    }
+
+    #[test]
+    fn a_renamed_card_keeps_its_one_check() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        let check = desk.running();
+        std::fs::remove_file(desk.root.join(LIVE)).unwrap();
+        desk.card("desk/island/boats/task.md", "done", "delivered", DAILY);
+        desk.checks_in(2 * DAY);
+        assert_eq!(desk.running(), check);
+    }
+
+    #[test]
+    fn a_card_gone_for_a_day_ends_its_check_unless_its_whole_desk_is() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        let (here, away) = (desk.root.join("desk"), desk.root.join("away"));
+        std::fs::rename(&here, &away).unwrap();
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        std::fs::create_dir(&here).unwrap();
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        std::fs::remove_dir(&here).unwrap();
+        std::fs::rename(&away, &here).unwrap();
+        std::fs::remove_file(desk.root.join(LIVE)).unwrap();
+        desk.checks_in(23 * HOUR);
+        assert_eq!(desk.running().len(), 1);
+        desk.checks_in(2 * HOUR);
+        assert!(desk.running().is_empty());
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        assert_eq!(desk.running().len(), 1);
+    }
+
+    #[test]
+    fn a_card_without_a_date_ends_its_check_too() {
+        let desk = Desk::new();
+        for section in [DAILY, "", DAILY, ""] {
+            let card = format!("---\nstatus: done\n---\n{section}");
+            write_file(&desk.root, LIVE, &card);
+            desk.checks_in(HOUR);
+            assert_eq!(desk.running().len(), usize::from(!section.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_check_runs_as_often_as_its_card_says_and_daily_when_that_cannot_be_read() {
+        for (every, checks, asks_for_one) in [
+            ("- **Every:** `12h`", 4, false),
+            ("Every: 0 9 * * *", 2, false),
+            ("Every: now and then", 2, true),
+            ("Every: 2027-01-05T10:00Z", 2, true),
+            ("Every: 0 0 30 2 *", 2, true),
+            ("How often: 2h", 2, true),
+        ] {
+            let desk = Desk::new();
+            let section = DAILY.replace("Every: 1d", every);
+            desk.card(LIVE, "done", "delivered", &section);
+            assert_eq!(desk.checks_in(2 * DAY), checks, "{every}");
+            let prompt = desk.prompts().pop().unwrap();
+            assert_eq!(prompt.contains("once a day"), asks_for_one, "{every}");
+        }
     }
 }

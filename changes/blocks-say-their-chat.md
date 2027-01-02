@@ -1,0 +1,1 @@
+When a provider's safety check blocks an agent's model, the agent can now look up which turn and which chat it was, and how far into the turn it came, with one `arc_query`. Every warning and other event recorded during a turn says the same, so two chats running at once can be told apart. Records from before this update don't have it.

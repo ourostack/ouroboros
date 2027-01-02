@@ -623,7 +623,7 @@ impl Host for Here<'_> {
     }
 
     fn look(&self) -> Look {
-        let Some(desc) = read_descriptor(self.bundle) else {
+        let Some(desc) = crate::contact_descriptor(self.bundle) else {
             return Look::default();
         };
         let started = desc.started_at_ms;

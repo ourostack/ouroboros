@@ -1,5 +1,6 @@
-//! A paused agent answers whoever writes to it and starts nothing itself. Each chat sense runs
-//! this with the real host and a stand-in for its chat service.
+//! A paused agent answers whoever writes to it and starts nothing itself, and says itself that it
+//! was paused or resumed. Each chat sense runs this with the real host and a stand-in for its chat
+//! service.
 #![allow(clippy::unwrap_used)]
 
 use ouro_arc::ArcStore;
@@ -21,8 +22,15 @@ pub const WAIT: Duration = ouro_sense_sdk::testing::PATIENCE;
 struct Answers;
 
 impl TurnRunner for Answers {
-    fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
-        TurnReply::Text("At dock A.".into())
+    fn run(&self, turn: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+        let words = if turn.text.contains("just paused you") {
+            "On hold now."
+        } else if turn.text.contains("just resumed you") {
+            "Back at it."
+        } else {
+            "At dock A."
+        };
+        TurnReply::Text(words.into())
     }
     fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
         TurnReply::Silent
@@ -90,13 +98,13 @@ pub fn check(
     let check_in = || host.send_proactive(sense, chat, "Good morning.", "check-in");
 
     say("101", "/pause");
-    heard("Paused.");
+    heard("On hold now.");
     say("102", "Where should we meet?");
     heard("At dock A.");
     check_in().unwrap_err();
     assert!(!sent().contains("Good morning."), "{}", sent());
     say("103", "/resume");
-    heard("Resumed.");
+    heard("Back at it.");
     check_in().unwrap();
     heard("Good morning.");
 }

@@ -5,7 +5,7 @@ import * as path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getVaultServerUrlCandidates, normalizeVaultServerUrl } from "../heart/identity"
 import {
-  localSecretFile, localSecretPlatform, openLocalSecretStore, secretToolAvailable,
+  canSealHere, localSecretFile, localSecretPlatform, openLocalSecretStore, secretServiceAnswers, secretToolAvailable,
   type LocalSecretDeps, type LocalSecretSlot, type LocalSecretStoreKind,
 } from "./local-secret-store"
 
@@ -140,7 +140,7 @@ function missingSecureStoreMessage(config: VaultUnlockConfig): string {
     "",
     "On macOS, Ouro uses Keychain automatically.",
     "On Windows, Ouro uses a CurrentUser DPAPI-encrypted local file automatically.",
-    "On Linux/WSL, install and configure Secret Service/libsecret, or choose the explicit plaintext fallback on a trusted machine.",
+    "On Linux/WSL, Ouro uses the Secret Service, or a file sealed to this machine where none answers. This machine has neither a Secret Service nor a readable /etc/machine-id: add one, or choose the explicit plaintext fallback on a trusted machine.",
     `On a headless appliance, set ${VAULT_UNLOCK_STORE_ENV}=plaintext-file for the ouro service and every ouro command (hatch, vault, up) so they all use the plaintext fallback.`,
     "",
     config.agentName
@@ -291,8 +291,12 @@ export function resolveVaultUnlockStore(
     return { kind: "windows-dpapi", secure: true, location: localSecretFile("windows-dpapi", slot, deps) }
   }
 
-  if (currentPlatform === "linux" && secretToolAvailable(deps)) {
+  if (currentPlatform === "linux" && secretServiceAnswers(slot, deps)) {
     return { kind: "linux-secret-service", secure: true, location: "Secret Service via secret-tool" }
+  }
+
+  if (currentPlatform === "linux" && canSealHere(deps)) {
+    return { kind: "sealed-file", secure: false, location: localSecretFile("sealed-file", slot, deps) }
   }
 
   throw new Error(missingSecureStoreMessage(canonicalConfig))
@@ -342,7 +346,26 @@ interface LocatedVaultUnlock {
   loaded: { secret: string; source: VaultUnlockConfig } | null
 }
 
+/** Whether a sealed copy here is newer than what any other store holds: Linux keeps one only until another store takes the unlock. */
+function sealedIsNewest(deps: VaultUnlockDeps): boolean {
+  return localSecretPlatform(deps) === "linux"
+}
+
+/** Removes the sealed copy of an unlock that another store on Linux has just taken. */
+function dropSealedCopy(config: VaultUnlockConfig, deps: VaultUnlockDeps): void {
+  const sealed = openLocalSecretStore("sealed-file", deps)
+  for (const candidate of vaultConfigCandidates(config)) {
+    sealed.remove(unlockSlot(candidate))
+    sealed.remove(loginSlot(candidate, "password"))
+  }
+}
+
 function locateVaultUnlock(config: VaultUnlockConfig, deps: VaultUnlockDeps): LocatedVaultUnlock {
+  if (sealedIsNewest(deps) && requestedStoreKind(deps) === "auto") {
+    const store = resolveVaultUnlockStore(config, { ...deps, store: "sealed-file" })
+    const loaded = readFromStore(config, store, deps)
+    if (loaded) return { store, loaded }
+  }
   let primary: LocatedVaultUnlock
   try {
     const store = resolveVaultUnlockStore(config, deps)
@@ -475,6 +498,7 @@ export function storeVaultUnlockSecret(
 
   const store = resolveVaultUnlockStore(canonicalConfig, deps)
   openLocalSecretStore(store.kind, deps).write(unlockSlot(canonicalConfig), trimmed)
+  if (sealedIsNewest(deps) && store.kind !== "sealed-file") dropSealedCopy(canonicalConfig, deps)
   if (canonicalConfig.agentName) {
     clearVaultUnlockRejection(bitwardenAppDataDir(canonicalConfig.agentName, canonicalConfig, deps.homeDir))
   }

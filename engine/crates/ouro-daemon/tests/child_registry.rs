@@ -7,9 +7,9 @@
 //! model replies with that tool's whole result, so each check reads what the tool returned.
 
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, Role, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, Usage,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest};
@@ -619,7 +619,7 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     read_only.sort();
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
-    for private in ["look_up", "arc_query", "desk_search"] {
+    for private in ["arc_query", "desk_search"] {
         assert!(!read_only.iter().any(|name| name == private));
     }
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));
@@ -709,8 +709,9 @@ impl ToolExecutor for Acts {
 }
 
 /// A child told to `WORK` acts once, then acts again and hangs in one step. Once it has the results
-/// of that step, its report is all it was told.
-struct Works;
+/// of that step, its report is all it was told. One told to `STALL` reports that at once, unless
+/// the daemon is to die in its first request, which is then noted in this file and never ends.
+struct Works(Option<PathBuf>);
 
 impl ModelExecutor for Works {
     fn complete(
@@ -719,6 +720,15 @@ impl ModelExecutor for Works {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let task = serde_json::to_string(&request.messages[0].content).unwrap();
+        if task.contains("STALL") && !task.contains("/tool") {
+            if let Some(did) = &self.0 {
+                std::fs::write(did, "hang\n").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            return Ok(reply(serde_json::to_string(&request.messages).unwrap()));
+        }
         if !task.contains("WORK") || task.contains("/tool") {
             return GatedModel(Arc::default()).complete(request, cancel);
         }
@@ -748,7 +758,7 @@ fn worker(root: &Path) -> Daemon {
 const STEPS: &str = "subagent_steps";
 
 /// Re-entered by the test below: a daemon whose child acts, for the test to kill. The bundle
-/// arrives on stdin.
+/// and the child's task arrive on stdin.
 #[test]
 #[ignore = "child-process helper; run by the test below"]
 fn daemon_that_dies_while_its_child_acts() {
@@ -759,16 +769,19 @@ fn daemon_that_dies_while_its_child_acts() {
     }
     let root = PathBuf::from(line.trim());
     let daemon = worker(&root);
-    let model: Arc<dyn ModelExecutor> = Arc::new(Works);
-    let input = json!({"task": "WORK", "allowed_tools": ["act", "hang"], "max_steps": 3});
+    let mut task = String::new();
+    std::io::stdin().read_line(&mut task).unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(Works(Some(root.join("did.txt"))));
+    let input = json!({"task": task.trim(), "allowed_tools": ["act", "hang"], "max_steps": 3});
     let spawned = call(&daemon, &model, "job", "subagent_spawn", input);
     std::fs::write(root.join("id.tmp"), spawned["id"].as_str().unwrap()).unwrap();
     std::fs::rename(root.join("id.tmp"), root.join("id.txt")).unwrap();
     std::thread::sleep(Duration::from_secs(600));
 }
 
-#[test]
-fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
+/// Kills a daemon whose child has saved that many `steps` and goes on with the child in the next one, whose clock is
+/// `away` later. Returns everything the child was told, and what it did.
+fn goes_on_after(task: &str, steps: u64, away: Duration) -> (String, String) {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());
     let helper = "child_registry::daemon_that_dies_while_its_child_acts";
@@ -778,7 +791,7 @@ fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    writeln!(dying.stdin.take().unwrap(), "{}", root.display()).unwrap();
+    writeln!(dying.stdin.take().unwrap(), "{}\n{task}", root.display()).unwrap();
     let did = || std::fs::read_to_string(root.join("did.txt")).unwrap_or_default();
     let give_up = Instant::now() + PATIENCE;
     while !did().contains("hang") || !root.join("id.txt").exists() {
@@ -789,16 +802,35 @@ fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
     dying.wait().unwrap();
     let id = std::fs::read_to_string(root.join("id.txt")).unwrap();
 
-    let daemon = Arc::new(worker(&root));
+    let now = ouro_core::SystemClock.now_ms() + away.as_millis() as u64;
+    let daemon = Arc::new(worker(&root).with_clock(Arc::new(ManualClock::new(now))));
     assert_eq!(record(&daemon, &id)["state"], "running", "it can go on");
-    let model: Arc<dyn ModelExecutor> = Arc::new(Works);
+    let model: Arc<dyn ModelExecutor> = Arc::new(Works(None));
     let config = ControlConfig::default();
     let _server = ControlServer::start(daemon.clone(), model.clone(), None, config).unwrap();
     let wait = json!({"id": id, "timeout_ms": WAIT.as_millis() as u64});
     let result = call(&daemon, &model, "job", "subagent_wait", wait);
     assert_eq!(result["status"], "completed", "{result}");
-    assert_eq!(did(), "act 1\nact 2\nhang 3\n", "nothing was done twice");
-    let told = result["summary"].as_str().unwrap();
+    let usage = &result["usage"];
+    assert_eq!(
+        usage["input_tokens"], 1,
+        "only its report says what it used"
+    );
+    let taken = &record(&daemon, &id)["taken_over"];
+    assert_eq!(
+        taken[0]["after_steps"], steps,
+        "its record still says so: {taken}"
+    );
+    let store = daemon.arc_store().unwrap();
+    assert!(store.list(STEPS).unwrap().is_empty(), "they go with it");
+    assert!(store.list("subagent_ended_calls").unwrap().is_empty());
+    (result["summary"].as_str().unwrap().into(), did())
+}
+
+#[test]
+fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
+    let (told, did) = goes_on_after("WORK", 2, Duration::ZERO);
+    assert_eq!(did, "act 1\nact 2\nhang 3\n", "nothing was done twice");
     for part in [
         "did act 1",
         "did act 2",
@@ -807,19 +839,15 @@ fn a_child_goes_on_after_its_daemon_died_and_does_nothing_twice() {
     ] {
         assert!(told.contains(part), "no {part:?} in {told}");
     }
-    let usage = &result["usage"];
-    assert_eq!(
-        usage["input_tokens"], 1,
-        "only its report says what it used"
-    );
-    let taken = &record(&daemon, &id)["taken_over"];
-    assert_eq!(
-        taken[0]["after_steps"], 2,
-        "its record still says so: {taken}"
-    );
-    let store = daemon.arc_store().unwrap();
-    assert!(store.list(STEPS).unwrap().is_empty(), "they go with it");
-    assert!(store.list("subagent_ended_calls").unwrap().is_empty());
+    assert!(!told.contains("time_utc: "), "it knows the time: {told}");
+}
+
+#[test]
+fn a_child_that_goes_on_hours_later_is_told_the_time() {
+    for (task, steps) in [("WORK", 2), ("STALL", 0)] {
+        let (told, _) = goes_on_after(task, steps, Duration::from_secs(2 * 3600));
+        assert_eq!(told.matches("time_utc: ").count(), 1, "{task}: {told}");
+    }
 }
 
 /// Leaves child `id` of `job` as a daemon that is gone would, with `steps` if it had saved any.

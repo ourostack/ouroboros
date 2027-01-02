@@ -8,7 +8,7 @@ use ouro_sense_sdk::{
     code, method,
 };
 use sense_a2a::crypto::message_id;
-use sense_a2a::seen::MemorySeenLedger;
+use sense_a2a::seen::{FileSeenLedger, MemorySeenLedger, SeenLedger};
 use sense_a2a::{
     A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, ShutdownSignal,
     board_file_in, bundle_state_dir, load_peers_file, peers_file_in, publish_own_did,
@@ -125,15 +125,28 @@ struct Rig {
 
 impl Rig {
     fn new(url: Option<&str>, relay: Option<Arc<RelayClient>>) -> Self {
-        let peer_did = did();
+        Self::with_identity(url, relay, A2AIdentity::generate().unwrap(), None, None)
+    }
+
+    fn with_identity(
+        url: Option<&str>,
+        relay: Option<Arc<RelayClient>>,
+        identity: A2AIdentity,
+        receipts_file: Option<&Path>,
+        peer_did: Option<String>,
+    ) -> Self {
+        let peer_did = peer_did.unwrap_or_else(did);
         let telemetry = Arc::new(MemorySink::default());
-        let handler = A2AHandler::new(
-            A2AIdentity::generate().unwrap(),
+        let mut handler = A2AHandler::new(
+            identity,
             HashMap::from([(peer_did.clone(), endpoint(&peer_did, url))]),
             relay,
             Arc::new(ShutdownSignal::default()),
             telemetry.clone(),
         );
+        if let Some(path) = receipts_file {
+            handler.open_outbound_receipts(path.to_path_buf()).unwrap();
+        }
         Self {
             handler,
             telemetry,
@@ -289,6 +302,7 @@ fn a_task_the_peer_turned_down_is_refused_and_a_taken_one_is_delivered() {
         assert_eq!(err.code, code::TERMINAL, "{key}");
         assert!(err.message.contains(said), "{key}: {}", err.message);
     }
+
     assert_eq!(rig.send("k-submitted").unwrap(), "direct:k-submitted");
     assert_eq!(rig.send("k-message").unwrap(), "direct:k-message");
     let states: Vec<Value> = rig
@@ -378,7 +392,7 @@ fn a_v1_peer_that_says_replayed_may_have_refused_it_before_so_it_is_not_delivere
 }
 
 #[test]
-fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
+fn an_unrecognized_acknowledgement_is_uncertain_and_never_relayed() {
     let (url, asked) = peer(vec![
         (200, "<html>tunnel offline</html>"),
         (502, "bad gateway"),
@@ -395,24 +409,15 @@ fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
     let rig = Rig::new(Some(&url), Some(relay));
 
     for key in ["k-page", "k-gateway", "k-other-id", "k-null-id"] {
-        assert_eq!(rig.send(key).unwrap(), format!("relay:{key}"));
+        let error = rig.send(key).unwrap_err();
+        assert_eq!(error.code, code::UNCONFIRMED);
+        assert!(error.message.contains("Do not resend"), "{error:?}");
     }
     let asked = asked.lock().unwrap();
     let queued = queued.lock().unwrap();
-    assert_eq!(queued.len(), 4);
-    for (direct, relayed) in asked.iter().zip(queued.iter()) {
-        assert_eq!(relayed["path"], format!("/a2a/{}", rig.peer_did));
-        assert_eq!(&relayed["body"]["parts"][0]["data"], sealed_in(direct));
-    }
-    let arrived: Vec<Value> = rig
-        .events("a2a_delivered")
-        .into_iter()
-        .map(|e| e.attrs["direct_may_have_arrived"].clone())
-        .collect();
-    assert_eq!(
-        arrived,
-        [json!(false), json!(true), json!(false), json!(false)]
-    );
+    assert_eq!(asked.len(), 4);
+    assert!(queued.is_empty());
+    assert!(rig.events("a2a_delivered").is_empty());
 }
 
 #[test]
@@ -440,10 +445,10 @@ fn an_unreached_peer_without_a_relay_is_retryable_and_says_whether_it_may_have_a
     let (url, _) = peer(vec![(504, "gateway timeout")]);
     let rig = Rig::new(Some(&url), None);
     let err = rig.send("k-timeout").unwrap_err();
-    assert_eq!(err.code, code::RETRYABLE);
+    assert_eq!(err.code, code::UNCONFIRMED);
     for said in [
         "HTTP 504 that is not a JSON-RPC answer",
-        "and this sense uses no relay; it may have been delivered",
+        "it may have been delivered",
     ] {
         assert!(err.message.contains(said), "{}", err.message);
     }
@@ -498,24 +503,24 @@ fn a_busy_peer_is_retryable_and_never_relayed() {
 
 #[test]
 fn a_relay_that_fails_too_is_reported_with_both_rungs() {
-    let (url, _) = peer(vec![(200, "not json")]);
+    let (url, _) = peer(vec![(404, "not found")]);
     let (relay, queued) = relay(503);
     let rig = Rig::new(Some(&url), Some(relay));
 
     let err = rig.send("k").unwrap_err();
-    assert_eq!(err.code, code::RETRYABLE);
+    assert_eq!(err.code, code::UNCONFIRMED);
     assert!(
         err.message.contains(
-            "not reachable directly (HTTP 200 that is not a JSON-RPC answer) or through the relay"
+            "not reachable directly (HTTP 404 that is not a JSON-RPC answer) or through the relay"
         ) && err
             .message
-            .ends_with("(it answered HTTP 503); it was not delivered"),
+            .contains("(it answered HTTP 503); it may have been delivered"),
         "{}",
         err.message
     );
     assert_eq!(
         err.data,
-        Some(json!({"verdict": "unreached", "may_have_arrived": false}))
+        Some(json!({"verdict": "unreached", "may_have_arrived": true}))
     );
     assert_eq!(queued.lock().unwrap().len(), 1);
 }
@@ -539,13 +544,28 @@ impl Agent {
     }
 
     fn of(identity: A2AIdentity) -> Self {
-        let (host, connector) = MockHost::new("tok", Limits::default(), true);
+        Self::configured(identity, None)
+    }
+
+    fn configured(identity: A2AIdentity, state: Option<&Path>) -> Self {
+        Self::with_ack(identity, state, true)
+    }
+
+    fn with_ack(identity: A2AIdentity, state: Option<&Path>, auto_ack: bool) -> Self {
+        let (host, connector) = MockHost::new("tok", Limits::default(), auto_ack);
         let telemetry = Arc::new(MemorySink::default());
+        let mut config = A2AConfig::new("agent", "127.0.0.1:0", "http://127.0.0.1");
+        let seen: Arc<dyn SeenLedger> = if let Some(state) = state {
+            config.outbound_receipts_file = Some(state.join("receipts.json"));
+            Arc::new(FileSeenLedger::open(&state.join("seen"), ouro_sense_sdk::now_ms()).unwrap())
+        } else {
+            Arc::new(MemorySeenLedger::default())
+        };
         let sense = A2ASense::start(
-            A2AConfig::new("agent", "127.0.0.1:0", "http://127.0.0.1"),
+            config,
             "tok",
             identity,
-            Arc::new(MemorySeenLedger::default()),
+            seen,
             None,
             Arc::new(connector),
             telemetry.clone(),
@@ -1062,4 +1082,357 @@ fn a_paused_agent_answers_a_peer_and_starts_nothing() {
     assert!(asked.lock().unwrap().is_empty());
     rig.send("out:a2a:a2a:question:1").unwrap();
     assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_a2a_receipt_survives_a_restart() {
+    let (url, asked) = peer(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"TASK_STATE_SUBMITTED"}}}"#,
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("outbound-receipts.json");
+    let identity = A2AIdentity::generate().unwrap();
+    let first = Rig::with_identity(Some(&url), None, identity.clone(), Some(&receipts), None);
+    let peer_did = first.peer_did.clone();
+
+    assert_eq!(first.send("after-restart").unwrap(), "direct:after-restart");
+    drop(first);
+
+    let second = Rig::with_identity(Some(&url), None, identity, Some(&receipts), Some(peer_did));
+    assert_eq!(
+        second.send("after-restart").unwrap(),
+        "direct:after-restart"
+    );
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_no_reply_receipt_survives_a_restart_after_a_peer_is_added() {
+    let (url, asked) = peer(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"TASK_STATE_SUBMITTED"}}}"#,
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("outbound-receipts.json");
+    let identity = A2AIdentity::generate().unwrap();
+    let peer_did = did();
+    let key = "out:t:skip";
+    let params = message(&peer_did, key);
+
+    let mut first = A2AHandler::new(
+        identity.clone(),
+        HashMap::new(),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(MemorySink::default()),
+    );
+    first.open_outbound_receipts(receipts.clone()).unwrap();
+    let skipped = first.outbound(params.clone()).unwrap();
+    assert_eq!(skipped.external_message_id, format!("a2a-no-reply:{key}"));
+    drop(first);
+
+    let mut second = A2AHandler::new(
+        identity,
+        HashMap::from([(peer_did.clone(), endpoint(&peer_did, Some(&url)))]),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(MemorySink::default()),
+    );
+    second.open_outbound_receipts(receipts).unwrap();
+    assert_eq!(second.outbound(params).unwrap(), skipped);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "the receipt avoids delivery"
+    );
+}
+
+#[test]
+fn uncertain_a2a_delivery_is_not_repeated_after_a_restart_or_relayed() {
+    for (status, body) in [
+        (504, "acknowledgement lost"),
+        (200, "broken acknowledgement"),
+    ] {
+        let (url, asked) = peer(vec![(status, body)]);
+        let (relay, queued) = relay(200);
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = dir.path().join("receipts.json");
+        let identity = A2AIdentity::generate().unwrap();
+        let first = Rig::with_identity(
+            Some(&url),
+            Some(relay.clone()),
+            identity.clone(),
+            Some(&receipts),
+            None,
+        );
+        let peer_did = first.peer_did.clone();
+        let error = first.send("uncertain").unwrap_err();
+        assert_eq!(error.code, code::UNCONFIRMED);
+        assert!(error.message.contains("Do not resend"), "{error:?}");
+        drop(first);
+        let second = Rig::with_identity(
+            Some(&url),
+            Some(relay),
+            identity,
+            Some(&receipts),
+            Some(peer_did),
+        );
+        let error = second.send("uncertain").unwrap_err();
+        assert_eq!(error.code, code::UNCONFIRMED);
+        assert!(error.message.contains("Do not resend"), "{error:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(queued.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_refused_a2a_send_can_be_attempted_after_a_restart() {
+    let (url, asked) = peer(vec![
+        (
+            200,
+            r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32003,"message":"refused"}}"#,
+        ),
+        (
+            200,
+            r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"TASK_STATE_SUBMITTED"}}}"#,
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("receipts.json");
+    let identity = A2AIdentity::generate().unwrap();
+    let first = Rig::with_identity(Some(&url), None, identity.clone(), Some(&receipts), None);
+    let peer_did = first.peer_did.clone();
+    assert_eq!(first.send("refused").unwrap_err().code, code::TERMINAL);
+    drop(first);
+    let second = Rig::with_identity(Some(&url), None, identity, Some(&receipts), Some(peer_did));
+    assert_eq!(second.send("refused").unwrap(), "direct:refused");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_isolated_durable_peer_accepts_once_when_its_acknowledgement_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer_state = dir.path().join("peer");
+    let identity = A2AIdentity::generate().unwrap();
+    let bob = Agent::configured(identity.clone(), Some(&peer_state));
+    let contact = bob.contact();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}/", server.server_addr().to_ip().unwrap());
+    let peer_url = contact.direct_url.clone().unwrap();
+    let proxy = std::thread::spawn(move || {
+        let mut request = server.recv().unwrap();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let accepted = ureq::post(&peer_url)
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .unwrap();
+        let answer: Value = serde_json::from_str(&accepted.into_string().unwrap()).unwrap();
+        assert_eq!(answer["result"]["status"]["state"], "TASK_STATE_SUBMITTED");
+        request
+            .respond(tiny_http::Response::from_string("acknowledgement lost").with_status_code(504))
+            .unwrap();
+    });
+    let receipts = dir.path().join("sender-receipts.json");
+    let sender = A2AIdentity::generate().unwrap();
+    let first = Rig::with_identity(
+        Some(&proxy_url),
+        None,
+        sender.clone(),
+        Some(&receipts),
+        Some(contact.peer_did.clone()),
+    );
+    let error = first.send("lost-peer-ack").unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED);
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "hello, peer");
+    proxy.join().unwrap();
+    drop(first);
+    bob.sense.stop();
+    let restarted = Agent::configured(identity, Some(&peer_state));
+    let contact = restarted.contact();
+    let second = Rig::with_identity(
+        contact.direct_url.as_deref(),
+        None,
+        sender,
+        Some(&receipts),
+        Some(contact.peer_did),
+    );
+    let error = second.send("lost-peer-ack").unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED);
+    assert!(error.message.contains("previous A2A send"), "{error:?}");
+    assert_eq!(
+        FileSeenLedger::open(&peer_state.join("seen"), ouro_sense_sdk::now_ms())
+            .unwrap()
+            .len(),
+        1
+    );
+    restarted.sense.stop();
+}
+
+#[test]
+fn a_receipt_write_failure_after_peer_acceptance_keeps_the_pending_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().join("receipts.json");
+    let blocked_write = receipts.with_extension("tmp");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.server_addr().to_ip().unwrap());
+    let peer = std::thread::spawn(move || {
+        let mut request = server.recv().unwrap();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        std::fs::create_dir(&blocked_write).unwrap();
+        request.respond(tiny_http::Response::from_string(json!({
+            "jsonrpc": "2.0", "id": body["id"], "result": {"status": {"state": "TASK_STATE_SUBMITTED"}}
+        }).to_string())).unwrap();
+    });
+    let identity = A2AIdentity::generate().unwrap();
+    let first = Rig::with_identity(Some(&url), None, identity.clone(), Some(&receipts), None);
+    let peer_did = first.peer_did.clone();
+    assert_eq!(
+        first.send("accepted-before-write").unwrap_err().code,
+        code::UNCONFIRMED
+    );
+    peer.join().unwrap();
+    drop(first);
+    let second = Rig::with_identity(Some(&url), None, identity, Some(&receipts), Some(peer_did));
+    let error = second.send("accepted-before-write").unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED);
+    assert!(error.message.contains("previous A2A send"), "{error:?}");
+}
+
+#[test]
+fn a_definitely_unsent_relay_attempt_remains_retryable_after_restart() {
+    for full_inbox in [true, false] {
+        let script = if full_inbox {
+            vec![
+                (507, r#"{"error":"inbox_full"}"#),
+                (200, r#"{"taskId":"accepted"}"#),
+            ]
+        } else {
+            vec![(200, r#"{"taskId":"accepted"}"#)]
+        };
+        let (working_url, asked) = peer(script);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let closed = format!("http://{}/", near.local_addr().unwrap());
+        let first_url = if full_inbox { &working_url } else { &closed };
+        let identity = A2AIdentity::generate().unwrap();
+        let first_relay = Arc::new(RelayClient::new(first_url, &identity).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = dir.path().join("receipts.json");
+        let first = Rig::with_identity(
+            None,
+            Some(first_relay),
+            identity.clone(),
+            Some(&receipts),
+            None,
+        );
+        let peer_did = first.peer_did.clone();
+        let error = first.send("unsent-relay").unwrap_err();
+        assert_eq!(error.code, code::RETRYABLE);
+        assert_eq!(error.data.as_ref().unwrap()["may_have_arrived"], false);
+        drop(first);
+        let second_relay = Arc::new(RelayClient::new(&working_url, &identity).unwrap());
+        let second = Rig::with_identity(
+            None,
+            Some(second_relay),
+            identity,
+            Some(&receipts),
+            Some(peer_did),
+        );
+        assert_eq!(second.send("unsent-relay").unwrap(), "relay:unsent-relay");
+        assert_eq!(asked.lock().unwrap().len(), if full_inbox { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn confirmed_delivery_is_not_repeated_after_both_isolated_senses_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer_state = dir.path().join("peer");
+    let sender_state = dir.path().join("sender");
+    let peer_identity = A2AIdentity::generate().unwrap();
+    let sender_identity = A2AIdentity::generate().unwrap();
+    let bob = Agent::configured(peer_identity.clone(), Some(&peer_state));
+    let alice = Agent::configured(sender_identity.clone(), Some(&sender_state));
+    alice.sense.handler().register_peer(bob.contact());
+    let receipt = alice.say(&bob.did(), None, "confirmed-restart", "synthetic hello");
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "synthetic hello");
+    alice.sense.stop();
+    bob.sense.stop();
+    let bob = Agent::configured(peer_identity, Some(&peer_state));
+    let alice = Agent::configured(sender_identity, Some(&sender_state));
+    alice.sense.handler().register_peer(bob.contact());
+    assert_eq!(
+        alice.say(&bob.did(), None, "confirmed-restart", "synthetic hello"),
+        receipt
+    );
+    while let Some(frame) = bob.host.recv(Duration::ZERO) {
+        assert!(
+            !matches!(frame, Frame::Request { method: name, .. } if name == method::INBOUND),
+            "no second inbound message"
+        );
+    }
+    assert_eq!(
+        FileSeenLedger::open(&peer_state.join("seen"), ouro_sense_sdk::now_ms())
+            .unwrap()
+            .len(),
+        1
+    );
+    alice.sense.stop();
+    bob.sense.stop();
+}
+
+#[test]
+fn a_refusal_from_an_isolated_peer_remains_unsent_after_both_sides_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer_state = dir.path().join("peer");
+    let receipts = dir.path().join("sender-receipts.json");
+    let peer_identity = A2AIdentity::generate().unwrap();
+    let sender_identity = A2AIdentity::generate().unwrap();
+    let bob = Agent::with_ack(peer_identity.clone(), Some(&peer_state), false);
+    let contact = bob.contact();
+    let first = Rig::with_identity(
+        contact.direct_url.as_deref(),
+        None,
+        sender_identity.clone(),
+        Some(&receipts),
+        Some(contact.peer_did),
+    );
+    let error = std::thread::scope(|scope| {
+        let send = scope.spawn(|| first.send("refused-real-peer"));
+        let Some(Frame::Request { id, .. }) = bob.host.next_method(method::INBOUND) else {
+            panic!("the peer never asked its host");
+        };
+        assert!(
+            bob.host
+                .refuse(id, RpcError::new(code::FORBIDDEN, "synthetic refusal"))
+        );
+        send.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, code::RETRYABLE);
+    assert_eq!(error.data.as_ref().unwrap()["verdict"], "refused");
+    drop(first);
+    bob.sense.stop();
+    let bob = Agent::configured(peer_identity, Some(&peer_state));
+    assert_eq!(
+        FileSeenLedger::open(&peer_state.join("seen"), ouro_sense_sdk::now_ms())
+            .unwrap()
+            .len(),
+        0
+    );
+    let contact = bob.contact();
+    let second = Rig::with_identity(
+        contact.direct_url.as_deref(),
+        None,
+        sender_identity,
+        Some(&receipts),
+        Some(contact.peer_did),
+    );
+    assert_eq!(
+        second.send("refused-real-peer").unwrap(),
+        "direct:refused-real-peer"
+    );
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "hello, peer");
+    bob.sense.stop();
 }

@@ -75,7 +75,7 @@ impl Opening {
         let scale = if others <= own / 4.0 {
             Some(counted as f64 / (own + others))
         } else {
-            last.filter(|l| l.model == model).and_then(|l| l.scale)
+            last.and_then(|l| l.scale_for(model))
         };
         let parts = parts.into_iter().map(|(kind, name, tokens)| Part {
             kind,
@@ -89,6 +89,11 @@ impl Opening {
             scale,
             parts: parts.collect(),
         }
+    }
+
+    /// What `model` counts for each estimated token, if this is a count of its own.
+    pub(crate) fn scale_for(&self, model: &str) -> Option<f64> {
+        self.scale.filter(|_| self.model == model)
     }
 
     pub fn total(&self) -> u64 {

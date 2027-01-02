@@ -101,10 +101,12 @@ impl LaneSampler {
         let mut tried = Vec::new();
         let mut blocked = String::new();
         let mut nobody_answered = false;
+        let mut blocked_at = None;
         loop {
             let next = match (&answer, request.fallback.take()) {
                 (Err(ouro_core::ModelError::RefusedForNow { category, fallback }), _) => {
                     blocked.clone_from(category);
+                    blocked_at.get_or_insert_with(|| SystemClock.now_ms());
                     tried.clone_from(&fallback.tried);
                     Some(fallback.as_ref().clone())
                 }
@@ -147,7 +149,7 @@ impl LaneSampler {
             let by = request.fallback.as_ref().filter(|_| answer.is_ok());
             self.telemetry.emit(TelemetryEvent::model_blocked(
                 "daemon",
-                SystemClock.now_ms(),
+                blocked_at.unwrap_or_else(|| SystemClock.now_ms()),
                 LaneName::Inner.as_str(),
                 &tried,
                 by.map(|f| f.to.as_str()),

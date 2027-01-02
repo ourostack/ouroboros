@@ -32,6 +32,7 @@ use ouro_sense_sdk::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -342,6 +343,27 @@ impl TeamsSense {
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
+    }
+
+    /// `who` writes `text` in `chat`; returns once the host has it.
+    pub(crate) fn writes(&self, who: &str, chat: &str, text: &str, meta: Value) {
+        static NTH: AtomicUsize = AtomicUsize::new(0);
+        let nth = NTH.fetch_add(1, Ordering::SeqCst);
+        let ack = self
+            .client
+            .send_inbound(&ouro_sense_sdk::InboundParams {
+                idempotency_key: format!("written-{nth}"),
+                transport: "teams".into(),
+                conversation_id: chat.into(),
+                thread_id: None,
+                sender_external_id: who.into(),
+                sent_at: 0,
+                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
+                attachments: Vec::new(),
+                transport_meta: meta,
+            })
+            .unwrap();
+        assert!(ack.accepted, "{ack:?}");
     }
 
     pub(crate) fn close(self, daemon: &Daemon) {
@@ -1333,7 +1355,7 @@ fn a_provider_failure_at_step_two_keeps_step_one_in_saved_history() {
     assert_eq!(model.count(), 2);
 
     // Step 1's call and its result were saved before step 2's request went out.
-    let (_, saved) = saved_history(&root, "cli");
+    let (_, mut saved) = saved_history(&root, "cli");
     assert_eq!(saved.len(), 3, "{saved:?}");
     assert_eq!(saved[0].role, Role::User);
     // The user turn is saved with the harness's evidence in front of what the sender wrote.
@@ -1357,7 +1379,9 @@ fn a_provider_failure_at_step_two_keeps_step_one_in_saved_history() {
     };
     assert_eq!(tool_use_id, "call-list-1");
     assert!(!is_error, "{content}");
-    // The saved steps are what step 2 was asked to continue from.
+    // The saved steps are what step 2 was asked to continue from, but for the turn's clock, which
+    // is saved and never sent.
+    assert!(saved[0].turn_clock.take().is_some());
     assert_eq!(without_cache_marks(&model.requests()[1].messages), saved);
 }
 

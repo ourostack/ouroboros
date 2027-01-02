@@ -5,6 +5,8 @@
 //! is held in zeroized process memory and registered with [`SecretRedactor`] so it cannot leak
 //! into logs, telemetry, errors, or HTTP responses.
 
+#[cfg(target_os = "linux")]
+use crate::linux_keyring::LinuxKeyring;
 use ouro_core::macos_keychain as mac;
 pub(crate) use ouro_core::ouro_cli::output_by;
 use ouro_core::redact::SecretRedactor;
@@ -12,9 +14,12 @@ use ouro_core::{ModelError, NotYet};
 use ouro_vault::AgentVault;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(test, feature = "stand-in"))
+))]
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -26,6 +31,9 @@ pub enum CredentialSource {
     Memory,
     Vault,
     Keychain,
+    /// A file sealed to this machine and user, where no Linux keyring answers.
+    #[serde(rename = "sealed-file")]
+    SealedFile,
     File,
     Stdin,
     Env,
@@ -38,6 +46,7 @@ impl CredentialSource {
             Self::Memory => "memory",
             Self::Vault => "vault",
             Self::Keychain => "keychain",
+            Self::SealedFile => "sealed-file",
             Self::File => "file",
             Self::Stdin => "stdin",
             Self::Env => "env",
@@ -121,6 +130,12 @@ pub struct CredentialStatus {
     pub source: Option<CredentialSource>,
     pub vault_configured: bool,
     pub keychain_backend: &'static str,
+    /// Why a credential that may be here couldn't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Set when it is the vault's because this machine's own couldn't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_instead: Option<VaultInstead>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -187,6 +202,41 @@ impl VaultSecretBackend for MemoryVaultBackend {
     }
 }
 
+/// Why a store that showed no item may still hold one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unseen {
+    /// It lists the item but won't show it.
+    Locked,
+    /// It didn't answer in time.
+    Slow,
+    /// It can't be asked, as on a host whose keyring has no D-Bus.
+    NoAnswer(String),
+    /// Reading it failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for Unseen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locked => write!(f, "the keyring is locked and holds one"),
+            Self::Slow => write!(f, "the keyring didn't answer in time"),
+            Self::NoAnswer(why) if why.is_empty() => write!(f, "the keyring can't be asked"),
+            Self::NoAnswer(why) => write!(f, "the keyring can't be asked: {why}"),
+            Self::Failed(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// That a credential in use is the vault's because this machine's own couldn't be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct VaultInstead {
+    pub provider: String,
+    pub why: String,
+    /// Whether nothing shows that this machine holds one at all. A host whose keyring never works
+    /// is always like this.
+    pub only_maybe: bool,
+}
+
 /// OS native keychain / credential manager abstraction.
 pub trait KeychainBackend: Send + Sync {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
@@ -199,8 +249,49 @@ pub trait KeychainBackend: Send + Sync {
         self.get(service, account)
     }
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
+    /// Puts back a copy of a secret the agent's vault holds, on a machine that holds none.
+    fn set_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        self.set(service, account, secret)
+    }
+    /// Takes the vault's copy in place of the one here.
+    fn replace_with_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        self.set(service, account, secret)
+    }
+    /// Whether this item is known to be absent, rather than out of reach for now.
+    fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+        matches!(
+            self.get(service, account),
+            Ok(held) if held.as_deref().is_none_or(|held| held.trim().is_empty())
+        )
+    }
+    /// Why this item may be held although [`Self::get`] showed none.
+    fn unseen(&self, _service: &str, _account: &str, _deadline: Instant) -> Option<Unseen> {
+        None
+    }
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+    /// Whether this item is in a file sealed to the machine because no keyring took it.
+    fn is_sealed(&self, _service: &str, _account: &str) -> bool {
+        false
+    }
     fn backend_name(&self) -> &'static str;
+}
+
+/// Proves that `keychain` keeps a secret, with a made-up one it removes again.
+pub fn can_keep(keychain: &dyn KeychainBackend) -> Result<CredentialSource, String> {
+    let (service, account) = ("ouroboros-v2", format!("can-keep-{}", std::process::id()));
+    keychain.set(service, &account, "made-up")?;
+    let sealed = keychain.is_sealed(service, &account);
+    let read = keychain.get(service, &account);
+    let deleted = keychain.delete(service, &account);
+    // A keyring that wouldn't take it can't be asked to remove it either, and holds nothing.
+    if !sealed || keychain.is_sealed(service, &account) {
+        deleted?;
+    }
+    match read?.as_deref() {
+        Some("made-up") if sealed => Ok(CredentialSource::SealedFile),
+        Some("made-up") => Ok(CredentialSource::Keychain),
+        _ => Err("it took a test secret but didn't give it back".into()),
+    }
 }
 
 /// In-memory keychain backend for deterministic headless tests.
@@ -382,6 +473,17 @@ fn a_retry_never_takes_a_keychain_that_cannot_be_read_for_an_empty_one() {
     assert!(matches!(retry(), Err(CredentialError::Backend { .. })));
     keychain.1.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(retry().unwrap().unwrap().secret.as_str(), "repaired");
+
+    // One that already used the vault's looks there again.
+    keychain.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let credentials = credentials.with_provider_vault(Arc::new(|_: &str| {
+        Ok(Some(Zeroizing::new("from-vault".to_string())))
+    }));
+    let used = credentials.resolve("github-copilot", &CredentialLookup::default());
+    assert_eq!(used.unwrap().secret.as_str(), "from-vault");
+    let retry = || credentials.read_kept("github-copilot", crate::providers::LOOK_AGAIN);
+    assert!(retry().unwrap().is_none());
+    assert_eq!(credentials.vault_instead()[0].why, "locked");
 }
 
 #[cfg(test)]
@@ -662,18 +764,12 @@ impl OsKeychain {
             Err(e) => return Err(format!("macOS keychain unavailable: {e}")),
         };
         #[cfg(target_os = "linux")]
-        let out = match output_by(
-            Command::new("secret-tool").args(["lookup", "service", service, "account", account]),
-            deadline,
-        ) {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("linux secret-tool unavailable: {e}")),
-        };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            LinuxKeyring::of_this_machine().get(service, account, deadline)
+        }
+        #[cfg(target_os = "macos")]
         {
             if !out.status.success() {
-                #[cfg(target_os = "macos")]
                 if out.status.code() != Some(44) {
                     // errSecItemNotFound (-25300) is the security tool's exit 44.
                     return Err(format!("macOS keychain lookup failed ({})", out.status));
@@ -792,34 +888,7 @@ impl KeychainBackend for OsKeychain {
         }
         #[cfg(target_os = "linux")]
         {
-            use std::io::Write;
-            use std::process::Stdio;
-            let mut child = Command::new("secret-tool")
-                .args([
-                    "store",
-                    "--label",
-                    "Ouroboros Provider Credential",
-                    "service",
-                    service,
-                    "account",
-                    account,
-                ])
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("linux secret-tool write failed: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(secret.as_bytes())
-                    .map_err(|e| format!("failed piping secret to secret-tool: {e}"))?;
-            }
-            let status = child
-                .wait()
-                .map_err(|e| format!("secret-tool wait failed: {e}"))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("linux secret-tool refused credential write".into())
-            }
+            LinuxKeyring::of_this_machine().set(service, account, secret)
         }
         #[cfg(windows)]
         {
@@ -835,47 +904,53 @@ impl KeychainBackend for OsKeychain {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn set_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        LinuxKeyring::of_this_machine().set_copy(service, account, secret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn replace_with_copy(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        LinuxKeyring::of_this_machine().replace_with_copy(service, account, secret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn surely_holds_none(&self, service: &str, account: &str) -> bool {
+        LinuxKeyring::of_this_machine().surely_holds_none(service, account)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unseen(&self, service: &str, account: &str, deadline: Instant) -> Option<Unseen> {
+        LinuxKeyring::of_this_machine().unseen(service, account, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_sealed(&self, service: &str, account: &str) -> bool {
+        LinuxKeyring::of_this_machine().is_sealed(service, account)
+    }
+
     fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        let mut remove = Command::new("security");
-        #[cfg(target_os = "macos")]
-        remove.args(["delete-generic-password", "-s", service, "-a", account]);
-        #[cfg(target_os = "linux")]
-        let mut remove = Command::new("secret-tool");
-        #[cfg(target_os = "linux")]
-        remove.args(["clear", "service", service, "account", account]);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            let mut remove = Command::new("security");
+            remove.args(["delete-generic-password", "-s", service, "-a", account]);
             // `security` prints the removed item's record, which would land in our own `--json`.
             let out = match remove.output() {
                 Ok(out) => out,
                 Err(e) => return Err(format!("the keychain's tool didn't start: {e}")),
             };
-            let said = String::from_utf8_lossy(&out.stderr);
-            let said = said.trim();
-            #[cfg(target_os = "macos")]
-            let absent = || out.status.code() == Some(44);
-            // `secret-tool` says nothing both for no such item and for a locked one it left, and
-            // a search lists the locked one.
-            #[cfg(target_os = "linux")]
-            let absent = || {
-                said.is_empty()
-                    && Command::new("secret-tool")
-                        .args(["search", "service", service, "account", account])
-                        .output()
-                        .is_ok_and(|found| {
-                            found.status.code() == Some(1)
-                                && found.stdout.is_empty()
-                                && found.stderr.is_empty()
-                        })
-            };
-            if out.status.success() || absent() {
+            if out.status.success() || out.status.code() == Some(44) {
                 return Ok(());
             }
-            Err(match said {
+            let said = String::from_utf8_lossy(&out.stderr);
+            Err(match said.trim() {
                 "" => "the keychain didn't remove it, and may be locked".into(),
                 said => said.into(),
             })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            LinuxKeyring::of_this_machine().delete(service, account)
         }
         #[cfg(windows)]
         {
@@ -979,6 +1054,10 @@ pub struct CredentialManager {
     looks: Mutex<HashMap<String, Arc<VaultLook>>>,
     /// When each credential was last said to be unreadable.
     said_unread: Mutex<HashMap<String, At>>,
+    /// What the latest look here for each credential couldn't see.
+    unseen: Mutex<HashMap<String, Unseen>>,
+    /// The credentials in `memory` that came from the vault.
+    from_vault: Mutex<BTreeSet<String>>,
 }
 
 /// A moment by both clocks: a Mac that slept has waited too, and an [`Instant`] can stand still
@@ -1188,6 +1267,8 @@ impl CredentialManager {
             forgotten: Mutex::default(),
             looks: Mutex::default(),
             said_unread: Mutex::default(),
+            unseen: Mutex::default(),
+            from_vault: Mutex::default(),
         }
     }
 
@@ -1529,6 +1610,9 @@ impl CredentialManager {
             }
         };
         found.secret = self.cache_secret(provider, &found.secret, Some(as_of));
+        if found.source == CredentialSource::Vault {
+            self.note_from_vault(provider, as_of);
+        }
         Ok(found)
     }
 
@@ -1556,14 +1640,17 @@ impl CredentialManager {
             Ok(Some(val)) if !val.trim().is_empty() => {
                 return Ok(ResolvedCredential {
                     secret: Zeroizing::new(val),
-                    source: CredentialSource::Keychain,
+                    source: self.kept_in(&item),
                 });
             }
             Ok(_) => None,
-            Err(detail) => Some(CredentialError::Backend {
-                backend: self.keychain.backend_name(),
-                detail,
-            }),
+            Err(detail) => {
+                self.note_unseen(provider, Some(Unseen::Failed(detail.clone())));
+                Some(CredentialError::Backend {
+                    backend: self.keychain.backend_name(),
+                    detail,
+                })
+            }
         };
         // A turn's retry shares the read that is under way. Whoever builds a lane doesn't wait for
         // it: another sign-in may work already.
@@ -1583,10 +1670,14 @@ impl CredentialManager {
                 {
                     return Ok(ResolvedCredential {
                         secret: Zeroizing::new(newer),
-                        source: CredentialSource::Keychain,
+                        source: self.kept_in(&item),
                     });
                 }
-                let _ = self.keychain.set(&self.service_name(), &item, &val);
+                let unseen = self.look_unseen(&item);
+                if unseen.is_none() {
+                    let _ = self.keychain.set_copy(&self.service_name(), &item, &val);
+                }
+                self.note_unseen(provider, unseen);
             }
             return Ok(ResolvedCredential {
                 secret: val,
@@ -1598,9 +1689,66 @@ impl CredentialManager {
         }))
     }
 
+    fn look_unseen(&self, item: &str) -> Option<Unseen> {
+        let deadline = Instant::now() + mac::SAVE_WAIT;
+        self.keychain.unseen(&self.service_name(), item, deadline)
+    }
+
+    /// Keeps what the latest look here for `provider`'s credential couldn't see.
+    fn note_unseen(&self, provider: &str, unseen: Option<Unseen>) {
+        let mut all = self.unseen.lock().unwrap_or_else(PoisonError::into_inner);
+        match unseen {
+            Some(why) => all.insert(provider.into(), why),
+            None => all.remove(provider),
+        };
+    }
+
+    /// Notes that the credential in memory is the vault's, unless it was replaced since `as_of`.
+    fn note_from_vault(&self, provider: &str, as_of: u64) {
+        let _memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        if self.times_forgotten(provider) == as_of {
+            self.marked_from_vault().insert(provider.into());
+        }
+    }
+
+    fn marked_from_vault(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.from_vault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The credentials in use here that are the vault's because this machine's own couldn't be read
+    /// when it was last looked for. The one here may be newer.
+    pub fn vault_instead(&self) -> Vec<VaultInstead> {
+        let from_vault = self.marked_from_vault().clone();
+        let unseen = self.unseen.lock().unwrap_or_else(PoisonError::into_inner);
+        from_vault
+            .into_iter()
+            .filter_map(|provider| {
+                let why = unseen.get(&provider)?;
+                Some(VaultInstead {
+                    why: self.redactor.redact(&why.to_string()),
+                    only_maybe: matches!(why, Unseen::NoAnswer(_)),
+                    provider,
+                })
+            })
+            .collect()
+    }
+
+    /// Uses the vault's `secret` without keeping it here.
+    fn use_vaults(&self, provider: &str, secret: &str, unseen: Option<Unseen>) -> CredentialSource {
+        let as_of = self.times_forgotten(provider);
+        self.cache_secret(provider, secret, Some(as_of));
+        self.note_unseen(provider, unseen);
+        self.note_from_vault(provider, as_of);
+        CredentialSource::Vault
+    }
+
     /// The credential this machine keeps, for a turn whose provider refused the one it had. Only
     /// `None`, when it keeps none, lets a retry take the vault's: a busy Mac can be slow to answer,
-    /// and the vault's copy may be older than the one it holds.
+    /// a locked keyring shows nothing, and the vault's copy may be older than the one it holds. A
+    /// keyring that can't be asked at all is one a host never had, and that host has only its vault.
+    /// `None` too when the one it had was the vault's because this machine's couldn't be read.
     pub(crate) fn read_kept(
         &self,
         provider: &str,
@@ -1611,15 +1759,28 @@ impl CredentialManager {
             return Ok(Some(found));
         }
         let (service, item) = (self.service_name(), Self::item_path(provider));
-        let kept = self
-            .keychain
-            .get_before(&service, &item, Instant::now() + budget)
-            .map_err(|detail| CredentialError::Backend {
-                backend: self.keychain.backend_name(),
-                detail,
-            })?
-            .map(Zeroizing::new)
-            .filter(|secret| !secret.trim().is_empty());
+        let deadline = Instant::now() + budget;
+        let unread = |detail: String| CredentialError::Backend {
+            backend: self.keychain.backend_name(),
+            detail,
+        };
+        let read = self.keychain.get_before(&service, &item, deadline);
+        let (kept, failed) = match read {
+            Ok(kept) => (kept.map(Zeroizing::new), None),
+            Err(why) => (None, Some(Unseen::Failed(why))),
+        };
+        let kept = kept.filter(|secret| !secret.trim().is_empty());
+        if kept.is_none() {
+            let unseen = failed.or_else(|| self.keychain.unseen(&service, &item, deadline));
+            self.note_unseen(provider, unseen.clone());
+            // The one refused was the vault's already, so its repair may be there too.
+            if self.marked_from_vault().contains(provider) {
+                return Ok(None);
+            }
+            if let Some(why @ (Unseen::Locked | Unseen::Slow | Unseen::Failed(_))) = unseen {
+                return Err(unread(why.to_string()));
+            }
+        }
         kept.map(|secret| self.for_retry(provider, &secret, CredentialSource::Keychain))
             .transpose()
     }
@@ -1746,6 +1907,9 @@ impl CredentialManager {
         }
         memory.insert(provider.into(), found.secret);
         self.replaced(provider);
+        if found.source == CredentialSource::Vault {
+            self.marked_from_vault().insert(provider.into());
+        }
         true
     }
 
@@ -1871,7 +2035,26 @@ impl CredentialManager {
 
     /// Stores a provider credential in the agent vault (if configured) or OS keychain, and primes
     /// the in-memory cache + secret redactor. Never writes plaintext secret files to disk.
+    /// Where no Linux keyring answers, the file it goes in is sealed to this machine and user.
     pub fn store(&self, provider: &str, secret: &str) -> Result<CredentialSource, CredentialError> {
+        self.store_with(provider, secret, false)
+    }
+
+    /// Where the keychain backend holds `item`.
+    fn kept_in(&self, item: &str) -> CredentialSource {
+        if self.keychain.is_sealed(&self.service_name(), item) {
+            CredentialSource::SealedFile
+        } else {
+            CredentialSource::Keychain
+        }
+    }
+
+    fn store_with(
+        &self,
+        provider: &str,
+        secret: &str,
+        from_vault: bool,
+    ) -> Result<CredentialSource, CredentialError> {
         let trimmed = secret.trim();
         if trimmed.is_empty() {
             return Err(CredentialError::Invalid {
@@ -1907,13 +2090,17 @@ impl CredentialManager {
                 })?;
             CredentialSource::Vault
         } else {
-            self.keychain
-                .set(&self.service_name(), &item, trimmed)
-                .map_err(|detail| CredentialError::Backend {
-                    backend: self.keychain.backend_name(),
-                    detail,
-                })?;
-            CredentialSource::Keychain
+            let service = self.service_name();
+            let kept = if from_vault {
+                self.keychain.replace_with_copy(&service, &item, trimmed)
+            } else {
+                self.keychain.set(&service, &item, trimmed)
+            };
+            kept.map_err(|detail| CredentialError::Backend {
+                backend: self.keychain.backend_name(),
+                detail,
+            })?;
+            self.kept_in(&item)
         };
         // A lookup running now may have read the one this replaces.
         self.forget(provider);
@@ -1993,12 +2180,15 @@ impl CredentialManager {
                 let _ = vault.delete_secret(&item, field);
             }
         }
-        let removed = self.keychain.delete(&self.service_name(), &item);
+        let deleted = self
+            .keychain
+            .delete(&self.service_name(), &item)
+            .map_err(|detail| CredentialError::Backend {
+                backend: self.keychain.backend_name(),
+                detail,
+            });
         self.forget(provider);
-        removed.map_err(|detail| CredentialError::Backend {
-            backend: self.keychain.backend_name(),
-            detail,
-        })
+        deleted
     }
 
     /// Checks whether a provider credential is available without exposing its value.
@@ -2007,13 +2197,25 @@ impl CredentialManager {
             allow_env_fallback: allow_env,
             ..CredentialLookup::default()
         };
-        let resolved = self.resolve(provider, &lookup).ok();
+        let (resolved, problem) = match self.resolve(provider, &lookup) {
+            Ok(found) => (Some(found), None),
+            Err(CredentialError::Missing { .. }) => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         CredentialStatus {
             provider: provider.into(),
+            problem,
+            vault_instead: self
+                .vault_instead()
+                .into_iter()
+                .find(|v| v.provider == provider),
             configured: resolved.is_some(),
             source: resolved.map(|r| r.source),
             vault_configured: self.vault_reads_provider(provider),
-            keychain_backend: self.keychain.backend_name(),
+            keychain_backend: match self.kept_in(&Self::item_path(provider)) {
+                CredentialSource::SealedFile => CredentialSource::SealedFile.as_str(),
+                _ => self.keychain.backend_name(),
+            },
         }
     }
 
@@ -2037,37 +2239,52 @@ impl CredentialManager {
             });
         };
         if !replace && ouro_vault::takes_api_key(provider) {
+            let (service, item) = (self.service_name(), Self::item_path(provider));
+            let unread = |detail: String| CredentialError::Backend {
+                backend: self.keychain.backend_name(),
+                detail: format!(
+                    "the key kept here can't be compared with the vault's (`--replace` takes the vault's without comparing): {detail}"
+                ),
+            };
             let here = self
                 .keychain
-                .get(&self.service_name(), &Self::item_path(provider))
-                .map_err(|detail| CredentialError::Backend {
-                    backend: self.keychain.backend_name(),
-                    detail: format!(
-                        "the key kept here can't be compared with the vault's (`--replace` takes the vault's without comparing): {detail}"
-                    ),
-                })?
-                .map(Zeroizing::new);
-            if here.is_some_and(|here| !here.trim().is_empty() && here.trim() != secret.trim()) {
-                return Err(CredentialError::Differs {
-                    provider: provider.into(),
-                });
+                .get(&service, &item)
+                .map_err(unread)?
+                .map(Zeroizing::new)
+                .filter(|here| !here.trim().is_empty());
+            match here {
+                Some(here) if here.trim() != secret.trim() => {
+                    return Err(CredentialError::Differs {
+                        provider: provider.into(),
+                    });
+                }
+                // Lookups go on to the vault here. Writing nothing leaves a newer key in place.
+                None => match self.look_unseen(&item) {
+                    // A locked Linux keyring shows nothing, and may hold a newer key.
+                    Some(Unseen::Locked) => return Err(unread(Unseen::Locked.to_string())),
+                    Some(away) => return Ok(self.use_vaults(provider, &secret, Some(away))),
+                    None => {}
+                },
+                Some(_) => {}
             }
         }
         let secret = self.with_kept_integration(provider, secret);
-        self.store(provider, &secret).or_else(|refused| {
+        self.store_with(provider, &secret, true).or_else(|refused| {
             if refused.macos_save_repair().is_some() {
                 return Err(refused);
             }
             // Lookups go on to the vault when the keychain is known to hold nothing. An older
             // credential there would win, and one that can't be read now may be readable later.
             let item = Self::item_path(provider);
-            let nothing_older = matches!(
-                self.keychain.get(&self.service_name(), &item),
-                Ok(old) if old.as_deref().is_none_or(|old| old.trim().is_empty())
-            );
-            if nothing_older && matches!(refused, CredentialError::Backend { .. }) {
-                self.cache_secret(provider, &secret, None);
-                return Ok(CredentialSource::Vault);
+            if !matches!(refused, CredentialError::Backend { .. }) {
+                return Err(refused);
+            }
+            // A keyring that can't be asked is most often one this host never had. Stopping for it
+            // would leave a new agent with no key at all.
+            let away = self.look_unseen(&item);
+            let never_there = matches!(away, Some(Unseen::NoAnswer(_)));
+            if never_there || self.keychain.surely_holds_none(&self.service_name(), &item) {
+                return Ok(self.use_vaults(provider, &secret, away));
             }
             Err(refused)
         })
@@ -2113,6 +2330,7 @@ impl CredentialManager {
 
     fn replaced(&self, provider: &str) {
         self.standings().remove(provider);
+        self.marked_from_vault().remove(provider);
         // Under the lock, so nothing read before this is remembered after it.
         let mut counts = self.counts();
         *counts.entry(provider.into()).or_default() += 1;

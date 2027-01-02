@@ -88,13 +88,15 @@ pub(super) fn quoted_whole(owed: &[OwedMessage], last_whole: bool) -> Vec<OwedMe
 /// What a turn is told before it says again what an unconfirmed iMessage may have said.
 pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
+pub(super) const CHECK_MAIL_AND_A2A: &str = "Do not resend unconfirmed mail or agent messages. Check the Sent folder or with the peer first. If you cannot tell whether it arrived, leave it alone.";
+
 /// What an agent told to leave alone what may have arrived is told as well.
 pub(super) const PROMISE: &str =
     "A promise isn't an answer: what you said comes next is still owed.";
 
 /// What a brief adds to words whose arrival nobody confirmed.
-fn may_be_lost(arrived: bool, imessage: bool) -> &'static str {
-    match (arrived, imessage) {
+fn may_be_lost(arrived: bool, check_first: bool) -> &'static str {
+    match (arrived, check_first) {
         (true, _) => "",
         (false, true) => " (it may not have arrived; delivery unconfirmed)",
         (false, false) => {
@@ -284,7 +286,11 @@ impl Host {
                 false => self.sender_name(params),
             };
             let unconfirmed = m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
-            let replied = if unconfirmed && params["transport"] == "imessage" {
+            let check_first = matches!(
+                params["transport"].as_str(),
+                Some("imessage" | "mail" | "a2a")
+            );
+            let replied = if unconfirmed && check_first {
                 " (you replied, but it may not have arrived; delivery unconfirmed)"
             } else if unconfirmed {
                 " (you replied, but it may not have arrived; if it still matters, say again what didn't)"
@@ -309,7 +315,7 @@ impl Host {
                 out.push_str(&format!("  > {line}\n"));
             }
             for wrote in self.wrote_about(m) {
-                let words = sent_words(&wrote, params["transport"] == "imessage");
+                let words = sent_words(&wrote, check_first);
                 out.push_str(&format!(
                     "  Your turn on it sent them this before it failed: {words}\n"
                 ));
@@ -329,25 +335,38 @@ impl Host {
     /// Whether an iMessage that may have answered `m` was never confirmed: such a one is never said
     /// again unless the agent knows it didn't arrive.
     pub(super) fn uncertain_imessage(&self, m: &OwedMessage) -> bool {
-        m.payload["params"]["transport"] == "imessage"
-            && (m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
-                || self
-                    .sent_beside(m)
-                    .iter()
-                    .any(|sent| matches!(sent, Some((false, _))))
-                || self.wrote_about(m).iter().any(|w| !w.confirmed))
+        m.payload["params"]["transport"] == "imessage" && self.uncertain_delivery(m)
+    }
+
+    pub(super) fn uncertain_mail_or_a2a(&self, m: &OwedMessage) -> bool {
+        matches!(
+            m.payload["params"]["transport"].as_str(),
+            Some("mail" | "a2a")
+        ) && self.uncertain_delivery(m)
+    }
+
+    fn uncertain_delivery(&self, m: &OwedMessage) -> bool {
+        m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
+            || self
+                .sent_beside(m)
+                .iter()
+                .any(|sent| matches!(sent, Some((false, _))))
+            || self.wrote_about(m).iter().any(|w| !w.confirmed)
     }
 
     /// What a brief says of what side turns sent about `m`.
     fn told_of_side(&self, m: &OwedMessage) -> String {
-        let imessage = m.payload["params"]["transport"] == "imessage";
+        let check_first = matches!(
+            m.payload["params"]["transport"].as_str(),
+            Some("imessage" | "mail" | "a2a")
+        );
         let mut out = String::new();
         for sent in self.sent_beside(m) {
             let Some((arrived, words)) = sent else {
                 out.push_str("  Your side turn wrote to them about it with `send_message`.\n");
                 continue;
             };
-            let lost = may_be_lost(arrived, imessage);
+            let lost = may_be_lost(arrived, check_first);
             let words = words.replace('\n', " ");
             out.push_str(&format!(
                 "  Your side turn wrote to them about it: \"{words}\"{lost}\n"
@@ -397,6 +416,12 @@ impl Host {
                 self.quote_owed(owed, false)
             );
         }
+        if owed.iter().any(|m| self.uncertain_mail_or_a2a(m)) {
+            return format!(
+                "[harness: owed] These earlier messages may still need attention. {CHECK_MAIL_AND_A2A}\n{}Answer only questions you know are still open, along with the new message. {PROMISE}",
+                self.quote_owed(owed, false)
+            );
+        }
         let mut brief = format!(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
@@ -416,10 +441,18 @@ impl Host {
     /// was given up on this build.
     pub(super) fn owed_replay_brief(&self, owed: &[OwedMessage], again: bool) -> String {
         let now = self.now();
-        let uncertain = owed.iter().any(|m| self.uncertain_imessage(m));
-        let mut brief = if uncertain {
+        let check = if owed.iter().any(|m| self.uncertain_imessage(m)) {
+            Some(CHECK_IMESSAGE)
+        } else if owed.iter().any(|m| self.uncertain_mail_or_a2a(m)) {
+            Some(CHECK_MAIL_AND_A2A)
+        } else {
+            None
+        };
+        let uncertain = check.is_some();
+        let mut brief = if let Some(check) = check {
             format!(
-                "[harness: owed] Some replies may already be in the chat. {CHECK_IMESSAGE}\n{}",
+                "[harness: owed] Some replies may already have arrived. {}\n{}",
+                check,
                 self.quote_owed(owed, true)
             )
         } else {

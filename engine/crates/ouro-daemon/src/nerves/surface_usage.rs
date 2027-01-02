@@ -12,7 +12,7 @@
 
 use ouro_arc::{ArcStore, day_from_ms};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -540,7 +540,6 @@ impl LedgerSink {
 
 impl TelemetrySink for LedgerSink {
     fn emit(&self, event: TelemetryEvent) {
-        // What says which turn it is of. Any other event may have the number for its own reasons.
         let of_a_turn = matches!(
             (event.component.as_str(), event.name.as_str()),
             (
@@ -561,14 +560,14 @@ impl TelemetrySink for LedgerSink {
             event.level,
             event.ts_ms,
         );
-        if of_a_turn && let Some(id) = event.attrs.get("turn_id").and_then(Value::as_i64) {
-            summary = summary.attr("turn_id", id);
-        }
         if let Some(preparation) = preparation {
             summary = preparation;
         }
         if let Some(block) = event.block_summary() {
             summary = block;
+        }
+        if let Some(turn) = Turn::current() {
+            summary = (summary.in_turn()).attr("session_id", self.redactor.redact(&turn.session));
         }
         {
             let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);

@@ -39,8 +39,8 @@ use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundParams,
-    RpcError, SenseClient, SenseHandler, code, now_ms,
+    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, HealthStatus, InboundParams,
+    OutboundParams, RpcError, SenseClient, SenseHandler, code, now_ms,
 };
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, FriendsKind, SealedEnvelope, message_envelope, message_id,
@@ -2593,6 +2593,91 @@ fn a_copy_that_was_away_counts_the_turns_a_finished_card_had() {
         let turns = turns_to_tell(&[&a, &b]);
         assert_eq!(turns.len(), 2, "{turns:?}");
     }
+}
+
+fn put_checked_card(copy: &Copy, updated: &str, section: &str) {
+    let root = copy.daemon.bundle().root();
+    let card = root.join("desk/island/ferry-page/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = format!(
+        "---\nstatus: done\ncreated: '2026-01-02T08:00:00Z'\nupdated: '{updated}'\n---\n{section}"
+    );
+    std::fs::write(card, text).unwrap();
+}
+
+const HOURLY: &str = "## Keep checking\n\nEvery: 1h\n";
+
+fn checks_on(copy: &Copy) -> usize {
+    let tasks = copy.daemon.arc_store().unwrap().list_scheduled_tasks();
+    let tasks = tasks.unwrap().into_iter();
+    tasks
+        .filter(|t| t.enabled && t.id.starts_with("check-"))
+        .count()
+}
+
+#[test]
+fn a_finished_card_is_checked_by_one_copy_each_time() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for (copy, updated) in [(&a, "2026-01-02T09:00:00Z"), (&b, "2026-01-02T09:01:00Z")] {
+        put_checked_card(copy, updated, HOURLY);
+    }
+    w.pass(20 * MINUTE, &[&a, &b]);
+    let before = total(&[&a, &b], "one such check");
+    w.pass(3 * 60 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "one such check") - before, 3);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+}
+
+#[test]
+fn a_copy_with_an_older_card_ends_no_check_and_one_with_a_newer_card_does() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    put_checked_card(&a, "2026-01-02T09:00:00Z", HOURLY);
+    put_checked_card(&b, "2026-01-02T08:30:00Z", "");
+    w.pass(60 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+    put_checked_card(&b, "2026-01-02T09:30:00Z", "");
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (0, 0));
+}
+
+#[test]
+fn a_check_asked_for_again_goes_on_when_copies_saw_it_end_at_different_times() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for copy in [&a, &b] {
+        put_checked_card(copy, "2026-01-02T09:00:00Z", HOURLY);
+    }
+    w.pass(20 * MINUTE, &[&a, &b]);
+    put_checked_card(&a, "2026-01-02T09:30:00Z", "");
+    put_checked_card(&b, "2026-01-02T09:40:00Z", "");
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (0, 0));
+    put_checked_card(&a, "2026-01-02T09:50:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+    put_checked_card(&b, "2026-01-02T09:50:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+}
+
+#[test]
+fn a_cancelled_check_stays_off_when_a_copy_that_never_heard_of_it_joins() {
+    let w = World::new();
+    let a = w.start("mini");
+    put_checked_card(&a, "2026-01-02T09:00:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a]);
+    let arc = a.daemon.arc_store().unwrap();
+    let tasks = arc.list_scheduled_tasks().unwrap();
+    let check = tasks.iter().find(|t| t.id.starts_with("check-")).unwrap();
+    arc.cancel_scheduled_task(&check.id).unwrap();
+    put_checked_card(&a, "2026-01-02T09:30:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a]);
+    let b = w.start("studio");
+    put_checked_card(&b, "2026-01-02T09:30:00Z", HOURLY);
+    w.pass(30 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (0, 0));
 }
 
 fn wait_for_model_calls(copy: &Copy, count: usize) {
@@ -5488,6 +5573,66 @@ fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
         assert_eq!(after[kept], before[kept]);
     }
     assert_eq!(say(true), Ok(true), "they know already");
+}
+
+#[test]
+fn copy_readiness_requires_a_way_to_answer_on_each_machine() {
+    let w = World::with_remote();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let check = |paused: bool, ready: bool| {
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        a.copies.beat();
+        b.copies.beat();
+        for machine in ["mini", "studio"] {
+            let seen = report_at(&w.place(machine, machine, machine), w.clock.now_ms());
+            let judged = health(&seen);
+            // The copies' own line stays about which are alive.
+            assert_eq!(judged.problem, None, "{seen}");
+            assert_eq!(judged.ready_hosts, if ready { 2 } else { 1 }, "{seen}");
+            let studio = seen
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "studio")
+                .unwrap();
+            assert_eq!(studio["paused"], paused, "{studio}");
+        }
+    };
+    b.daemon.set_paused(true).unwrap();
+    check(true, false);
+    b.daemon.set_paused(false).unwrap();
+    check(false, true);
+    b.daemon.set_sense_paused("imessage", true).unwrap();
+    check(false, false);
+    b.daemon.set_sense_paused("imessage", false).unwrap();
+    check(false, true);
+    // A linked sense that says it is broken takes nobody's messages.
+    for (status, ready) in [(HealthStatus::Error, false), (HealthStatus::Running, true)] {
+        b.sense.set_health(status, None);
+        crate::patience::until("the host hears how the sense does", || {
+            b.host
+                .health("imessage")
+                .is_some_and(|h| h.status == status)
+        });
+        check(false, ready);
+    }
+    b.sense.stop();
+    until_gone(&b, "imessage");
+    check(false, false);
+    // Other agents can reach it, but no person can.
+    let handler = Arc::new(Phone {
+        sent: Arc::clone(&b.sent),
+        chat: Arc::clone(&w.chat),
+        clock: w.clock.clone(),
+        unconfirmed: false,
+    });
+    let _peers = w.connect_as("a2a", &b, Capabilities::default(), handler);
+    check(false, false);
+    let seen = report_at(&w.place("mini", "mini", "mini"), w.clock.now_ms());
+    let mut copies = seen.as_array().unwrap().iter();
+    let studio = copies.find(|c| c["name"] == "studio").unwrap();
+    assert_eq!(studio["senses"], json!(["a2a"]), "{studio}");
 }
 
 /// The read it cuts off itself doesn't mean that its last note can't get through.
@@ -12220,7 +12365,7 @@ mod phone {
 
 #[cfg(unix)]
 #[test]
-fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_card() {
+fn a_card_that_a_watch_on_the_other_machine_names_is_not_idle() {
     let w = World::new();
     let (first, second) = (w.start("mini"), w.start("studio"));
     let up = [&first, &second];
@@ -12242,7 +12387,7 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
-    let idle = |n: usize| format!("nothing I can see running on them or set to wake me: {n} (");
+    let idle = |n: usize| format!("{n} idle cards (");
     let board = || {
         w.pass(MINUTE, &up);
         let mut req = TurnRequest::new("cli:board", "what is open?");
@@ -12263,18 +12408,14 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         "max_wakes": 100, "prompt": "A lane needs a move."});
     let ids = [watch(named), watch(lanes)];
     let seen = board();
-    let unsure = "me: 1 (`desk_ready {\"limit\":100}` lists those not blocked, waiting or paused; 1 watch names no card and may cover some: `list_scheduled_tasks {}`)";
-    assert!(seen.contains(unsure), "{seen}");
+    assert!(seen.contains(&idle(1)), "{seen}");
 
     // Once they are over, nothing is.
     for id in &ids {
         tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
     }
     let seen = board();
-    assert!(
-        seen.contains(&idle(3)) && !seen.contains("may cover some"),
-        "{seen}"
-    );
+    assert!(seen.contains(&idle(3)), "{seen}");
 }
 
 #[cfg(unix)]

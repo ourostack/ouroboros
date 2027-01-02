@@ -26,12 +26,13 @@ use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
     ActionName, ActionRequest, ActionResult, Capabilities, ClientConfig, ContentBlock,
-    DeliveryReceipt, InboundAck, InboundParams, OutboundKind, OutboundParams, RpcError,
+    DeliveryReceipt, InboundAck, InboundParams, OffsetFile, OutboundKind, OutboundParams, RpcError,
     SenseClient, SenseHandler, code, now_ms,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -95,7 +96,7 @@ pub struct MailSenseConfig {
     pub poll_interval: Duration,
     /// Must always remain `false`; any `true` fails closed with `EmbeddedSmtpRemoved`.
     pub embedded_smtp_enabled: bool,
-    /// Where reply contexts are kept across restarts; `None` keeps them in memory only.
+    /// Where reply contexts and outbound receipts are kept across restarts.
     pub threads_file: Option<PathBuf>,
 }
 
@@ -114,11 +115,113 @@ pub struct MailHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     paused: AtomicBool,
-    receipts: Mutex<HashMap<String, DeliveryReceipt>>,
+    receipts: MailReceipts,
     recent_sends: Mutex<VecDeque<u64>>,
     health: Arc<MailHealth>,
     /// Where mail goes to the host from, once the sense has started.
     intake: OnceLock<(Weak<SenseClient>, Arc<Intake>)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum MailReceiptState {
+    Sending,
+    Delivered(DeliveryReceipt),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SavedMailReceipts(Vec<(String, MailReceiptState)>);
+
+struct MailReceipts {
+    file: Option<OffsetFile<SavedMailReceipts>>,
+    entries: Mutex<Vec<(String, MailReceiptState)>>,
+}
+
+enum BeginMailSend {
+    Started,
+    Delivered(DeliveryReceipt),
+    Unconfirmed,
+}
+
+impl MailReceipts {
+    fn open(file: Option<PathBuf>) -> io::Result<Self> {
+        let file = file.map(OffsetFile::<SavedMailReceipts>::new);
+        let entries = file
+            .as_ref()
+            .map(OffsetFile::load)
+            .transpose()?
+            .flatten()
+            .unwrap_or_default()
+            .0;
+        Ok(Self {
+            file,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    fn state(&self, key: &str) -> Option<MailReceiptState> {
+        lock(&self.entries)
+            .iter()
+            .find(|(saved, _)| saved == key)
+            .map(|(_, state)| state.clone())
+    }
+
+    fn begin(&self, key: &str) -> io::Result<BeginMailSend> {
+        let mut entries = lock(&self.entries);
+        if let Some((_, state)) = entries.iter().find(|(saved, _)| saved == key) {
+            return Ok(match state {
+                MailReceiptState::Sending => BeginMailSend::Unconfirmed,
+                MailReceiptState::Delivered(receipt) => BeginMailSend::Delivered(receipt.clone()),
+            });
+        }
+        let mut next = entries.clone();
+        next.push((key.to_string(), MailReceiptState::Sending));
+        if let Some(file) = &self.file {
+            file.save(&SavedMailReceipts(next.clone()))?;
+        }
+        *entries = next;
+        Ok(BeginMailSend::Started)
+    }
+
+    fn complete(&self, key: &str, receipt: &DeliveryReceipt) -> io::Result<()> {
+        let mut entries = lock(&self.entries);
+        let mut next = entries.clone();
+        let Some(index) = next.iter().position(|(saved, _)| saved == key) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "mail send has no in-progress receipt",
+            ));
+        };
+        next.remove(index);
+        next.push((
+            key.to_string(),
+            MailReceiptState::Delivered(receipt.clone()),
+        ));
+        if let Some(file) = &self.file {
+            file.save(&SavedMailReceipts(next.clone()))?;
+        }
+        *entries = next;
+        Ok(())
+    }
+
+    fn clear_sending(&self, key: &str) -> io::Result<()> {
+        let mut entries = lock(&self.entries);
+        let mut next = entries.clone();
+        let Some(index) = next
+            .iter()
+            .position(|(saved, state)| saved == key && matches!(state, MailReceiptState::Sending))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "mail send has no in-progress receipt",
+            ));
+        };
+        next.remove(index);
+        if let Some(file) = &self.file {
+            file.save(&SavedMailReceipts(next.clone()))?;
+        }
+        *entries = next;
+        Ok(())
+    }
 }
 
 impl MailHandler {
@@ -128,8 +231,15 @@ impl MailHandler {
         threads: Arc<ThreadBook>,
         shutdown: Arc<ShutdownSignal>,
         telemetry: Arc<dyn TelemetrySink>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, MailConfigError> {
+        let receipts_file = cfg
+            .threads_file
+            .as_ref()
+            .map(|path| path.with_file_name("outbound-receipts.json"));
+        let receipts = MailReceipts::open(receipts_file).map_err(|e| {
+            MailConfigError::Invalid(format!("cannot load mail outbound receipts: {e}"))
+        })?;
+        Ok(Self {
             adapter,
             mailbox_address: cfg.resolved_mailbox.address.clone(),
             agent_id: cfg.resolved_mailbox.agent_id.clone(),
@@ -138,11 +248,11 @@ impl MailHandler {
             telemetry,
             shutdown,
             paused: AtomicBool::new(false),
-            receipts: Mutex::new(HashMap::new()),
+            receipts,
             recent_sends: Mutex::new(VecDeque::new()),
             health: Arc::new(MailHealth::new()),
             intake: OnceLock::new(),
-        }
+        })
     }
 
     /// The handler counting its sends into `health`, shared with the poller and `/health`.
@@ -199,8 +309,14 @@ struct Decision {
 
 impl SenseHandler for MailHandler {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
-            return Ok(r);
+        match self.receipts.state(&p.idempotency_key) {
+            Some(MailReceiptState::Delivered(receipt)) => return Ok(receipt),
+            Some(MailReceiptState::Sending) => {
+                return Err(mail_send_unconfirmed(
+                    "a previous send may already have left",
+                ));
+            }
+            None => {}
         }
         if p.conversation_id.starts_with(OWNER_PRIVATE_PREFIX) {
             // Acknowledged, so the turn completes, but never emailed: a Screener notice is
@@ -269,6 +385,23 @@ impl SenseHandler for MailHandler {
                 ),
             ));
         }
+        match self.receipts.begin(&p.idempotency_key) {
+            Ok(BeginMailSend::Started) => {}
+            Ok(BeginMailSend::Delivered(receipt)) => return Ok(receipt),
+            Ok(BeginMailSend::Unconfirmed) => {
+                return Err(mail_send_unconfirmed(
+                    "a previous send may already have left",
+                ));
+            }
+            Err(e) => {
+                return Err(RpcError::new(
+                    code::RETRYABLE,
+                    format!(
+                        "mail receipt could not be saved, so nothing was sent; it is safe to retry ({e})"
+                    ),
+                ));
+            }
+        }
         let sent = self.adapter.send_outbound(&MailOutboundRequest {
             idempotency_key: p.idempotency_key.clone(),
             from: self.mailbox_address.clone(),
@@ -285,7 +418,25 @@ impl SenseHandler for MailHandler {
             }
             Err(e) => {
                 self.health.record_send_failure(now_ms());
-                return Err(e);
+                if matches!(e.code, code::TERMINAL | code::UNSUPPORTED)
+                    || e.data
+                        .as_ref()
+                        .is_some_and(|data| data["may_have_arrived"] == false)
+                {
+                    if let Err(clear_error) = self.receipts.clear_sending(&p.idempotency_key) {
+                        return Err(RpcError::new(
+                            code::UNCONFIRMED,
+                            format!(
+                                "{} (could not clear the in-progress receipt: {clear_error})",
+                                e.message
+                            ),
+                        ));
+                    }
+                    return Err(e);
+                }
+                return Err(mail_send_unconfirmed(
+                    "the mail command did not confirm whether it sent the email",
+                ));
             }
         };
         let mut recent = lock(&self.recent_sends);
@@ -299,7 +450,11 @@ impl SenseHandler for MailHandler {
             delivered_at: now,
             other_message_ids: vec![],
         };
-        lock(&self.receipts).insert(p.idempotency_key, receipt.clone());
+        if let Err(e) = self.receipts.complete(&p.idempotency_key, &receipt) {
+            return Err(mail_send_unconfirmed(&format!(
+                "the email was sent, but its receipt could not be saved ({e})"
+            )));
+        }
         Ok(receipt)
     }
 
@@ -327,6 +482,13 @@ impl SenseHandler for MailHandler {
     fn shutdown(&self, _reason: &str) {
         self.shutdown.trigger();
     }
+}
+
+fn mail_send_unconfirmed(detail: &str) -> RpcError {
+    RpcError::new(
+        code::UNCONFIRMED,
+        format!("{detail}. Do not resend; check the Sent folder first."),
+    )
 }
 
 struct SeenRing {
@@ -376,8 +538,8 @@ fn report_startup(cfg: &MailSenseConfig, threads: &ThreadBook, telemetry: &dyn T
     } else {
         telemetry.emit(event("threads_not_persisted", Level::Warn).attr(
             "detail",
-            "reply threads are kept in memory only, so after a restart replies lose their \
-             subject and threading headers; pass --state-dir to keep them",
+            "reply threads or outbound receipts are kept in memory only, so a restart can lose \
+             reply context or confirmation that an email was sent; pass --state-dir to keep them",
         ));
     }
     if cfg.autonomy_policy.is_none() {
@@ -412,7 +574,7 @@ impl MailSense {
                 Arc::clone(&threads),
                 Arc::clone(&shutdown),
                 Arc::clone(&telemetry),
-            )
+            )?
             .with_health(Arc::clone(&health)),
         );
         let client = Arc::new(SenseClient::start(

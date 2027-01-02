@@ -1859,7 +1859,8 @@ function writeConnectorIntro(
 }
 
 function formatLocalUnlockStoreLine(store: { kind: string; secure: boolean }): string {
-  return `local unlock store: ${store.kind}${store.secure ? "" : " (explicit plaintext fallback)"}`
+  const how = store.kind === "sealed-file" ? " (encrypted to this machine and user)" : store.secure ? "" : " (explicit plaintext fallback)"
+  return `local unlock store: ${store.kind}${how}`
 }
 
 function writeCommandOutcome(
@@ -2938,6 +2939,11 @@ async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" 
   const input = await resolveHatchOnV2(command, answers, deps)
   const { agentName, provider } = input
   await hatchesOnV2(deps)
+  // The key can be read from the agent's vault instead.
+  if (!input.vaultUnlockSecret) {
+    const { refuseIfV2CannotKeepAKey } = await import("./v2-lifecycle")
+    await refuseIfV2CannotKeepAKey(provider, deps)
+  }
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
   if (vaultLocked) {
@@ -2956,6 +2962,11 @@ async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
   const onV2 = await hatchesOnV2(deps, canAskPerson(deps))
   if (onV2 && !canAskPerson(deps)) {
     throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ${ouroCommand(deps)} hatch in a terminal, or answer in a file: ${hatchAnswersHelp(deps)}`)
+  }
+  // Where the person chose a plaintext unlock, the key can come from the vault though this machine can't keep one.
+  if (onV2 && process.env.OURO_VAULT_UNLOCK_STORE?.trim() !== "plaintext-file") {
+    const { refuseIfV2CannotKeepAKey } = await import("./v2-lifecycle")
+    await refuseIfV2CannotKeepAKey("anthropic", deps)
   }
   // System setup first — ouro command, subagents, UTI — before the interactive specialist
   await performSystemSetup(deps)
@@ -3722,7 +3733,7 @@ async function executeVaultStatus(
     `agent: ${command.agent}`,
     `vault: ${vault.email} at ${vault.serverUrl}`,
     "vault locator: agent.json",
-    `local unlock store: ${status.store ? `${status.store.kind}${status.store.secure ? "" : " (explicit plaintext fallback)"}` : "unavailable"}`,
+    status.store ? formatLocalUnlockStoreLine(status.store) : "local unlock store: unavailable",
     `local unlock: ${status.stored ? "available" : "missing"}`,
   ]
 
@@ -8648,8 +8659,16 @@ async function a2aRelay(command: Extract<A2ACliCommand, { kind: "a2a.relay" }> &
 
 async function executeA2ACommand(command: A2ACliCommand & { agent: string }, deps: OuroCliDeps): Promise<string> {
   if (command.kind === "a2a.relay") return a2aRelay({ ...command, agent: command.agent }, deps)
-  if (command.kind === "a2a.card" && runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
   if (command.kind === "a2a.card") {
+    if (!fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
+      const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
+      const here = fs.existsSync(bundlesRoot) ? fs.readdirSync(bundlesRoot)
+        .filter((entry) => entry.endsWith(".ouro") && fs.existsSync(path.join(bundlesRoot, entry, "agent.json")))
+        .map((entry) => entry.slice(0, -5))
+        .sort((left, right) => left.localeCompare(right)) : []
+      throw noSuchAgent(command.agent, here)
+    }
+    if (runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
     const { buildA2AAgentCard } = await import("../../a2a/card")
     const { defaultA2APort } = await import("../../a2a/config")
     const { endpointForCard } = await import("../../a2a/client")

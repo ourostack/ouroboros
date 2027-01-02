@@ -1303,6 +1303,206 @@ fn a_guests_call_is_still_a_guests_once_the_owner_approves_it() {
     }
 }
 
+/// Pauses the turn as its first call ends.
+struct PausesAfterOne<'a>(&'a Tools, Arc<Pause>);
+
+impl ToolExecutor for PausesAfterOne<'_> {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = self.0.execute(call, ctx);
+        if self.0.log.lock().unwrap().len() == 1 {
+            self.1.pause();
+        }
+        done
+    }
+}
+
+#[test]
+fn a_paused_turn_starts_nothing_until_it_may_go_on_and_then_finishes() {
+    let mut both = call("t1", "write_note", json!({"n": 1}));
+    both.insert(2, call("t2", "write_note", json!({"n": 2})).remove(1));
+    let rig = Rig::new(vec![both, say("done")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    let tools = PausesAfterOne(&rig.tools, Arc::clone(&pause));
+    let mut cfg = cfg();
+    // Passed on the clock while it's paused, which doesn't count.
+    cfg.deadline_ms = Some(1_050);
+    let out = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            let mut deps = rig.deps();
+            deps.tools = &tools;
+            run_turn(&deps, &cfg, &mut Vec::new(), Message::user_text("go")).unwrap()
+        });
+        while !pause.is_paused() && !turn.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let ran = rig.tools.log.lock().unwrap().len();
+        let alive = rig.cancel.alive_inside();
+        rig.clock.advance(200);
+        // Before anything is checked: a turn that is never let go hangs the test.
+        pause.carry_on();
+        let out = turn.join().unwrap();
+        assert_eq!(ran, 1, "it went on");
+        assert!(matches!(alive, Alive::WaitingFor(_)), "{alive:?}");
+        out
+    });
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert_eq!(rig.tools.log.lock().unwrap().len(), 2);
+}
+
+/// Pauses the turn while its first reply is on its way.
+struct PausesAsItAnswers<'a>(&'a Scripted, Arc<Pause>);
+
+impl ModelExecutor for PausesAsItAnswers<'_> {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.0.seen.lock().unwrap().is_empty() {
+            self.1.pause();
+        }
+        self.0.complete(req, c)
+    }
+}
+
+#[test]
+fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new_words() {
+    for (told, last, requests) in [(false, "done", 1), (true, "changed", 2)] {
+        let rig = Rig::new(vec![say("done"), say("changed")]);
+        let pause = Arc::new(Pause::default());
+        rig.cancel.heed_pause(&pause);
+        rig.cancel.before_changes(move || told);
+        let model = PausesAsItAnswers(&rig.model, Arc::clone(&pause));
+        let (over, out) = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| {
+                let mut deps = rig.deps();
+                deps.model = &model;
+                let user = Message::user_text("go");
+                run_turn(&deps, &cfg(), &mut Vec::new(), user).unwrap()
+            });
+            while !pause.is_paused() && !turn.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            let over = turn.is_finished();
+            pause.carry_on();
+            (over, turn.join().unwrap())
+        });
+        assert!(!over, "it ended while it was paused");
+        let TurnOutcome::Completed { text, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(text, last);
+        assert_eq!(rig.model.seen.lock().unwrap().len(), requests);
+    }
+}
+
+/// Has the commands of the turn end, and nothing else, while its first reply is on its way.
+struct EndsCommandsAsItAnswers<'a>(&'a Scripted, Arc<Pause>);
+
+impl ModelExecutor for EndsCommandsAsItAnswers<'_> {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.1.stop_commands();
+        self.0.complete(req, c)
+    }
+}
+
+#[test]
+fn a_last_reply_stands_when_only_the_commands_of_its_turn_are_to_end() {
+    let rig = Rig::new(vec![say("done"), say("changed")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    let model = EndsCommandsAsItAnswers(&rig.model, pause);
+    let mut deps = rig.deps();
+    deps.model = &model;
+    let out = run_turn(&deps, &cfg(), &mut Vec::new(), Message::user_text("go")).unwrap();
+    let TurnOutcome::Completed { text, .. } = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(text, "done");
+}
+
+#[test]
+fn an_approved_call_does_not_run_when_its_turn_is_to_wait_as_the_daemon_stops() {
+    for (approved, disposition) in [
+        (true, ApprovalDisposition::Cancelled),
+        (false, ApprovalDisposition::Denied),
+    ] {
+        let rig = Rig::new(vec![call("t1", "send_money", json!({"amount": 5}))]);
+        let mut history = Vec::new();
+        let user = Message::user_text("pay");
+        let out = run_turn(&rig.deps(), &cfg(), &mut history, user).unwrap();
+        let TurnOutcome::AwaitingApproval(cp) = out else {
+            panic!("{out:?}");
+        };
+        let pause = Arc::new(Pause::new(|| true));
+        rig.cancel.heed_pause(&pause);
+        pause.pause();
+        // As the daemon's model does for a turn that stands still while it leaves.
+        *rig.model.refuse.lock().unwrap() = u32::MAX;
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id,
+            digest: cp.digest,
+            approved,
+            actor_trust: Trust::Family,
+        };
+        let observer = TurnObserver::default();
+        let went = resume_turn_durable(&rig.deps(), &cfg(), &mut history, &answer, observer, None);
+        assert_eq!(went.disposition, Some(disposition));
+        assert!(went.result.is_err(), "{:?}", went.result);
+        assert!(rig.tools.log.lock().unwrap().is_empty(), "it ran");
+    }
+}
+
+/// Has the turn told to wait, and then something else, while its first reply is on its way.
+struct CorrectedAsItAnswers<'a>(&'a Scripted, Arc<Pause>);
+
+impl ModelExecutor for CorrectedAsItAnswers<'_> {
+    fn complete(&self, req: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.0.seen.lock().unwrap().is_empty() {
+            self.1.pause();
+            self.1.stop_commands();
+            self.1.carry_on();
+        }
+        self.0.complete(req, c)
+    }
+}
+
+#[test]
+fn a_last_reply_corrected_while_it_was_written_is_written_again() {
+    let rig = Rig::new(vec![say("done"), say("changed")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    let model = CorrectedAsItAnswers(&rig.model, pause);
+    let mut deps = rig.deps();
+    deps.model = &model;
+    let out = run_turn(&deps, &cfg(), &mut Vec::new(), Message::user_text("go")).unwrap();
+    let TurnOutcome::Completed { text, .. } = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(text, "changed");
+}
+
+#[test]
+fn a_paused_turn_can_be_cancelled() {
+    let rig = Rig::new(vec![say("done")]);
+    let pause = Arc::new(Pause::default());
+    rig.cancel.heed_pause(&pause);
+    pause.pause();
+    let out = std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            let user = Message::user_text("go");
+            run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        rig.cancel.cancel();
+        turn.join().unwrap()
+    });
+    assert!(matches!(out, TurnOutcome::Cancelled), "{out:?}");
+}
+
 #[test]
 fn resume_turn_with_wrong_session_does_not_burn_checkpoint() {
     let rig = Rig::new(vec![

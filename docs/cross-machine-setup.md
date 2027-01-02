@@ -146,7 +146,7 @@ ouro vault unlock --agent <agent> --secret-file /dev/stdin < unlock-secret.txt
 
 `ouro vault create`, `replace` and `recover` take the same `--secret-file <path>` (a file, `/dev/stdin` or `/dev/fd/<n>`); the secret must still meet the strength rules.
 
-Ouro stores local unlock material in Keychain, DPAPI, Secret Service, or an explicit plaintext fallback if the human chooses it. Local unlock material is a machine-local cache, not a credential source of truth.
+Ouro stores local unlock material in Keychain, DPAPI, Secret Service, a file sealed to the machine on Linux without a Secret Service, or an explicit plaintext fallback if the human chooses it. Local unlock material is a machine-local cache, not a credential source of truth.
 
 If `ouro vault status --agent <agent>` says the vault locator is not configured in `agent.json`, this agent has not set up its vault yet. Run `ouro vault create --agent <agent>`, enter the new unlock secret twice when prompted, save it outside Ouro, then re-enter provider credentials with `ouro auth --agent <agent>`.
 
@@ -173,7 +173,7 @@ If provider credentials are missing or stale, run:
 ouro auth --agent <agent>
 ```
 
-This walks you through authenticating with your model provider (Anthropic, Azure, GitHub Copilot, etc.). On WSL/Linux, vault unlock uses Linux Secret Service (`secret-tool`) by default. If that's not available, it falls back to explicit plaintext with user confirmation. On a headless appliance without `secret-tool` (for example a BusyBox router), set `OURO_VAULT_UNLOCK_STORE=plaintext-file` for the ouro service and for every ouro command, including `ouro hatch`, so they all keep the unlock secret in a chmod 0600 file under `~/.ouro-cli`. `OURO_VAULT_UNLOCK_STORE=sealed-file` does the same but seals that file to the device's hardware identity, so a copied file can't unlock the vault elsewhere.
+This walks you through authenticating with your model provider (Anthropic, Azure, GitHub Copilot, etc.). On WSL/Linux, vault unlock uses Linux Secret Service (`secret-tool`) by default. If no Secret Service answers, it uses a file sealed to the machine (`sealed-file`), so the file alone can't unlock the vault elsewhere. An `ouro-v2` agent's provider key is kept the same way. On an appliance that also has no readable machine identity, set `OURO_VAULT_UNLOCK_STORE=plaintext-file` for the ouro service and for every ouro command, including `ouro hatch`, so they all keep the unlock secret in a chmod 0600 file under `~/.ouro-cli`.
 
 If this agent predates the vault-backed auth model, follow the **Old Auth-Style Agents** checklist in [docs/auth-and-providers.md](auth-and-providers.md) before relying on `ouro up`.
 

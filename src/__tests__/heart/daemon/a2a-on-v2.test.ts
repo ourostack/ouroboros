@@ -5,6 +5,7 @@ import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import * as identity from "../../../heart/identity"
 
 vi.mock("../../../a2a/key-store", () => ({
   a2aKeySlot: () => { throw new Error("a v2 agent's key must not be looked for, or made") },
@@ -39,12 +40,111 @@ function a2a(card?: Record<string, unknown>) {
     if (gated.kind !== "pass") throw new Error(JSON.stringify(gated))
     return await runOuroCli(gated.args, deps)
   }
-  return { run, fetchImpl }
+  return { run, fetchImpl, deps }
 }
 
 const served = { name: "ada", did: "did:key:z1", url: "https://ada.example/", version: "2.0.0" }
 
 describe("ouro a2a card for an agent on ouro-v2", () => {
+  it.each([
+    { flags: [] },
+    { flags: ["--json"] },
+    { flags: ["--base-url", "https://new.example", "--json"] },
+  ])("refuses a mistyped agent before making or fetching a card: $flags", async ({ flags }) => {
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "ad", ...flags)).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named ad here. Agents here: ada.",
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+    expect(fs.existsSync(path.join(dir, "AgentBundles", "ad.ouro"))).toBe(false)
+  })
+
+  it("refuses a name in an empty home, and explains how to add an agent", async () => {
+    fs.rmSync(path.join(dir, "AgentBundles"), { recursive: true })
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "ada")).rejects.toMatchObject({
+      code: "no-agent",
+      message: expect.stringContaining("Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent."),
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it("uses the default bundle root for missing-agent guidance without reading the real home", async () => {
+    const bundlesRoot = path.join(dir, "AgentBundles")
+    fs.mkdirSync(path.join(bundlesRoot, "notes"))
+    const defaultRoot = vi.spyOn(identity, "getAgentBundlesRoot").mockReturnValue(bundlesRoot)
+    const caller = a2a(served)
+    caller.deps.bundlesRoot = undefined
+    try {
+      await expect(caller.run("card", "--agent", "ad")).rejects.toMatchObject({
+        code: "no-agent",
+        message: "There is no agent named ad here. Agents here: ada.",
+      })
+      expect(caller.fetchImpl).not.toHaveBeenCalled()
+      expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+    } finally {
+      defaultRoot.mockRestore()
+    }
+  })
+
+  it.each([false, true])("refuses a folder without an agent config, even with a v2 marker: %s", async (marked) => {
+    const missing = path.join(dir, "AgentBundles", "missing.ouro")
+    fs.mkdirSync(missing)
+    if (marked) fs.writeFileSync(path.join(missing, "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "missing")).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named missing here. Agents here: ada.",
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+  })
+
+  it("lists configured agents even when none would be offered for startup", async () => {
+    const configPath = path.join(root, "agent.json")
+    const config = JSON.parse(fs.readFileSync(configPath, "utf-8"))
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, enabled: false }))
+    for (const [name, kind] of [["guide", "library"], ["legacy", undefined]]) {
+      const bundle = path.join(dir, "AgentBundles", `${name}.ouro`)
+      fs.mkdirSync(bundle)
+      fs.writeFileSync(path.join(bundle, "agent.json"), JSON.stringify({ version: 1, kind }))
+    }
+    await expect(a2a(served).run("card", "--agent", "ad")).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named ad here. Agents here: ada, guide, legacy.",
+    })
+  })
+
+  it.each(["v1", "v2"])("names and reads a linked bundle on %s", async (engine) => {
+    listens("127.0.0.1:18999")
+    if (engine === "v1") fs.rmSync(path.join(root, "bundle-meta.json"))
+    const kept = path.join(dir, "kept")
+    fs.renameSync(root, kept)
+    fs.symlinkSync(kept, root, process.platform === "win32" ? "junction" : "dir")
+    const caller = a2a(served)
+    await expect(caller.run("card", "--agent", "ad")).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named ad here. Agents here: ada.",
+    })
+    expect(caller.fetchImpl).not.toHaveBeenCalled()
+    expect(caller.deps.writeStdout).not.toHaveBeenCalled()
+    const card = JSON.parse(await caller.run("card", "--agent", "ada", "--json"))
+    expect(card.name).toBe("ada")
+    if (engine === "v2") expect(card).toEqual(served)
+    else expect(card.supportedInterfaces[0].url).toMatch(/^http:\/\/127\.0\.0\.1:/)
+  })
+
+  it.each([{ enabled: false }, { kind: "library" }])("still fetches an explicitly named agent's card: %j", async (overrides) => {
+    listens("127.0.0.1:18999")
+    const configPath = path.join(root, "agent.json")
+    const config = JSON.parse(fs.readFileSync(configPath, "utf-8"))
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, ...overrides }))
+    expect(JSON.parse(await a2a(served).run("card", "--agent", "ada", "--json"))).toEqual(served)
+  })
+
   it("shows the card the agent serves, and who can open it", async () => {
     listens("127.0.0.1:18999")
     expect(await a2a(served).run("card", "--agent", "ada")).toBe("card: https://ada.example/.well-known/agent-card.json\ndid: did:key:z1\nGive the card's address to other agents.")
