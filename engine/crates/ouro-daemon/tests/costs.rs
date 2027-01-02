@@ -2,15 +2,21 @@
 //! and told when a job suddenly costs far more than it usually does.
 
 use ouro_arc::parse_iso8601_utc_ms;
+#[cfg(unix)]
+use ouro_arc::{InboundEvent, TurnStatus};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, Usage,
 };
+#[cfg(unix)]
+use ouro_daemon::{ControlConfig, ControlServer};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, run_habit_now_on_daemon};
 use ouro_sense_host::identity::{GroupChat, Participant};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 const MINUTE: u64 = 60_000;
@@ -470,6 +476,105 @@ fn a_long_turn_that_gets_somewhere_hears_once_what_it_has_used() {
         &child,
     );
     once(&child);
+}
+
+#[cfg(unix)]
+/// A [`Busy`] whose second call in each daemon stays open until that daemon is being replaced.
+struct Updated {
+    busy: Arc<Busy>,
+    asked: mpsc::Sender<()>,
+    replaced: Mutex<mpsc::Receiver<()>>,
+}
+
+#[cfg(unix)]
+impl ModelExecutor for Updated {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let said = self.busy.complete(request, cancel)?;
+        let calls = self.busy.heard.lock().unwrap().len();
+        if calls.is_multiple_of(2) && (calls as u64) < self.busy.calls {
+            self.asked.send(()).unwrap();
+            let replaced = self.replaced.lock().unwrap();
+            replaced.recv_timeout(crate::patience::PATIENCE).unwrap();
+        }
+        Ok(said)
+    }
+}
+
+/// Only there does a daemon let its turns go for an update.
+#[cfg(unix)]
+#[test]
+fn a_long_turn_that_was_restarted_hears_what_it_has_used_since_it_began() {
+    let w = world();
+    let root = w.daemon.bundle().root().to_path_buf();
+    // A server runs due habits beside the turn, and both would ask the same model.
+    std::fs::remove_file(root.join("habits/tidy.md")).unwrap();
+    let paused = "---\ncadence: 30m\nstatus: paused\npause_reason: Testing one turn alone\n\
+                  pause_until: permanent\n---\nBeat.\n";
+    std::fs::write(root.join("habits/heartbeat.md"), paused).unwrap();
+    let store = w.daemon.arc_store().unwrap();
+    let open = || {
+        let daemon = Daemon::open(&root).unwrap().with_clock(w.clock.clone());
+        Arc::new(daemon.with_extra_tools(Arc::new(OwnTools)))
+    };
+    let key = "mcp-v1:cli:1";
+    let mut turn = TurnRequest::new("cli", BUSY);
+    turn.trust = Trust::Family;
+    turn.inbound_key = Some(key.into());
+    let payload = serde_json::to_value(&turn).unwrap();
+    let event = InboundEvent {
+        transport: "test",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    store.record_inbound(&event, w.clock.now_ms()).unwrap();
+    // It waits longer than a long turn takes before its first daemon gets to it.
+    w.clock.advance(40 * MINUTE);
+
+    // Four daemons, and 20 minutes in each.
+    let busy = Busy::new(&w, 10, 8);
+    let other = Metered::new("anthropic", "claude-opus-5-6", used(500_000, 1_000));
+    let status = || store.poll_turn_attempt(key).unwrap().unwrap().status;
+    for daemon in 1..=4 {
+        // All of them are this process, and only a turn whose process has gone is taken up.
+        let gone = json!({"boot": "gone", "owner_pid": 999_999_999, "owner_start": 0});
+        store.set_turn_owner(key, &gone).unwrap();
+        let (asked, at_second) = mpsc::channel();
+        let (replace, replaced) = mpsc::channel();
+        let model = Arc::new(Updated {
+            busy: Arc::clone(&busy),
+            asked,
+            replaced: Mutex::new(replaced),
+        });
+        let server = ControlServer::start(open(), model, None, ControlConfig::default()).unwrap();
+        if daemon == 4 {
+            crate::patience::until("the turn ends", || status() == TurnStatus::Completed);
+            break;
+        }
+        at_second.recv_timeout(crate::patience::PATIENCE).unwrap();
+        std::thread::scope(|s| {
+            let client = server.client();
+            let letting = s.spawn(move || client.let_go(crate::patience::PATIENCE).unwrap());
+            crate::patience::until("it lets go", || server.is_letting_go());
+            replace.send(()).unwrap();
+            assert_eq!(letting.join().unwrap()["still"], 0);
+        });
+        assert_eq!(status(), TurnStatus::Pending);
+        drop(server);
+        // Another turn of the same chat comes in between. What it uses is its own.
+        w.chat("cli", Trust::Family, "hello", &other);
+    }
+
+    let told = busy.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let (minute, line) = &told[0];
+    assert_eq!(*minute, 30, "{line}");
+    for part in ["3 model calls", "30 minutes", "183K tokens, $0.78"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
 }
 
 #[test]

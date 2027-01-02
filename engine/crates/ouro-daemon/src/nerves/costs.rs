@@ -10,7 +10,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{ModelCall, ModelCallLog};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock};
+use ouro_core::{CancelToken, Clock, ContentBlock, Message, Role};
 use ouro_mind::now::NEWS_PREFIX;
 use ouro_providers::prices::{PRICES_READ_ON, list_price};
 use serde_json::{Value, json};
@@ -57,12 +57,13 @@ fn job_of(session: &str) -> String {
     }
 }
 
-/// Saves the model calls of one session.
+/// Saves the model calls of one session, or of one turn of it.
 struct Ledger {
     store: Arc<ArcStore>,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn TelemetrySink>,
     session: String,
+    turn: Option<String>,
 }
 
 impl ModelCallLog for Ledger {
@@ -81,6 +82,7 @@ impl ModelCallLog for Ledger {
             ended_ms,
             job: job_of(&self.session),
             session: self.session.clone(),
+            turn: self.turn.clone(),
             account: call.account,
             model,
             response_id: call.response_id,
@@ -108,12 +110,14 @@ pub(crate) fn ledger(
     clock: &Arc<dyn Clock>,
     sink: Arc<dyn TelemetrySink>,
     session: &str,
+    turn: Option<&str>,
 ) -> Arc<dyn ModelCallLog> {
     Arc::new(Ledger {
         store: Arc::clone(store),
         clock: Arc::clone(clock),
         sink,
         session: session.to_owned(),
+        turn: turn.map(str::to_owned),
     })
 }
 
@@ -315,6 +319,7 @@ pub(crate) struct OwnCost<'a> {
     clock: &'a dyn Clock,
     session: &'a str,
     for_owner: bool,
+    turn: Option<&'a str>,
     began_ms: u64,
     /// Whether the turn's job has jumped, told now or earlier that day.
     jumped: bool,
@@ -334,15 +339,27 @@ impl<'a> OwnCost<'a> {
             clock,
             session,
             for_owner,
+            turn: None,
             began_ms: clock.now_ms(),
             jumped: false,
             told: false,
         }
     }
 
-    /// To call before each model call.
-    pub(crate) fn news(&mut self) -> Option<String> {
+    /// It is turn `key`, which may have begun in a daemon before this one: it has run since its
+    /// first model call, however often it was restarted.
+    pub(crate) fn keyed(mut self, key: &'a str) -> Self {
+        self.turn = Some(key);
+        if let Ok(Some(first_ms)) = self.arc.first_model_call(key) {
+            self.began_ms = self.began_ms.min(first_ms);
+        }
+        self
+    }
+
+    /// To call before each model call, with the history it goes on from.
+    pub(crate) fn news(&mut self, history: &[Message]) -> Option<String> {
         let now_ms = self.clock.now_ms();
+        self.told |= self.turn.is_some_and(|key| heard(history, key));
         let what = self.jump(now_ms).or_else(|| self.so_far(now_ms))?;
         self.told = true;
         let whom = if self.for_owner {
@@ -390,11 +407,23 @@ impl<'a> OwnCost<'a> {
     }
 
     fn used(&self) -> Option<Spent> {
-        let spent = self.arc.spent_by_session_since(self.session, self.began_ms);
+        let spent = self
+            .arc
+            .spent_by_session_since(self.session, self.turn, self.began_ms);
         let mut total = Spent::default();
         spent.ok()?.iter().for_each(|one| add(&mut total, one));
         Some(total)
     }
+}
+
+/// Whether turn `key` was told of its cost, in this attempt or an earlier one. Its saved history
+/// says so, which has the line exactly when the agent does.
+fn heard(history: &[Message], key: &str) -> bool {
+    let line = format!("{NEWS_PREFIX} cost");
+    crate::resume::own(history, key)
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| &message.content)
+        .any(|block| matches!(block, ContentBlock::Text { text, .. } if text.starts_with(&line)))
 }
 
 fn add(to: &mut Spent, one: &Spent) {

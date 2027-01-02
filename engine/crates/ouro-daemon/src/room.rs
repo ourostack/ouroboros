@@ -386,7 +386,7 @@ impl Daemon {
             }
         }
         let state = self.ensure_state().ok();
-        let ledger = state.map(|state| self.cost_ledger(&state.arc, &req.session));
+        let ledger = state.map(|state| self.cost_ledger(&state.arc, &req.session, None));
         Some(Asked::of(
             model,
             request,

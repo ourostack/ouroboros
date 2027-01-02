@@ -4721,6 +4721,7 @@ pub fn build_base_tools_with_credentials(
         &spec.clock,
         Arc::new(NullSink),
         crate::costs::WEB_SEARCH,
+        None,
     );
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
@@ -5035,6 +5036,7 @@ fn run_child(
         &rt.clock,
         Arc::clone(&rt.telemetry),
         &cfg.session_id,
+        Some(id),
     ));
     let used = Arc::new(Mutex::new(steps.used));
     let let_go = || saves.children.let_go_of(id);
@@ -5066,7 +5068,8 @@ fn run_child(
     );
     // It answers the turn that started it, which hears the cost itself.
     let mut cost =
-        crate::costs::OwnCost::of_turn(&rt.store, rt.clock.as_ref(), &cfg.session_id, false);
+        crate::costs::OwnCost::of_turn(&rt.store, rt.clock.as_ref(), &cfg.session_id, false)
+            .keyed(id);
     let mut calls = ChildCalls::new(&child_tools.descriptors(), &rt.redactor);
     for at in child_steps::own(&history, id)..history.len() {
         calls.note(&history[..=at]);
@@ -5099,7 +5102,7 @@ fn run_child(
                 Ok(time
                     .into_iter()
                     .chain(own_jobs.news(history))
-                    .chain(cost.news())
+                    .chain(cost.news(history))
                     .collect())
             }),
             taken_over: Some(&mut taken_over),
@@ -5340,7 +5343,13 @@ mod web_search_wiring_tests {
 
     fn search_ledger(store: &Arc<ArcStore>) -> Arc<dyn ouro_core::exec::ModelCallLog> {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        crate::costs::ledger(store, &clock, Arc::new(NullSink), crate::costs::WEB_SEARCH)
+        crate::costs::ledger(
+            store,
+            &clock,
+            Arc::new(NullSink),
+            crate::costs::WEB_SEARCH,
+            None,
+        )
     }
 
     #[test]
