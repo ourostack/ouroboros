@@ -4061,6 +4061,54 @@ fn a_turn_beside_an_open_question_does_not_end_the_job() {
     }
 }
 
+#[test]
+fn another_turns_approval_cannot_hold_back_or_replace_the_jobs_end() {
+    for (refused, other_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let job = HandedOff::new(match refused {
+            true => "Book the refused table.",
+            false => "Book the table.",
+        });
+        job.look(3);
+        assert_eq!(job.questions(), 1);
+        let session = format!("scheduled:{}", job.id);
+        let mut req = TurnRequest::new(&session, "/tool book {\"for\":\"three\"}");
+        req.inbound_key = Some("unrelated-question".into());
+        req.trust = Trust::Family;
+        let ran = job.world.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        assert_eq!(ran.status, "awaiting_approval");
+        job.look(2);
+        assert_eq!(job.world.waiting(), 2);
+        if other_first {
+            job.world.ari_says("approve 102");
+            job.look(6);
+            assert_eq!(
+                job.told_of("is over"),
+                0,
+                "the unrelated turn ended the job"
+            );
+        }
+        job.world.ari_says("approve 101");
+        job.look(6);
+        let end = match refused {
+            true => "the model refused its turn",
+            false => "It finished",
+        };
+        assert_eq!(job.told_of(end), 1, "{}", job.job_said());
+        assert_eq!(
+            job.world.waiting(),
+            usize::from(!other_first),
+            "{}",
+            job.job_said()
+        );
+        if !other_first {
+            job.world.ari_says("approve 102");
+        }
+        job.look(6);
+        assert_eq!(job.told_of(end), 1, "{}", job.job_said());
+        assert_eq!(job.told_of("is over"), 1);
+    }
+}
+
 /// His chat gets the question itself, so it is woken only for how the job ends.
 #[test]
 fn a_job_asked_about_in_its_chat_is_told_of_once_when_it_ends() {
@@ -4150,20 +4198,28 @@ fn a_job_whose_approved_call_a_restart_cut_off_is_told_of_once() {
 /// The daemon stopped after the job's last turn was kept and before its answer was settled.
 #[test]
 fn a_job_that_finished_just_before_a_restart_is_not_started_again() {
-    let job = HandedOff::asked();
-    let store = job.world.daemon.arc_store().unwrap();
-    let id = store.list_approvals(None).unwrap()[0].id.clone();
-    job.world.ari_says("approve 101");
-    job.look(4);
-    let before = job.job_said();
-    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
-    for _ in 0..3 {
-        job.clock.advance(2 * 60 * 1000);
-        job.look(2);
+    for legacy in [false, true] {
+        let job = HandedOff::asked();
+        let store = job.world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        if legacy {
+            job.world.in_store(
+                "UPDATE side_effect_payloads SET payload = json_remove(payload, '$.turn_key') \
+                 WHERE idempotency_key LIKE 'decisions:ask:%'",
+            );
+        }
+        job.world.ari_says("approve 101");
+        job.look(4);
+        let before = job.job_said();
+        store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+        for _ in 0..3 {
+            job.clock.advance(2 * 60 * 1000);
+            job.look(2);
+        }
+        assert_eq!(job.job_said(), before);
+        assert_eq!(job.told_of("It finished"), 1, "{before}");
+        assert_eq!(job.told_of("is over"), 1);
     }
-    assert_eq!(job.job_said(), before);
-    assert_eq!(job.told_of("It finished"), 1, "{before}");
-    assert_eq!(job.told_of("is over"), 1);
 }
 
 #[test]
