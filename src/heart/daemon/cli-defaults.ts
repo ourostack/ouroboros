@@ -976,6 +976,7 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
 export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH): OuroCliDeps {
   return {
     socketPath,
+    bundlesRoot: getAgentBundlesRoot(),
     runShepherdOperation: async command => {
       const { runShepherdOperation } = await import("../../senses/shepherd/operations")
       const { createDefaultShepherdOperationDeps } = await import("../../senses/shepherd/operations-defaults")

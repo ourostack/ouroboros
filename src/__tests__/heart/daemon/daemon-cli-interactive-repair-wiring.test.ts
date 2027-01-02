@@ -5,7 +5,10 @@
  * present and that the wired runAuthFlow closure correctly reads agent
  * config and delegates to deps.runAuthFlow.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { emitNervesEvent } from "../../../nerves/runtime"
 
 const mocks = vi.hoisted(() => ({
@@ -137,6 +140,15 @@ function createDeterministicClock(startMs = Date.parse("2026-04-10T05:02:36.000Z
 }
 
 let cachedRuntimeOverview: Record<string, string> | null = null
+
+/** A bundles root that has test-agent in it. */
+let withAgent: string
+beforeAll(() => {
+  withAgent = fs.mkdtempSync(path.join(os.tmpdir(), "repair-wiring-"))
+  fs.mkdirSync(path.join(withAgent, "test-agent.ouro"))
+  fs.writeFileSync(path.join(withAgent, "test-agent.ouro", "agent.json"), "{}")
+})
+afterAll(() => fs.rmSync(withAgent, { recursive: true, force: true }))
 
 function makeDeps(overrides?: Partial<OuroCliDeps>): OuroCliDeps {
   const runtime = currentRuntimeOverview()
@@ -722,7 +734,7 @@ describe("ouro up: interactive repair wiring", () => {
     const writeStdout = vi.fn()
     const deps = makeDeps({
       writeStdout,
-      bundlesRoot: "/tmp/bundles",
+      bundlesRoot: withAgent,
     })
 
     const result = await runOuroCli(["repair", "--agent", "test-agent"], deps)
@@ -738,7 +750,7 @@ describe("ouro up: interactive repair wiring", () => {
     const writeStdout = vi.fn()
     const deps = makeDeps({
       writeStdout,
-      bundlesRoot: "/tmp/bundles",
+      bundlesRoot: withAgent,
     })
 
     const result = await runOuroCli(["repair", "--agent", "test-agent"], deps)
@@ -753,7 +765,7 @@ describe("ouro up: interactive repair wiring", () => {
     const writeStdout = vi.fn()
     const deps = makeDeps({
       writeStdout,
-      bundlesRoot: "/tmp/bundles",
+      bundlesRoot: withAgent,
     })
 
     const result = await runOuroCli(["repair", "--agent", "test-agent"], deps)
@@ -766,13 +778,13 @@ describe("ouro up: interactive repair wiring", () => {
   it("ouro repair reports ready agents when no homeDir override is present", async () => {
     mocks.checkAgentConfigWithProviderHealth.mockResolvedValueOnce({ ok: true })
     const deps = makeDeps({
-      bundlesRoot: "/tmp/bundles",
+      bundlesRoot: withAgent,
     })
 
     const result = await runOuroCli(["repair", "--agent", "test-agent"], deps)
 
     expect(result).toBe("test-agent: ready")
-    expect(mocks.checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("test-agent", "/tmp/bundles")
+    expect(mocks.checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("test-agent", withAgent)
   })
 
   it("ouro repair uses the default bundle root when none is injected", async () => {

@@ -4534,16 +4534,12 @@ describe("provider CLI command execution", () => {
     expect(result).toContain("ouro use --agent 'Old Agent' --lane inner")
   })
 
-  it("ouro repair renders readiness-check failures as generic repair guidance", async () => {
-    emitTestEvent("provider cli repair readiness check failure")
+  it("ouro repair refuses a name that isn't here instead of suggesting to hatch it", async () => {
+    emitTestEvent("provider cli repair missing agent")
     const bundlesRoot = makeTempDir("provider-cli-repair-missing-bundles")
     const homeDir = makeTempDir("provider-cli-repair-missing-home")
 
-    const result = await runOuroCli(["repair", "--agent", "Missing"], makeCliDeps(homeDir, bundlesRoot))
-
-    expect(result).toContain("agent.json not found")
-    expect(result).toContain("Run 'ouro hatch Missing' to create the agent bundle")
-    expect(result).toContain("manual repair required for Missing")
+    await expect(runOuroCli(["repair", "--agent", "Missing"], makeCliDeps(homeDir, bundlesRoot))).rejects.toMatchObject({ code: "no-agent" })
   })
 
   it("ouro repair can replace a locked vault from the typed repair menu", async () => {
@@ -5771,6 +5767,12 @@ describe("provider CLI command execution", () => {
     const args = [...interactive, "--secret-stdin"]
     const io: { stdin: Readable & { isTTY?: boolean } } = process
 
+    let bundlesRoot: string
+
+    beforeEach(() => {
+      bundlesRoot = makeTempDir("vault-item-stdin")
+      writeAgentConfig(bundlesRoot, "Slugger")
+    })
     afterEach(() => vi.restoreAllMocks())
 
     it("accepts a pipe through the CLI gate and stores only the named secret without prompting or printing it", async () => {
@@ -5779,7 +5781,7 @@ describe("provider CLI command execution", () => {
       const promptSecret = vi.fn()
       const output: string[] = []
       const capture = (text: string) => output.push(text)
-      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { promptSecret, writeStdout: capture, writeRaw: capture })
+      const deps = makeCliDeps(os.homedir(), bundlesRoot, { promptSecret, writeStdout: capture, writeRaw: capture })
       const stdin = vi.spyOn(io, "stdin", "get")
       const unregister = registerGlobalLogSink((event) => capture(JSON.stringify(event)))
       try {
@@ -5805,7 +5807,8 @@ describe("provider CLI command execution", () => {
     it("refuses ambiguous destinations, reserved items and missing opt-in before reading the pipe", async () => {
       const stdin = vi.spyOn(io, "stdin", "get").mockReturnValue(Readable.from(["1\n"]))
       const promptInput = vi.fn()
-      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { promptInput, listDiscoveredAgents: () => ["One", "Two"] })
+      for (const agent of ["One", "Two"]) writeAgentConfig(bundlesRoot, agent)
+      const deps = makeCliDeps(os.homedir(), bundlesRoot, { promptInput, listDiscoveredAgents: () => ["One", "Two"] })
       await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "which-agent" })
       await expect(runOuroCli([...args, "--agent", "SerpentGuide"], deps)).rejects.toThrow("no persistent credential vault")
       await expect(runOuroCli(
@@ -5895,7 +5898,7 @@ describe("provider CLI command execution", () => {
 
     it("rejects a terminal, blank, invalid, oversized or broken input without prompting or writing", async () => {
       const promptSecret = vi.fn()
-      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { promptSecret, listDiscoveredAgents: () => ["Slugger"] })
+      const deps = makeCliDeps(os.homedir(), bundlesRoot, { promptSecret, listDiscoveredAgents: () => ["Slugger"] })
       const stdin = vi.spyOn(io, "stdin", "get")
       stdin.mockReturnValue(Object.assign(Readable.from([]), { isTTY: true }))
       await expect(runOuroCli(args, deps)).rejects.toThrow("terminal")
@@ -5916,7 +5919,7 @@ describe("provider CLI command execution", () => {
 
     it("does not expose backend diagnostics containing the piped payload or report success", async () => {
       const output: string[] = []
-      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { writeStdout: (text) => output.push(text) })
+      const deps = makeCliDeps(os.homedir(), bundlesRoot, { writeStdout: (text) => output.push(text) })
       vi.spyOn(io, "stdin", "get").mockReturnValue(Readable.from(["synthetic-pipe-value"]))
       vi.spyOn(mockVaultDeps.rawSecrets, "set")
         .mockImplementationOnce((_name, payload) => { throw new Error(payload) })

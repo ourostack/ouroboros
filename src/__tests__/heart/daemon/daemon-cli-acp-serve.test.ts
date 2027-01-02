@@ -232,7 +232,11 @@ describe("ouro acp-serve CLI", () => {
     expect(server.stop).toHaveBeenCalledOnce()
   })
 
-  it("uses the default daemon frontend socket without optional runtime MCP injection", async () => {
+  it("uses the default daemon frontend socket without optional runtime MCP injection", async ({ onTestFinished }) => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-serve-"))
+    onTestFinished(() => fs.rmSync(bundlesRoot, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(bundlesRoot, "Boss.ouro"))
+    fs.writeFileSync(path.join(bundlesRoot, "Boss.ouro", "agent.json"), "{}")
     const input = new EventEmitter()
     const output = new PassThrough()
     const server = { start: vi.fn(), stop: vi.fn() }
@@ -240,7 +244,7 @@ describe("ouro acp-serve CLI", () => {
     const resolveFriend = vi.fn(async () => "11111111-1111-4111-8111-111111111111")
     const deps = {
       socketPath: "/tmp/ouro.sock",
-      bundlesRoot: "/tmp/bundles",
+      bundlesRoot,
       sendCommand: vi.fn(),
       startDaemonProcess: vi.fn(),
       writeStdout: vi.fn(),
@@ -261,7 +265,7 @@ describe("ouro acp-serve CLI", () => {
 
     expect(resolveFriend).toHaveBeenCalledWith({
       agent: "Boss",
-      bundlesRoot: "/tmp/bundles",
+      bundlesRoot,
     })
 
     expect(createAcpServer).toHaveBeenCalledWith({

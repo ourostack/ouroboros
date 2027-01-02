@@ -154,6 +154,7 @@ describe("ouro mailbox handle set", () => {
     try {
       const friends = path.join(bundles, "slugger.ouro", "friends")
       fs.mkdirSync(friends, { recursive: true })
+      fs.writeFileSync(path.join(bundles, "slugger.ouro", "agent.json"), "{}")
       fs.writeFileSync(path.join(friends, "friend-ari.json"), JSON.stringify({
         id: "friend-ari", name: "Ari", trustLevel: "family", externalIds: [{ provider: "local", externalId: os.userInfo().username, linkedAt: "2026-01-01T00:00:00.000Z" }], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0,
         createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", schemaVersion: 1,

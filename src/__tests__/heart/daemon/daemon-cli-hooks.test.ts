@@ -40,6 +40,7 @@ describe("daemon CLI hook execution", () => {
     const bundlesRoot = path.join(homeRoot, "AgentBundles")
     const agentRoot = path.join(bundlesRoot, "slugger.ouro")
     fs.mkdirSync(agentRoot, { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), "{}")
 
     try {
       const deps: OuroCliDeps = {
@@ -90,6 +91,7 @@ describe("daemon CLI hook execution", () => {
     const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-cli-hook-"))
     const bundlesRoot = path.join(homeRoot, "AgentBundles")
     fs.mkdirSync(path.join(bundlesRoot, "slugger.ouro"), { recursive: true })
+    fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "agent.json"), "{}")
     contextLossSentinelMock.refreshContextLossSentinel.mockRejectedValueOnce(new Error("sentinel unavailable"))
 
     try {
@@ -130,6 +132,7 @@ describe("daemon CLI hook execution", () => {
     const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-cli-hook-"))
     const bundlesRoot = path.join(homeRoot, "AgentBundles")
     fs.mkdirSync(path.join(bundlesRoot, "slugger.ouro"), { recursive: true })
+    fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "agent.json"), "{}")
     contextLossSentinelMock.refreshContextLossSentinel.mockRejectedValueOnce("lock busy")
 
     try {
@@ -163,6 +166,7 @@ describe("daemon CLI hook execution", () => {
     process.env.HOME = homeRoot
     const agentRoot = path.join(homeRoot, "AgentBundles", "slugger.ouro")
     fs.mkdirSync(agentRoot, { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), "{}")
 
     try {
       const deps: OuroCliDeps = {
@@ -201,6 +205,8 @@ describe("daemon CLI hook execution", () => {
     const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-cli-hook-"))
     const socketPath = path.join(homeRoot, "daemon.sock")
     fs.writeFileSync(socketPath, "", "utf-8")
+    fs.mkdirSync(path.join(homeRoot, "AgentBundles", "slugger.ouro"), { recursive: true })
+    fs.writeFileSync(path.join(homeRoot, "AgentBundles", "slugger.ouro", "agent.json"), "{}")
 
     try {
       const deps: OuroCliDeps = {
@@ -244,6 +250,8 @@ describe("daemon CLI hook execution", () => {
     const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-cli-hook-"))
     const socketPath = path.join(homeRoot, "daemon.sock")
     fs.writeFileSync(socketPath, "", "utf-8")
+    fs.mkdirSync(path.join(homeRoot, "AgentBundles", "slugger.ouro"), { recursive: true })
+    fs.writeFileSync(path.join(homeRoot, "AgentBundles", "slugger.ouro", "agent.json"), "{}")
 
     try {
       const deps: OuroCliDeps = {
@@ -285,6 +293,8 @@ describe("daemon CLI hook execution", () => {
     const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-cli-hook-"))
     const socketPath = path.join(homeRoot, "daemon.sock")
     fs.writeFileSync(socketPath, "", "utf-8")
+    fs.mkdirSync(path.join(homeRoot, "AgentBundles", "slugger.ouro"), { recursive: true })
+    fs.writeFileSync(path.join(homeRoot, "AgentBundles", "slugger.ouro", "agent.json"), "{}")
 
     try {
       const deps: OuroCliDeps = {

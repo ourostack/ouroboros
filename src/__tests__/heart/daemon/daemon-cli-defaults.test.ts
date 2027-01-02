@@ -2057,6 +2057,7 @@ describe("daemon CLI default dependency branches", () => {
     const tmpBundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-link-defaults-"))
     const friendPath = path.join(tmpBundlesRoot, "slugger.ouro", "friends")
     fs.mkdirSync(friendPath, { recursive: true })
+    fs.writeFileSync(path.join(tmpBundlesRoot, "slugger.ouro", "agent.json"), "{}")
     fs.writeFileSync(
       path.join(friendPath, "friend-1.json"),
       JSON.stringify({
@@ -2132,6 +2133,7 @@ describe("daemon CLI default dependency branches", () => {
     const tmpBundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-link-missing-"))
     const friendPath = path.join(tmpBundlesRoot, "slugger.ouro", "friends")
     fs.mkdirSync(friendPath, { recursive: true })
+    fs.writeFileSync(path.join(tmpBundlesRoot, "slugger.ouro", "agent.json"), "{}")
 
     vi.doMock("net", () => ({ createConnection: vi.fn() }))
     vi.doMock("child_process", () => ({ spawn: vi.fn() }))
@@ -2172,6 +2174,7 @@ describe("daemon CLI default dependency branches", () => {
     const tmpBundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-link-duplicate-"))
     const friendPath = path.join(tmpBundlesRoot, "slugger.ouro", "friends")
     fs.mkdirSync(friendPath, { recursive: true })
+    fs.writeFileSync(path.join(tmpBundlesRoot, "slugger.ouro", "agent.json"), "{}")
     fs.writeFileSync(
       path.join(friendPath, "friend-1.json"),
       JSON.stringify({
@@ -2236,6 +2239,7 @@ describe("daemon CLI default dependency branches", () => {
     const tmpBundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-link-fallback-linker-"))
     const friendPath = path.join(tmpBundlesRoot, "slugger.ouro", "friends")
     fs.mkdirSync(friendPath, { recursive: true })
+    fs.writeFileSync(path.join(tmpBundlesRoot, "slugger.ouro", "agent.json"), "{}")
     fs.writeFileSync(
       path.join(friendPath, "friend-1.json"),
       JSON.stringify({

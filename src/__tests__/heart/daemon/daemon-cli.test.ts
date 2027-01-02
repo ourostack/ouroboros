@@ -7852,6 +7852,11 @@ describe("ouro thoughts CLI execution", () => {
     sessionFile = path.join(sessionDir, "dialog.json")
   })
 
+  function addQuietAgent(): void {
+    fs.mkdirSync(path.join(agentBundlesRoot, "quiet.ouro"), { recursive: true })
+    fs.writeFileSync(path.join(agentBundlesRoot, "quiet.ouro", "agent.json"), "{}")
+  }
+
   function makeDeps(overrides?: Partial<OuroCliDeps>): OuroCliDeps {
     return {
       socketPath: "/tmp/ouro-test.sock",
@@ -7920,16 +7925,18 @@ describe("ouro thoughts CLI execution", () => {
     expect(result).not.toContain("second response.")
   })
 
-  it("returns no-activity message for nonexistent agent", async () => {
+  it("returns no-activity message for an agent with no activity", async () => {
+    addQuietAgent()
     const deps = makeDeps()
-    const result = await runOuroCli(["thoughts", "--agent", "nonexistent-agent-xyzzy"], deps)
+    const result = await runOuroCli(["thoughts", "--agent", "quiet"], deps)
 
     expect(result).toContain("no private-runtime activity")
   })
 
-  it("returns no-session message for --json with nonexistent agent", async () => {
+  it("returns no-session message for --json with an agent that has no session", async () => {
+    addQuietAgent()
     const deps = makeDeps()
-    const result = await runOuroCli(["thoughts", "--agent", "nonexistent-agent-xyzzy", "--json"], deps)
+    const result = await runOuroCli(["thoughts", "--agent", "quiet", "--json"], deps)
 
     expect(result).toContain("no private-runtime session found")
   })

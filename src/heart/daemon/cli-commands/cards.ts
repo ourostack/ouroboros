@@ -13,13 +13,13 @@ export function unknownFlag(name: string): CliErrorCard {
   }
 }
 
-/** No agent was named and the shell couldn't pick one: none on this machine, or several and no prompt. */
+/** The name given isn't an agent here, or none was given and the shell couldn't pick one: none on this machine, or several and no prompt. */
 export function agentErrors(name: string): CliErrorCard[] {
   return [
     {
       code: "no-agent",
-      means: `No agent bundle is on this machine, so ouro ${name} has no agent to read.`,
-      fix: "Hatch or clone an agent first, then run the command again.",
+      means: `No agent on this machine has the name given to ouro ${name}, or there is no agent here at all; the text lists the ones that are here.`,
+      fix: "Run it again with one of the names in the text. If it lists none, hatch or clone an agent first.",
     },
     {
       code: "which-agent",

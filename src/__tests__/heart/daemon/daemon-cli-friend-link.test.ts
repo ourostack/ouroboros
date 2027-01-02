@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { existsSync, mkdtempSync, readdirSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { FileFriendStore, _setMachineOwnerUsernameForTest, type FriendRecord } from "@ouro.bot/friends"
@@ -34,6 +34,8 @@ function person(id: string, overrides: Partial<FriendRecord> = {}): FriendRecord
 async function bundle(records: FriendRecord[]): Promise<{ bundlesRoot: string; friendsDir: string; store: FileFriendStore }> {
   const bundlesRoot = mkdtempSync(join(tmpdir(), "friend-cli-"))
   const friendsDir = join(bundlesRoot, "slugger.ouro", "friends")
+  mkdirSync(friendsDir, { recursive: true })
+  writeFileSync(join(bundlesRoot, "slugger.ouro", "agent.json"), "{}")
   const store = new FileFriendStore(friendsDir)
   for (const record of records) await store.put(record.id, record)
   return { bundlesRoot, friendsDir, store }

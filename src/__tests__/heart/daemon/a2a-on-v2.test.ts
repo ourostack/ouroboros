@@ -4,7 +4,7 @@ import * as os from "os"
 import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
-import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { createDefaultOuroCliDeps, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 import * as identity from "../../../heart/identity"
 
 vi.mock("../../../a2a/key-store", () => ({
@@ -72,12 +72,12 @@ describe("ouro a2a card for an agent on ouro-v2", () => {
     expect(caller.deps.writeStdout).not.toHaveBeenCalled()
   })
 
-  it("uses the default bundle root for missing-agent guidance without reading the real home", async () => {
+  it("checks the name against the bundles root the real CLI starts with", async () => {
     const bundlesRoot = path.join(dir, "AgentBundles")
     fs.mkdirSync(path.join(bundlesRoot, "notes"))
     const defaultRoot = vi.spyOn(identity, "getAgentBundlesRoot").mockReturnValue(bundlesRoot)
     const caller = a2a(served)
-    caller.deps.bundlesRoot = undefined
+    caller.deps.bundlesRoot = createDefaultOuroCliDeps().bundlesRoot
     try {
       await expect(caller.run("card", "--agent", "ad")).rejects.toMatchObject({
         code: "no-agent",

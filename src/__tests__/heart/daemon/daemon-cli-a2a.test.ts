@@ -167,6 +167,8 @@ describe("ouro A2A CLI execution", () => {
 
     it("onboards an A2A peer through the friend store", async () => {
     const bundlesRoot = mkdtempSync(join(tmpdir(), "ouro-a2a-cli-"))
+    mkdirSync(join(bundlesRoot, "slugger.ouro"))
+    writeFileSync(join(bundlesRoot, "slugger.ouro", "agent.json"), "{}")
     const card = buildA2AAgentCard({ agentName: "remote", baseUrl: "https://remote.example" })
     try {
       const result = await runOuroCli(["a2a", "onboard", "--agent", "slugger", "--card-url", "https://remote.example/.well-known/agent-card.json", "--trust", "friend"], createMockDeps({
@@ -186,6 +188,8 @@ describe("ouro A2A CLI execution", () => {
 
   it("onboards an A2A peer with an explicit display name and default trust", async () => {
     const bundlesRoot = mkdtempSync(join(tmpdir(), "ouro-a2a-cli-name-"))
+    mkdirSync(join(bundlesRoot, "slugger.ouro"))
+    writeFileSync(join(bundlesRoot, "slugger.ouro", "agent.json"), "{}")
     const card = buildA2AAgentCard({ agentName: "remote", baseUrl: "https://remote.example" })
     try {
       const result = await runOuroCli([

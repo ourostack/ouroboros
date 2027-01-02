@@ -23,7 +23,8 @@ const mockExistsSync = vi.fn().mockReturnValue(false)
 const mockMkdirSync = vi.fn()
 
 vi.mock("fs", () => ({
-  existsSync: (...args: any[]) => mockExistsSync(...args),
+  // Every agent these tests name is here.
+  existsSync: (...args: any[]) => String(args[0]).endsWith("agent.json") || mockExistsSync(...args),
   readFileSync: (...args: any[]) => mockReadFileSync(...args),
   writeFileSync: (...args: any[]) => mockWriteFileSync(...args),
   mkdirSync: (...args: any[]) => mockMkdirSync(...args),

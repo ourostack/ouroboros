@@ -182,6 +182,7 @@ describe("ouro habit summary CLI", () => {
     cleanup.push(bundlesRoot)
     const discoveredBundle = path.join(bundlesRoot, "test.ouro")
     fs.mkdirSync(discoveredBundle, { recursive: true })
+    fs.writeFileSync(path.join(discoveredBundle, "agent.json"), "{}")
     writeSummaryArtifacts(discoveredBundle, makeHabitReceipt({ runId: "run-sole-agent" }))
     const deps = makeDeps({
       bundlesRoot,

@@ -210,6 +210,7 @@ describe("ouro msg for an ouro-v2 agent", () => {
 
   it("keeps caller context out of v1's queue and wake and out of the offline fallback", async () => {
     const bundlesRoot = tempRoot()
+    writeBundle(bundlesRoot, "fixture", { agentJson: { version: 2, enabled: true }, meta: { runtimeVersion: "0.1.0" } })
     const args = ["--to", "fixture", "--from", "Relay", "ping", "--why", "status requested"]
     const { deps } = await msg(bundlesRoot, null, ...args)
     const expected = { kind: "message.send", from: "ouro-cli", to: "fixture", content: "ping" }
@@ -305,8 +306,9 @@ describe("ouro msg for an ouro-v2 agent", () => {
   it("still goes through the v1 daemon for a v1 agent beside it, and where no agent runs on ouro-v2", async () => {
     const mixed = tempRoot()
     v2Agent(mixed)
-    writeBundle(mixed, "ouro", { agentJson: { version: 2, enabled: true }, meta: { runtimeVersion: "0.1.0" } })
-    for (const [root, to] of [[mixed, "ouro"], [tempRoot(), "anyone"]] as const) {
+    const alone = tempRoot()
+    for (const root of [mixed, alone]) writeBundle(root, "ouro", { agentJson: { version: 2, enabled: true }, meta: { runtimeVersion: "0.1.0" } })
+    for (const [root, to] of [[mixed, "ouro"], [alone, "ouro"]] as const) {
       const { deps } = await msg(root, null, "--to", to, "hi")
       expect(deps.sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", expect.objectContaining({ kind: "message.send", to, content: "hi" }))
       expect(deps.captureV2Command).not.toHaveBeenCalled()
