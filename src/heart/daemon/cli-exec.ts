@@ -1292,6 +1292,8 @@ function refuseUnknownAgent(command: ResolvedOuroCliCommand, deps: OuroCliDeps):
     .map((entry) => entry.slice(0, -".ouro".length))
     .filter((agent) => hasAgentConfig(agent, deps))
     .sort((left, right) => left.localeCompare(right)) : []
+  // `msg` finds an ouro-v2 agent whatever case its name is typed in, also on a disk that tells cases apart.
+  if (command.kind === "message.send" && here.some((agent) => agent.toLowerCase() === named.toLowerCase() && runsOnV2(agent, deps))) return
   throw noSuchAgent(named, here)
 }
 
