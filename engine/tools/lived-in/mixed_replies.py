@@ -332,6 +332,19 @@ def live_request(body, model):
     ])
 
 
+def first_words(responses):
+    """The lines a slow turn is asked for while they wait: the engine delivers what follows MORE:
+    (waiting.rs), and the answer still comes. They aren't answers, so they aren't graded."""
+    lines = set()
+    for raw in responses:
+        said = "".join((choice.get("delta", {}).get("content") or "")
+                       for line in raw.splitlines() if line.startswith("data: {")
+                       for choice in json.loads(line[6:]).get("choices", [])).strip()
+        if said[:5].upper() == "MORE:":
+            lines.add(said[5:].strip())
+    return lines
+
+
 def delivered_events(bubbles, calls):
     failed = [call for call in calls if call["method"] == "POST"
               and call["path"].endswith("/api/v1/message/text")
@@ -500,8 +513,11 @@ def play(name, mode, messages, ctx, target):
             calls = list(world.bb.calls)
         events, send_errors = delivered_events(bubbles, calls)
         errors.extend(send_errors)
+        early = first_words(world.model.responses)
+        first = [event for event in events if event[1].strip() in early]
+        events = [event for event in events if event not in first]
         result.update(
-            events=events, deliveries=bubbles, transport_calls=calls, errors=list(errors),
+            events=events, first_words=first, deliveries=bubbles, transport_calls=calls, errors=list(errors),
             receipts=delivery_receipts(world),
             requests=[request.body for request in world.model.requests],
             limit_seconds=world.model.limit_seconds,
@@ -606,7 +622,7 @@ def main():
                    f"`{result['delivered']}`)" if result.get("replayed") else "")
         print(f"{index}. {result['case']}, {result['model']}: `{result['verdict']}`{dropped}; "
               f"destinations `{[event[0] for event in result['events']]}`; "
-              f"receipts `{result['receipts']}`; errors `{result['errors']}`.")
+              f"first words `{result['first_words']}`; receipts `{result['receipts']}`; errors `{result['errors']}`.")
     print("\nRead results.json for every actual message and original model request. "
           "A model miss does not fail this workflow; errors leave acceptance unverified. "
           "Live calls offer only the released send_message and rest schemas. "

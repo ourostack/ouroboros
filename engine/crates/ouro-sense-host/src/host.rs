@@ -438,11 +438,13 @@ const APART_META: &str = "written_apart";
 /// Without it Sonnet mostly answers both in one text, in one place (ourostack/ouroboros#3714).
 const JOINED_APART: &str = "[This message's reply_to is not the one this turn opened with (in turn_context). If both still wait on you, answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
 
-/// [`JOINED_APART`] for the messages of a burst, said under the last of them. When it didn't say
-/// when to leave in_reply_to out, Sonnet started a thread on the ordinary message in 4 of 10.
-const BURST_APART: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, leave in_reply_to out where its reply_to has none, and keep each topic out of the other.]";
+/// [`JOINED_APART`] for the messages of a burst, said under the last of them.
+const BURST_APART: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, and keep each topic out of the other.]";
 
-const BURST_APART_START: &str = "[These messages have different reply_to addresses. ";
+/// [`BURST_APART`] when one of them was written in the main chat: without the middle part Sonnet
+/// started a thread on that one in 4 of 10. Said of two threads, it sent a thread's answer to the
+/// main chat in 6 of 20 (ourostack/ouroboros#3714).
+const BURST_APART_MAIN: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, leave in_reply_to out where its reply_to has none, and keep each topic out of the other.]";
 
 fn is_heading(line: &str) -> bool {
     line.ends_with(']')
@@ -465,10 +467,8 @@ pub fn split_headings(text: &str) -> (Vec<String>, String) {
                 .iter()
                 .any(|start| line.starts_with(start))
     };
-    // By its start: saved sessions hold BURST_APART as it was worded before.
-    let burst = |line: &str| line.ends_with(']') && line.starts_with(BURST_APART_START);
-    let heading =
-        |line: &&str| *line == JOINED_APART || burst(line) || is_heading(line) || note(line);
+    let apart = [JOINED_APART, BURST_APART, BURST_APART_MAIN];
+    let heading = |line: &&str| apart.contains(line) || is_heading(line) || note(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
     let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
@@ -5337,6 +5337,10 @@ impl Host {
         let apart = burst
             .iter()
             .any(|next| reply_target(&next.params) != target);
+        let in_main = target.is_none()
+            || burst
+                .iter()
+                .any(|next| reply_target(&next.params).is_none());
         let sense = job.sense_id.clone();
         let heading = |p: &InboundParams| match apart {
             true => self.heading_with_address(&sense, p),
@@ -5383,7 +5387,12 @@ impl Host {
             }
         }
         if apart && addressed {
-            let text = BURST_APART.into();
+            let text = if in_main {
+                BURST_APART_MAIN
+            } else {
+                BURST_APART
+            };
+            let text = text.into();
             job.params.content_blocks.push(ContentBlock::Text { text });
         }
     }

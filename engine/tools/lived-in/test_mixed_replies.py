@@ -1,4 +1,5 @@
 import io
+import json
 import tarfile
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from pathlib import Path
 from mixed_replies import (
     CHAT_GUID, IN_TURN_WAIT_SECONDS, LiveSession, MomentBubbles, MomentModel, Patience,
     bearer, cases,
-    delivered_events, delivery_receipts, discover_models, joined_message, limit_seconds,
+    delivered_events, delivery_receipts, discover_models, first_words, joined_message, limit_seconds,
     live_request, main, outcome, play_through_limits, provider_headers, seed_originals,
     targets, unpack, version_in_profile,
 )
@@ -239,6 +240,13 @@ class MixedMomentTests(unittest.TestCase):
         self.assertEqual(outcome(messages, [["elsewhere", events[0][1]], events[1]], []),
                          "misplaced")
         self.assertEqual(outcome(messages, events + [["top", "Unrelated"]], []), "extra")
+
+    def test_the_line_a_slow_turn_says_first_is_told_from_an_answer(self):
+        def streamed(*parts):
+            return "".join(f"data: {json.dumps({'choices': [{'delta': {'content': p}}]})}\n\n"
+                           for p in parts) + "data: [DONE]\n\n"
+        self.assertEqual(first_words([streamed("MO", "RE: Looking ", "first."), streamed("Done.")]),
+                         {"Looking first."})
 
     def test_failed_send_and_failed_call_are_errors_not_misses(self):
         messages = cases()["thread_then_plain"][1]
