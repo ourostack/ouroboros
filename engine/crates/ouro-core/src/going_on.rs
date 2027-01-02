@@ -7,6 +7,7 @@ use crate::exec::{
 };
 use crate::message::ContentBlock;
 use crate::telemetry::Turn;
+use std::cell::Cell;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, Scope};
@@ -123,6 +124,7 @@ impl Running {
             let _turn = Turn::enter(turn);
             // What it says once it is given up on isn't how it ended.
             let wanted = || !token.is_cancelled();
+            let (wrote, called) = (Cell::new(false), Cell::new(false));
             let send = |event: Event| {
                 let began = event.as_ref().is_ok_and(begins);
                 // The word beside it is let go at once, not when the turn next looks here.
@@ -131,6 +133,15 @@ impl Running {
                 }
                 if began && wanted() {
                     knows.note("first_request_answered");
+                }
+                match &event {
+                    Ok(ModelEvent::TextDelta(_)) => wrote.set(true),
+                    Ok(ModelEvent::Block(ContentBlock::ToolUse { .. })) => called.set(true),
+                    // Some providers end a reply with calls in it this way too.
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)) if wrote.get() && !called.get() => {
+                        token.answered();
+                    }
+                    _ => {}
                 }
                 if let Some(how) = how_it_ends(&event).filter(|_| wanted()) {
                     knows.instead(how);

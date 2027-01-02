@@ -1637,6 +1637,24 @@ fn a_word_that_gave_way_to_work_is_written_beside_the_next_request() {
     }
 }
 
+/// The answer is there, so nobody waits for a line that says it is coming.
+#[test]
+fn an_answer_that_is_ready_goes_out_without_a_late_word() {
+    for streams in [false, true] {
+        let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
+        let steps = vec![
+            work("s1", 1),
+            work("s2", 2),
+            OnceAsked(3, Box::new(Says(says("It leaves at 4.")))),
+        ];
+        // A call doesn't cut a late word off. The answer does.
+        let late = OnceStepsBegan(2, Box::new(Fails(ModelError::Unavailable("busy".into()))));
+        let ran = speak(ari(streams), SOON, vec![Silence, late, Silence], steps);
+        assert_eq!(ran.history.last().unwrap().text(), "It leaves at 4.");
+        assert_eq!(names(&ran), ["shell", "shell"]);
+    }
+}
+
 /// The step began, but that isn't why these words didn't come.
 #[test]
 fn a_late_word_that_fails_is_asked_for_twice_at_most() {
@@ -1856,6 +1874,17 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
     let first = turn.first_request();
     let word = turn.word_beside(&first);
     assert!(word.stay() && first.may_ask_twice() && word.is_cancelled() && !word.begin());
+    // Nor the whole answer, unless it began before that.
+    let first = turn.first_request();
+    let word = turn.word_beside(&first);
+    assert!(word.stay() && first.begin() && !word.is_cancelled());
+    first.answered();
+    assert!(word.is_cancelled() && !word.begin());
+    let first = turn.first_request();
+    let word = turn.word_beside(&first);
+    assert!(word.stay() && first.begin() && word.begin());
+    first.answered();
+    assert!(!word.is_cancelled());
     let first = turn.first_request();
     assert!(first.begin() && !turn.word_beside(&first).stay());
 
