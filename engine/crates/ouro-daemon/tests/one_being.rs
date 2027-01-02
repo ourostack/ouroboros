@@ -5294,6 +5294,81 @@ fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
     assert!(!peer_chat("hm").contains("yacht"));
 }
 
+/// What a turn in the peer's chat starts with, once the watch has asked the peer for its card.
+fn peer_chat_after(d: &Daemon, card: Result<serde_json::Value, String>) -> String {
+    ouro_daemon::senses::peers::check(
+        d,
+        &|_| card.clone(),
+        &|_, _| None,
+        &|_| None,
+        &|_| false,
+        &|_, _| Err("not asked in this test".into()),
+        &|| Ok(json!({"BackendState": "Stopped"})),
+        Path::new("no-fleet-file"),
+    )
+    .unwrap();
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(&format!("a2a:{PEER}"), "hello");
+    req.transport = Some("a2a".into());
+    req.friend_id = Some("friend-peer".into());
+    req.trust = Trust::Friend;
+    d.run_turn(&req, &model).unwrap();
+    turn_context(&model.0.into_inner().unwrap()[0])
+}
+
+fn watched_peer(root: &Path) -> Daemon {
+    know_peer(root, "friend");
+    let url = "http://biscuit.example.ts.net:9";
+    let listed = json!([{"name": "Biscuit", "did": PEER, "url": url}]);
+    write(root, "state/senses/a2a/peers.json", &listed.to_string());
+    Daemon::open(root).unwrap()
+}
+
+const BY_USE: &str = "model is billed by use: each message you send here starts a turn there that \
+                      somebody pays for";
+const BILLING_UNKNOWN: &str = "isn't known whether this agent's model is billed by use";
+
+#[test]
+fn a_peer_billed_by_use_is_shown_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    let says = |billing: &str| Ok(json!({"metadata": {"ouro": {"modelBilling": billing}}}));
+
+    let seen = peer_chat_after(&d, says("by-use"));
+    assert!(seen.contains(BY_USE), "{seen}");
+    // A card that can't be fetched, here behind this machine's own outage, takes nothing back.
+    let seen = peer_chat_after(&d, Err("no route".into()));
+    assert!(seen.contains(BY_USE), "{seen}");
+    let own = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, "hi")[0]);
+    assert!(!own.contains("billed by use"), "{own}");
+
+    let seen = peer_chat_after(&d, says("plan"));
+    assert!(!seen.contains("billed by use"), "{seen}");
+}
+
+#[test]
+fn a_peer_whose_card_says_nothing_of_billing_is_not_shown_as_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    for card in [
+        Err("never answered".into()),
+        Ok(json!({})),
+        Ok(json!({"metadata": {"ouro": {"modelBilling": "unknown"}}})),
+        Ok(json!({"metadata": {"ouro": {"modelBilling": "free of charge"}}})),
+    ] {
+        let said = format!("{card:?}");
+        let seen = peer_chat_after(&d, card);
+        assert!(seen.contains(BILLING_UNKNOWN), "{said}: {seen}");
+        assert!(!seen.contains(BY_USE), "{said}: {seen}");
+    }
+    // One that no longer says it is as unknown as one that never did.
+    let plan = json!({"metadata": {"ouro": {"modelBilling": "plan"}}});
+    assert!(!peer_chat_after(&d, Ok(plan)).contains(BILLING_UNKNOWN));
+    assert!(peer_chat_after(&d, Ok(json!({}))).contains(BILLING_UNKNOWN));
+}
+
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
 #[test]
 fn a_board_quotes_only_people_the_peer_serves_too() {
