@@ -244,14 +244,14 @@ fn a_turn_waits_for_the_list_only_when_they_asked_for_everything() {
     let go = CancelToken::new();
     // Not known yet: nobody waits, and a later text may still bring it.
     let (open, made) = open_things(false);
-    assert_eq!(open.take(&go), None);
+    assert_eq!(open.wait_for_it(&go), None);
     made.send(listed()).unwrap();
     open.asked.store(true, Ordering::SeqCst);
-    assert_eq!(open.take(&go), Some(listed()));
+    assert_eq!(open.wait_for_it(&go), Some(listed()));
 
     let (open, made) = open_things(true);
     std::thread::scope(|s| {
-        let waits = s.spawn(|| open.take(&go));
+        let waits = s.spawn(|| open.wait_for_it(&go));
         made.send(listed()).unwrap();
         assert_eq!(waits.join().unwrap(), Some(listed()));
     });
@@ -259,10 +259,10 @@ fn a_turn_waits_for_the_list_only_when_they_asked_for_everything() {
     // None could be made, or the turn was stopped meanwhile.
     let (open, made) = open_things(true);
     drop(made);
-    assert_eq!(open.take(&go), None);
+    assert_eq!(open.wait_for_it(&go), None);
     let (open, _made) = open_things(true);
     go.cancel();
-    assert_eq!(open.take(&go), None);
+    assert_eq!(open.wait_for_it(&go), None);
 }
 
 #[test]
