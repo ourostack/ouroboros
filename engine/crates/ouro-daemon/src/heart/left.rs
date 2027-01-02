@@ -425,6 +425,7 @@ impl crate::Daemon {
                 for step in &mut here {
                     step.card = format!("{desk}/{}", step.id);
                     step.key = crate::sha256_hex(format!("{desk} {}", step.key).as_bytes());
+                    // unseen: a hash, for the id of the task
                     step.key.truncate(16);
                 }
             }
