@@ -857,6 +857,11 @@ fn slow_daemon_counts_a_successful_local_status() {
 
 #[test]
 fn failed_status_appears_in_real_daemon_ax_usage() {
+    failed_status_in_real_daemon(false);
+    failed_status_in_real_daemon(true);
+}
+
+fn failed_status_in_real_daemon(corrupt_config: bool) {
     use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
     use std::process::Command;
     use std::sync::Arc;
@@ -872,9 +877,14 @@ fn failed_status_appears_in_real_daemon_ax_usage() {
     )
     .unwrap();
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
-    // A damaged status table must not prevent the daemon from recording usage.
-    db.execute_batch("ALTER TABLE episodes RENAME TO saved_episodes;")
-        .unwrap();
+    let config = std::fs::read(root.join("agent.json")).unwrap();
+    if corrupt_config {
+        std::fs::write(root.join("agent.json"), "{").unwrap();
+    } else {
+        // A damaged status table must not prevent the daemon from recording usage.
+        db.execute_batch("ALTER TABLE episodes RENAME TO saved_episodes;")
+            .unwrap();
+    }
     let status = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(["status", "--json", "--bundle"])
         .arg(&root)
@@ -882,16 +892,22 @@ fn failed_status_appears_in_real_daemon_ax_usage() {
         .unwrap();
     assert_eq!(status.status.code(), Some(ouro_cli::EXIT_ERROR));
     let answer: Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(answer["error"]["code"], "arc_store_error", "{answer}");
-    assert!(
-        answer["error"]["problem"]
-            .as_str()
-            .unwrap()
-            .contains("HTTP 500"),
-        "{answer}"
-    );
-    db.execute_batch("ALTER TABLE saved_episodes RENAME TO episodes;")
-        .unwrap();
+    assert!(status.stderr.is_empty(), "{status:?}");
+    if corrupt_config {
+        assert_eq!(answer["error"]["code"], "bundle_unreadable", "{answer}");
+        std::fs::write(root.join("agent.json"), config).unwrap();
+    } else {
+        assert_eq!(answer["error"]["code"], "arc_store_error", "{answer}");
+        assert!(
+            answer["error"]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("HTTP 500"),
+            "{answer}"
+        );
+        db.execute_batch("ALTER TABLE saved_episodes RENAME TO episodes;")
+            .unwrap();
+    }
     let usage = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(["ax", "usage", "--json", "--bundle"])
         .arg(&root)
@@ -907,4 +923,107 @@ fn failed_status_appears_in_real_daemon_ax_usage() {
         .unwrap();
     assert_eq!(status["calls"], 1, "{report}");
     assert_eq!(status["errors"], 1, "{report}");
+}
+
+#[test]
+fn failed_bundle_status_does_not_contact_starting_or_exited_daemons() {
+    for starting in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle_in(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let startup = starting.then(|| ouro_daemon::control_api::Startup::begin(&root).unwrap());
+        record(
+            &root,
+            if starting { std::process::id() } else { 0 },
+            &listener.local_addr().unwrap().to_string(),
+        );
+        std::fs::write(root.join("agent.json"), "{").unwrap();
+        let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+        let out = run(&args, &mut Cursor::new(Vec::new()));
+        assert_eq!(out.exit, ouro_cli::EXIT_ERROR, "{out:?}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(startup);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn status_does_not_contact_a_reused_live_pid() {
+    for corrupt_config in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle_in(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        record_own_daemon(&root, &listener.local_addr().unwrap().to_string());
+        let path = root.join("state/daemon.json");
+        let mut desc = read_descriptor(&root).unwrap();
+        let current = ouro_sandbox::inspect_exactly(desc.pid).unwrap().unwrap();
+        desc.process_start_token = Some(current.start_token.wrapping_add(1));
+        std::fs::write(path, serde_json::to_vec(&desc).unwrap()).unwrap();
+        if corrupt_config {
+            std::fs::write(root.join("agent.json"), "{").unwrap();
+        }
+        let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+        let out = run(&args, &mut Cursor::new(Vec::new()));
+        assert_eq!(
+            out.exit,
+            if corrupt_config {
+                ouro_cli::EXIT_ERROR
+            } else {
+                0
+            },
+            "{out:?}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn failed_status_does_not_count_against_a_replaced_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    record_own_daemon(&root, &server.server_addr().to_string());
+    let daemon = std::thread::spawn(move || {
+        while let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+            match request.url() {
+                "/v1/health" => request
+                    .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                    .unwrap(),
+                "/v1/status" => {
+                    request
+                        .respond(tiny_http::Response::from_string("{}").with_status_code(500))
+                        .unwrap();
+                    assert!(
+                        server
+                            .recv_timeout(Duration::from_millis(500))
+                            .unwrap()
+                            .is_none(),
+                        "the replaced daemon was asked to count"
+                    );
+                    break;
+                }
+                other => panic!("unexpected request: {other}"),
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |_| {
+        let mut desc = read_descriptor(&root).unwrap();
+        desc.token = "replacement".into();
+        std::fs::write(
+            root.join("state/daemon.json"),
+            serde_json::to_vec(&desc).unwrap(),
+        )
+        .unwrap();
+    });
+    assert_eq!(out.exit, ouro_cli::EXIT_ERROR);
+    daemon.join().unwrap();
 }

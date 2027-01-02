@@ -1,0 +1,1 @@
+Failed status calls also count when the bundle configuration cannot be opened. Accounting stays after printing and uses the existing short wait; a replaced daemon record is not contacted. Unix daemon records now retain the process's start identity so a later process reusing its PID is not mistaken for the daemon.

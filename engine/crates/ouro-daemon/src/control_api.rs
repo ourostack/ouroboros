@@ -64,6 +64,9 @@ pub struct DaemonDescriptor {
     pub token: String,
     pub agent: String,
     pub started_at_ms: u64,
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_token: Option<u64>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_process: Option<WindowsDaemonProcess>,
@@ -101,6 +104,18 @@ impl DaemonDescriptor {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    #[cfg(unix)]
+    pub fn unix_process_gone(&self) -> bool {
+        ouro_sandbox::inspect_exactly(self.pid).is_ok_and(|found| {
+            found.is_none_or(|process| {
+                process.zombie
+                    || self
+                        .process_start_token
+                        .is_some_and(|started| process.start_token != started)
+            })
+        })
     }
 
     /// Only a positive identification lets a new daemon take over a stale Windows socket.
@@ -643,6 +658,17 @@ impl ControlServer {
                 token: token.clone(),
                 agent: daemon.bundle().agent.name.clone(),
                 started_at_ms,
+                #[cfg(unix)]
+                process_start_token: Some(
+                    ouro_sandbox::inspect_exactly(std::process::id())
+                        .map_err(|e| {
+                            DaemonError::ControlApi(format!("cannot identify daemon process: {e}"))
+                        })?
+                        .ok_or_else(|| {
+                            DaemonError::ControlApi("cannot find daemon process".into())
+                        })?
+                        .start_token,
+                ),
                 #[cfg(windows)]
                 windows_process: Some(WindowsDaemonProcess {
                     identity: ouro_sandbox::WindowsProcessIdentity::current(
@@ -4027,6 +4053,8 @@ mod tests {
             token: "t".into(),
             agent: "keeper".into(),
             started_at_ms: T0,
+            #[cfg(unix)]
+            process_start_token: None,
             #[cfg(windows)]
             windows_process: None,
             sense_socket: None,
