@@ -292,7 +292,7 @@ jobs:
     timeout-minutes: &rust-timeout-minutes ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env: &rust-env
       RUSTFLAGS: "-C debuginfo=0"
-      SLICES: ${{ matrix.os == 'windows-latest' && 11 || matrix.os == 'ubuntu-latest' && 5 || 1 }}
+      SLICES: ${{ matrix.os == 'windows-latest' && 12 || matrix.os == 'ubuntu-latest' && 5 || 1 }}
       # The slices up to this one share every test but those in the daemon's own test program, and the later ones share those.
       # They hold three fifths of the time, and a slice with only them compiles far less (#6620).
       REST: ${{ matrix.os == 'windows-latest' && 6 || matrix.os == 'ubuntu-latest' && 2 || 1 }}
@@ -316,7 +316,7 @@ jobs:
         # test falls into one by itself. What isn't an ordinary test runs in slice 1, or on Windows in slices with time to spare, so
         # that none takes ten minutes (#6321, #6620). Macs are scarce, so one runs everything (#3074).
         # SLICES above says how many each system has, and REST which tests each takes.
-        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         exclude:
           - { os: ubuntu-latest, slice: 6 }
           - { os: ubuntu-latest, slice: 7 }
@@ -324,6 +324,7 @@ jobs:
           - { os: ubuntu-latest, slice: 9 }
           - { os: ubuntu-latest, slice: 10 }
           - { os: ubuntu-latest, slice: 11 }
+          - { os: ubuntu-latest, slice: 12 }
           - { os: macos-latest, slice: 2 }
           - { os: macos-latest, slice: 3 }
           - { os: macos-latest, slice: 4 }
@@ -334,6 +335,7 @@ jobs:
           - { os: macos-latest, slice: 9 }
           - { os: macos-latest, slice: 10 }
           - { os: macos-latest, slice: 11 }
+          - { os: macos-latest, slice: 12 }
     steps: &rust-steps
       - &checkout
         name: Checkout
