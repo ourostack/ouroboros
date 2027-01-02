@@ -6,24 +6,28 @@ permissions:
   contents: read
 jobs:
   see:
-    name: ${{ matrix.version }}
+    name: ${{ matrix.version }} friends ${{ matrix.friends }}
+    continue-on-error: true
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        version: [v2-2.0.48]
+        include:
+          - {version: v2-2.0.905, friends: 0.1.0-alpha.75}
+          - {version: v2-2.0.1470, friends: 0.1.0-alpha.75}
+          - {version: v2-2.0.1470, friends: 0.1.0-alpha.89}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - run: bash see/get.sh ${{ matrix.version }} ~/ouro
-      - run: npm install --silent --prefix ~/friends @ouro.bot/friends@0.1.0-alpha.75
-      - run: python3 see/late3981.py ~/ouro 2>&1 | tee trial.txt
+      - run: npm install --silent --prefix ~/friends @ouro.bot/friends@${{ matrix.friends }}
+      - run: FRIENDS_VERSION=${{ matrix.friends }} python3 see/late3981.py ~/ouro 2>&1 | tee trial.txt
       - run: (grep -h '^VERSION\|^RESULT' trial.txt || echo "no results") >> "$GITHUB_STEP_SUMMARY"
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: late-${{ matrix.version }}
+          name: late-${{ matrix.version }}-${{ matrix.friends }}
           path: trial.txt

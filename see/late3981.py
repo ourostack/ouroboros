@@ -47,7 +47,7 @@ def records(a):
 def trial(case, third):
     up = pathlib.Path(tempfile.mkdtemp(prefix="friends-", dir="/tmp")) / "up"
     # The daemon reads the friends version from this command, so it's the one a real agent has. Only `npx` is ours.
-    a = Agent(friends="0.1.0-alpha.75")
+    a = Agent(friends=os.environ["FRIENDS_VERSION"])
     npx = up.parent / "npx"
     npx.write_text(f'#!/bin/sh\n[ -e {up} ] || exit 1\nshift 2\nexec node {FRIENDS} "$@"\n')
     npx.chmod(0o755)
