@@ -354,7 +354,7 @@ impl Shown {
             ..Self::default()
         };
         if shown.seal.is_some() {
-            let kept = stated(root).into_iter();
+            let kept = stated(root);
             let kept = kept.filter(|limit| !shown.made_where_shown(arc, root, limit));
             let said = kept.filter_map(|limit| Some(limit["text"].as_str()?.trim().to_owned()));
             shown.limits = said.filter(|said| !said.is_empty()).collect();
@@ -711,7 +711,7 @@ mod tests {
         (
             "lib.rs",
             "&said.unwrap_or_default()",
-            "rulings: Applies has its own audience",
+            "asks: Shown, and Applies has its own audience",
         ),
         (
             "lib.rs",
@@ -721,12 +721,12 @@ mod tests {
         (
             "lib.rs",
             "&cards.related.unwrap_or_default()",
-            "not yet: a card has no chat on record",
+            "asks: Shown::unplaced; a card has no chat on record",
         ),
         (
             "lib.rs",
             "&cards.changed.unwrap_or_default()",
-            "not yet: a card has no chat on record",
+            "asks: Shown::unplaced; a card has no chat on record",
         ),
         (
             "lib.rs",
@@ -750,7 +750,7 @@ mod tests {
         (
             "heart/scheduler.rs",
             "&self.redactor.redact(&text)",
-            "costs by session name",
+            "asks: costs::jumps_untold",
         ),
         (
             "heart/scheduler.rs",
@@ -765,7 +765,7 @@ mod tests {
         (
             "heart/scheduler.rs",
             "&said.unwrap_or_default()",
-            "rulings: Applies has its own audience",
+            "asks: Shown, and Applies has its own audience",
         ),
         (
             "heart/scheduler.rs",
@@ -780,7 +780,7 @@ mod tests {
         (
             "lib.rs",
             "&self.redactor.redact(&text)",
-            "costs, by session name",
+            "asks: costs::jumps_untold",
         ),
         (
             "lib.rs",
