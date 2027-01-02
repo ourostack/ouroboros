@@ -1301,6 +1301,49 @@ fn a_cut_message_waits_while_the_card_its_recovery_left_can_be_answered() {
     stop(d, client);
 }
 
+/// Two recoveries in one chat each leave a card. Each card holds its own message, for as long as
+/// that card is open.
+#[test]
+fn every_open_card_holds_its_own_message() {
+    let (runner, seen) = model(move |req| {
+        let second = req.text.contains("Which hall?");
+        if req.clean_context {
+            let n = if second { 2 } else { 1 };
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: format!("cp{n}"),
+                digest: format!("dig{n}"),
+                summary: format!("Run `book_room` {n}"),
+                min_trust: Trust::Friend,
+                expires_at_ms: T15 + (2 + 3 * n) * HOUR,
+            })
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text(if second { "The east hall." } else { "Friday." }.into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    for (id, asks) in [("day", "Which day?"), ("hall", "Which hall?")] {
+        let long = format!("{asks} {}", "paste ".repeat(500));
+        send(&d, &client, &in_group(id, "juno-ext", &long));
+    }
+    assert_eq!(owed(&d), [(GROUP.to_string(), 2)]);
+    over(&d, 4 * HOUR);
+    assert!(owed_turns(&seen).is_empty(), "both cards are still open");
+    over(&d, 2 * HOUR + HOUR / 2);
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "Friday.");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    over(&d, 4 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "The east hall.");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
 /// The chat refused part of what that card asks to run, so no yes to it counts. The next turn
 /// there is told of the message, which would otherwise wait for a card that nobody can approve.
 #[test]
