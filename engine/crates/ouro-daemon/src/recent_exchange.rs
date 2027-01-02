@@ -524,6 +524,12 @@ pub(crate) fn left_in<'h>(
     }
     let start = start.min(history.len());
     let mut heard = Cow::Borrowed(history);
+    // Where the note isn't for this viewer, it gets what it would have without one.
+    for (at, message) in history[..start].iter().enumerate() {
+        if crate::declined::is_above(message, viewer) {
+            heard.to_mut()[at].removed = None;
+        }
+    }
     let mut from = 0;
     while from < start {
         // A note was left between turns, so it belongs to none of them.

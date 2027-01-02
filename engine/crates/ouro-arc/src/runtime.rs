@@ -1567,7 +1567,8 @@ impl ArcStore {
 
     /// Records the events `take` gives, in order: only their diagnostic metadata, never their
     /// arbitrary attribute maps. Startup measurements and blocks pass the core's content-free
-    /// schema. A block is also kept for good, as a [`KIND_MODEL_BLOCKS`] record.
+    /// schema. A block is also kept for good, as a [`KIND_MODEL_BLOCKS`] record, and its
+    /// `tries` say what was done to let the usual model go on.
     /// An event can come from inside a transaction of this store, so while the
     /// connection is in use, or another process is writing, this neither waits nor calls `take`.
     pub fn record_daemon_events(&self, take: impl FnOnce() -> Vec<TelemetryEvent>) -> Result<()> {
@@ -1624,6 +1625,17 @@ impl ArcStore {
                     KIND_MODEL_BLOCKS,
                     format!("{:013}-{seq}", event.ts_ms),
                     body.to_string()
+                ])?;
+            }
+            if let (Some(tried), Some(turn)) = (event.block_tried(), number("turn_id")) {
+                tx.prepare_cached(
+                    "UPDATE arc_records SET body = json_insert(body, '$.tries[#]', json(?1)) \
+                     WHERE kind = ?2 AND json_extract(body, '$.turn_id') = ?3",
+                )?
+                .execute(params![
+                    serde_json::to_string(&tried.attrs)?,
+                    KIND_MODEL_BLOCKS,
+                    turn
                 ])?;
             }
         }

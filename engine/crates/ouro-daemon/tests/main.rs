@@ -11,6 +11,7 @@ mod copies;
 mod copy_repos;
 mod daemon_cache_and_context;
 mod daily_read;
+mod declined;
 mod events;
 mod experiments;
 mod family_shell;

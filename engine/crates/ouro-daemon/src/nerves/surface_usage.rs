@@ -553,7 +553,9 @@ impl TelemetrySink for LedgerSink {
             ) | ("providers", "silent_chat_discarded_usage")
         );
         let preparation = event.preparation_summary();
-        let persist = of_a_turn || preparation.is_some() || event.level >= Level::Warn;
+        let tried = event.block_tried();
+        let persist =
+            of_a_turn || preparation.is_some() || tried.is_some() || event.level >= Level::Warn;
         let mut summary = TelemetryEvent::new(
             label(&event.component, &self.redactor),
             label(&event.name, &self.redactor),
@@ -563,7 +565,7 @@ impl TelemetrySink for LedgerSink {
         if let Some(preparation) = preparation {
             summary = preparation;
         }
-        if let Some(block) = event.block_summary() {
+        if let Some(block) = event.block_summary().or(tried) {
             summary = block;
         }
         if let Some(turn) = Turn::current() {

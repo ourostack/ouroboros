@@ -1,6 +1,6 @@
 # Context
 
-**Rule:** when a conversation outgrows the model's window, old tool output leaves first, then the oldest messages. If the running turn still doesn't fit, its own oldest output leaves last. Nothing is summarized.
+**Rule:** when a conversation outgrows the model's window, old tool output leaves first, then the oldest messages. If the running turn still doesn't fit, its own oldest output leaves last. Nothing is summarized, with one exception: a turn that the usual model's safety check declined ([below](#when-a-safety-check-declines-a-turn)).
 
 - The limit is `context.maxTokens` in `agent.json`, defaulting to the model's context window.
 - The size is an estimate of a request that carries the instructions, the tool descriptions, the whole chat and the new message, without thinking from earlier turns or messages taken out of the chat. The estimate is put in the provider's own tokens: the size it reported for the session's last request that held the whole chat and no thinking (cached part included), against what that request was estimated at. So a chat that has grown or been cut since is sized as it is now. Until a provider has reported one, the bare estimate decides.
@@ -24,12 +24,30 @@ Ari set two goals: nobody (agent or person) should ever have to think about the 
 
 What matters past the window, the agent writes down as it goes: desk cards, friend notes, obligations and the diary. Those last and the agent can search them.
 
+## When a safety check declines a turn
+
+A safety check reads the whole chat every time, so a turn it declined once gets the next ones declined too. When another model has answered such a turn, that model writes an honest summary of it in the background, and the summary stands in the turn's place in later requests (`engine/crates/ouro-daemon/src/declined.rs`). A chat that is merely long is never summarized.
+
+1. The next turn asks the usual model as always, with the summary in the declined turn's place. Nothing waits for the summary: until it is written, the turn stays as it was.
+2. When the usual model declines a turn that carried the summary, that summary has failed. The next one is written from the original messages with less detail: first a full one, then a few sentences, then a line or two. Each names its subject plainly, and the shorter ones say that they leave detail out. A summary that couldn't be written counts as failed too.
+3. After 3 failed summaries (`TRIES`) the turn is left out, and a note says so.
+4. When the usual model still declines after that, the model that answered picks the smallest old stretch that likely sets the check off, and that stretch goes the same way. There is only one. The newest 8 turns can't be picked, nor can a turn that hasn't ended or one that is already summarized or partly left out.
+5. Then it stops: the other model goes on answering. A turn declined later still gets its own 3.
+
+Once the usual model answers a turn, what it was shown stays as it is and the counting is over. A later refusal starts again at the first try.
+
+- The note in a turn's place says whether it is a summary or the turn was left out, why, when, which model did it, for how many messages, what the tools called there did, and how to read the originals. The history keeps every message with its words.
+- Turns that were declined earlier and are still in the chat get the same, where the `model_blocks` records can tell which they are, but only those since the usual model last answered. Declined turns from before that answer stay as they are, because it came through with them in the chat.
+- The model is asked for a summary in a request of its own that has only the messages to summarize. Only the pick of the older stretch sees the whole chat.
+- A turn with less trust than the originals needed gets what it got before, without the note.
+- What is counted is one record per chat in the store (`declined_parts`), which stays out of what Git syncs. Each try is a `model_block_try` event, and the turn's `model_blocks` record lists them in `tries`: the `part` (`turn` or `stretch`), which `try`, the `outcome` (`summary`, `left_out`, `refused`, `failed`, `nothing_found` or `used_up`) and how many `messages`.
+
 ## Changing it
 
-What leaves, in what order, and that nothing is summarized is Ari's decision. Changing it, or adding keys, needs Ari's say-so first.
+What leaves, in what order, and that nothing else is summarized is Ari's decision. Changing it, or adding keys, needs Ari's say-so first.
 
-Ari agreed on 23 December 2026 that finished work leaves first, then the oldest chat, and that nothing is summarized. Letting a running turn's own oldest output go last, when the turn would otherwise fail, was Slugger's decision on 31 December 2026.
+Ari agreed on 23 December 2026 that finished work leaves first, then the oldest chat, and that nothing is summarized. Letting a running turn's own oldest output go last, when the turn would otherwise fail, was Slugger's decision on 31 December 2026. The summary of a declined turn has its owner's say-so for that case alone: Ari asked for it on 1 January 2027. That it takes 3 failed summaries before a turn is left out was Slugger's choice on 2 January 2027.
 
 `maxTokens` and `contextMargin` are settings: an agent can change its own when its log shows a better number. In the `context_trimmed` lines, a chat cut on most of its turns needs a larger `contextMargin`, a larger `maxTokens` or a smaller fixed part, and a chat that loses too much at each cut needs a smaller `contextMargin`.
 
-The decision test `context_trim_oldest_to_max_tokens_less_margin_never_summarize` (`engine/crates/ouro-mind/tests/context.rs`) and the daemon's pre-turn trim test fail when the behavior changes, and their messages point here.
+The decision test `context_trim_oldest_to_max_tokens_less_margin_never_summarize` (`engine/crates/ouro-mind/tests/context.rs`) and the daemon's pre-turn trim test fail when the behavior changes, and their messages point here. The tests of declined turns are in `engine/crates/ouro-daemon/tests/declined.rs`.
