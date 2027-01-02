@@ -3577,6 +3577,30 @@ fn started_work_takeover(kind: &str, finished: bool) {
     }
 }
 
+/// The other copy ran it and is off, and nothing came of it but the task's file.
+#[test]
+fn a_task_whose_file_says_it_ended_on_another_copy_does_not_run_here_too() {
+    let w = World::new();
+    let a = w.start("mini");
+    for id in ["ended-there", "still-open"] {
+        a.remind(id, T0 + 10 * MINUTE);
+    }
+    ouro_arc::export_snapshots(&a.store, &w.root("mini")).unwrap();
+    let file = w.root("mini").join("arc/scheduled-tasks/ended-there.json");
+    let mut task: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    task["status"] = json!("completed");
+    task["enabled"] = json!(false);
+    task["next_run_ms"] = Value::Null;
+    task["last_run_ms"] = json!(T0 + 10 * MINUTE);
+    std::fs::write(&file, task.to_string()).unwrap();
+
+    w.pass(20 * MINUTE, &[&a]);
+    assert_eq!(a.asked("remember ended-there"), 0);
+    assert!(a.asked("remember still-open") > 0);
+    let known = a.store.get_scheduled_task("ended-there").unwrap().unwrap();
+    assert_eq!(known.body.status, "completed");
+}
+
 #[test]
 fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_notice() {
     for (started, resuming, spoke_since) in [

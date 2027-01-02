@@ -62,6 +62,10 @@ The event log is append-only and low-volume. Bulky prompts, transcripts, raw
 tool output, and screenshots do not belong in Arc by default. They may be
 referenced by redacted locators in `state/flight-recorder/artifacts`.
 
+On ouro-v2 each machine writes its own file of a day, `events/YYYY-MM-DD.<machine>.jsonl`,
+so copies of one agent that share a bundle through git never change the same file. Readers
+take every file of the day.
+
 `latest.json` is an atomically written re-entry checkpoint derived from the log
 and existing Arc sources.
 

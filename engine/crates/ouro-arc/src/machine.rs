@@ -82,6 +82,15 @@ impl ArcStore {
                     params![whose],
                 )?;
             }
+            // The other machine still publishes its events itself. As lines of the shared file, they
+            // are published here only when no file has them.
+            if made_by.as_deref() != Some(machine) {
+                tx.conn().execute(
+                    "UPDATE flight_events SET source_path = 'arc/flight-recorder/events/' || day || '.jsonl' \
+                     WHERE source_path IS NULL",
+                    [],
+                )?;
+            }
             if let Some(made_by) = &made_by {
                 tx.conn().execute(
                     "UPDATE scheduled_tasks SET body = json_set(body, '$.machine_id', ?1), \
@@ -97,6 +106,15 @@ impl ArcStore {
             crate::family_requests::retire_reviews_over(tx, true)
         })
     }
+}
+
+/// Whether a machine's name can be part of a file's name, on every system.
+pub(crate) fn names_a_file(machine: &str) -> bool {
+    !machine.is_empty()
+        && !machine.starts_with('.')
+        && machine
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 pub(crate) fn remembered(tx: &Tx<'_>) -> Result<Option<String>> {

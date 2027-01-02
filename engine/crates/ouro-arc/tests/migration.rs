@@ -481,6 +481,87 @@ fn export_rebuild_export_round_trips_byte_identically() {
     );
 }
 
+const DAY: &str = "2026-03-04";
+
+fn events_file(root: &std::path::Path, name: &str) -> Option<String> {
+    fs::read_to_string(root.join(format!("arc/flight-recorder/events/{name}.jsonl"))).ok()
+}
+
+fn prune(s: &ArcStore, root: &std::path::Path) {
+    let options = ExportOptions {
+        prune_stale: true,
+        ..Default::default()
+    };
+    export_snapshots_with_options(s, root, options).unwrap();
+}
+
+/// A day's shared file from before, this machine's own and another's all come back, two equal
+/// lines as two, and then nothing is written to any of them.
+#[test]
+fn a_rebuild_takes_in_every_machines_events_once() {
+    let b = bundle();
+    for (name, lines) in [
+        (
+            DAY.to_string(),
+            "{\"e\":\"old\"}\n{\"e\":\"twice\"}\n{\"e\":\"twice\"}\n",
+        ),
+        (
+            format!("{DAY}.here"),
+            "{\"e\":\"mine\"}\n{\"e\":\"twice\"}\n",
+        ),
+        (format!("{DAY}.there"), "{\"e\":\"theirs\"}\n"),
+    ] {
+        let rel = format!("arc/flight-recorder/events/{name}.jsonl");
+        write(b.path(), &rel, lines);
+    }
+    let before = tree(&b.path().join("arc/flight-recorder"));
+    let s = store_in(b.path());
+    s.set_machine("here").unwrap();
+    let r = rebuild_from_snapshots(b.path(), &s).unwrap();
+    assert!(r.quarantined.is_empty(), "{:?}", r.diagnostics);
+    let kept = ["old", "twice", "twice", "mine", "twice", "theirs"].map(|e| json!({ "e": e }));
+    assert_eq!(s.flight_events(DAY).unwrap(), kept);
+    let again = rebuild_from_snapshots(b.path(), &s).unwrap();
+    assert!(again.inserted.is_empty(), "{:?}", again.inserted);
+    prune(&s, b.path());
+    assert_eq!(tree(&b.path().join("arc/flight-recorder")), before);
+
+    s.append_flight_event(DAY, &json!({"e": "twice"})).unwrap();
+    prune(&s, b.path());
+    assert_eq!(
+        events_file(b.path(), &format!("{DAY}.here")).unwrap(),
+        "{\"e\":\"mine\"}\n{\"e\":\"twice\"}\n{\"e\":\"twice\"}\n"
+    );
+    assert_eq!(
+        events_file(b.path(), DAY).unwrap().into_bytes(),
+        before[&format!("events/{DAY}.jsonl")]
+    );
+}
+
+/// A database copied to another machine still has the first one's events, which the first one's
+/// own file holds.
+#[test]
+fn a_database_moved_to_another_machine_writes_only_what_no_file_has() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.set_machine("first").unwrap();
+    s.append_flight_event(DAY, &json!({"e": "one"})).unwrap();
+    prune(&s, b.path());
+    s.append_flight_event(DAY, &json!({"e": "never out"}))
+        .unwrap();
+    s.set_machine("second").unwrap();
+    s.append_flight_event(DAY, &json!({"e": "one"})).unwrap();
+    prune(&s, b.path());
+    assert_eq!(
+        events_file(b.path(), &format!("{DAY}.first")).unwrap(),
+        "{\"e\":\"one\"}\n"
+    );
+    assert_eq!(
+        events_file(b.path(), &format!("{DAY}.second")).unwrap(),
+        "{\"e\":\"never out\"}\n{\"e\":\"one\"}\n"
+    );
+}
+
 #[test]
 fn exporting_in_place_over_v1_files_keeps_them_and_stays_reimportable() {
     let b = bundle();

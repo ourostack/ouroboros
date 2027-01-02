@@ -57,7 +57,7 @@ pub use chat_secrets::with_hidden_history;
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
-    export_snapshots_with_options, rebuild_from_snapshots,
+    export_snapshots_with_options, rebuild_from_snapshots, task_ended_elsewhere,
 };
 pub use family_requests::{
     FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession,
@@ -116,7 +116,8 @@ pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, PeerDoctorWake, PeerWarning,
     ScheduleExpr, ScheduledTask, UNANSWERED_WAKE, UtcDateTime, extract_habit_after_activity_ms,
     extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
-    format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms, start_of_utc_day_ms, utc_from_ms,
+    format_iso8601_utc, keeps_first_task, parse_interval_ms, parse_iso8601_utc_ms,
+    start_of_utc_day_ms, utc_from_ms,
 };
 pub use schema::SCHEMA_VERSION;
 pub use store::{

@@ -8,22 +8,28 @@
 //! journals, approvals, notice state and counters are machine-local runtime state and are
 //! never exported; neither is `state/ouro.db*`.
 //!
+//! Several copies of one agent can each write these files and share them through git, so each
+//! machine has its own file of a day's events, `<day>.<machine>.jsonl`. A plain `<day>.jsonl`,
+//! from before, is no longer written. What it or another machine's file holds is not written
+//! again. A task's file that another copy brought further stays as it is.
+//!
 //! A file already on disk whose parsed content equals the record is left untouched, so a v1
 //! original with the same data keeps its bytes; a changed record is rewritten atomically.
 
 use crate::bundle::assert_state_ignored;
 use crate::error::{Result, io_err};
-use crate::import::{ImportReceipt, import_v1_arc};
-use crate::schedule::parse_iso8601_utc_ms;
+use crate::import::{ImportReceipt, events_of, import_v1_arc};
+use crate::machine::{names_a_file, remembered};
+use crate::schedule::{ScheduledTask, keeps_first_task, parse_iso8601_utc_ms};
 use crate::store::{
     ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
-    KIND_SCHEDULED_TASKS, Record,
+    KIND_SCHEDULED_TASKS, Record, Tx,
 };
 use crate::util::{pretty_json, sha256_hex, write_atomic};
 use ouro_core::Clock;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -44,6 +50,8 @@ const EXPORTED_KINDS: &[(&str, &str)] = &[
 ];
 
 pub const SUMMARY_FILE: &str = "SUMMARY.md";
+const EVENTS: &str = "flight-recorder/events/";
+const TASKS: &str = "scheduled-tasks/";
 const SNAPSHOT_MANIFEST_KEY: &str = "snapshot_manifest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,7 +79,116 @@ pub struct ExportReceipt {
 enum Content {
     Json(Value),
     Lines(Vec<Value>),
+    Events(DayEvents),
     Text(String),
+}
+
+/// What this machine knows of one day, for its own file of it. Events from another machine's
+/// file are left out.
+#[derive(Clone)]
+struct DayEvents {
+    day: String,
+    /// Each in the order it was kept, and whether it came from the day's shared file, which
+    /// doesn't say whose it is.
+    events: Vec<(Value, bool)>,
+}
+
+impl DayEvents {
+    fn read(tx: &Tx<'_>, day: &str, machine: &str) -> Result<Self> {
+        let mut rows = tx.conn().prepare_cached(
+            "SELECT body, source_path FROM flight_events WHERE day = ?1 ORDER BY seq",
+        )?;
+        let rows = rows.query_map([day], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (body, source) = row?;
+            let named = source.as_deref().map(|source| {
+                let name = source.rsplit('/').next().unwrap_or_default();
+                events_of(name.trim_end_matches(".jsonl")).and_then(|(_, machine)| machine)
+            });
+            match named {
+                Some(Some(theirs)) if theirs != machine => {}
+                named => events.push((serde_json::from_str(&body)?, named == Some(None))),
+            }
+        }
+        Ok(Self {
+            day: day.into(),
+            events,
+        })
+    }
+
+    /// Of these, in `rendered` form, the ones that this machine's file at `path` is to hold. An
+    /// event can happen twice with the same words, so lines are counted.
+    fn publish<T>(
+        &self,
+        bundle: &Path,
+        path: &Path,
+        write: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<T> {
+        let folder = path.parent().unwrap_or(path);
+        let shared = lines_on_disk(&folder.join(format!("{}.jsonl", self.day)));
+        let mut elsewhere = Vec::new();
+        if self.events.iter().any(|(_, shared)| *shared) {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let of = name.strip_suffix(".jsonl").and_then(events_of);
+                if of.is_some_and(|(day, machine)| day == self.day && machine.is_some())
+                    && entry.path() != path
+                {
+                    elsewhere.extend(lines_on_disk(&entry.path()));
+                }
+            }
+        }
+        let mut all = String::new();
+        let events = self.events.iter().map(|(event, _)| event);
+        for line in events.chain(&shared).chain(&elsewhere) {
+            all.push_str(&serde_json::to_string(line)?);
+            all.push('\n');
+        }
+        // All of them at once, as a secret is hidden here and may not be yet in the files.
+        crate::with_hidden_history(&bundle.join("state"), &all, |hidden| {
+            let mut lines = hidden.lines();
+            let mine = Vec::from_iter(lines.by_ref().take(self.events.len()));
+            let count = |lines: &mut dyn Iterator<Item = &str>| {
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for line in lines {
+                    *counts.entry(line.to_owned()).or_default() += 1;
+                }
+                counts
+            };
+            let mut shared = count(&mut lines.by_ref().take(shared.len()));
+            let mut elsewhere = count(&mut lines);
+            let mut keep = vec![true; mine.len()];
+            for from_shared in [true, false] {
+                for (i, line) in mine.iter().enumerate() {
+                    if self.events[i].1 == from_shared {
+                        keep[i] = !(take_one(&mut shared, line)
+                            || from_shared && take_one(&mut elsewhere, line));
+                    }
+                }
+            }
+            let kept = mine.iter().zip(keep).filter(|(_, keep)| *keep);
+            write(
+                &kept
+                    .map(|(line, _)| format!("{line}\n"))
+                    .collect::<String>(),
+            )
+        })?
+    }
+}
+
+fn take_one(counts: &mut HashMap<String, usize>, line: &str) -> bool {
+    let left = counts.get_mut(line).filter(|n| **n > 0);
+    left.map(|n| *n -= 1).is_some()
+}
+
+/// The JSON lines of a file, without any that can't be read.
+fn lines_on_disk(path: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines = text.lines().map(serde_json::from_str);
+    lines.filter_map(std::result::Result::ok).collect()
 }
 
 fn merge_habit_last_run(rel: &str, path: &Path, content: &mut Content) {
@@ -243,12 +360,18 @@ fn collect(store: &ArcStore) -> Result<BTreeMap<String, Content>> {
                 Content::Lines(lines),
             );
         }
+        let machine = remembered(tx)?.filter(|machine| names_a_file(machine));
         for day in tx.line_keys("flight_events", "day")? {
+            if let Some(machine) = &machine {
+                let events = DayEvents::read(tx, &day, machine)?;
+                files.insert(
+                    format!("{EVENTS}{day}.{machine}.jsonl"),
+                    Content::Events(events),
+                );
+                continue;
+            }
             let lines = tx.lines_list("flight_events", "day", &day)?;
-            files.insert(
-                format!("flight-recorder/events/{day}.jsonl"),
-                Content::Lines(lines),
-            );
+            files.insert(format!("{EVENTS}{day}.jsonl"), Content::Lines(lines));
         }
         for (path, _id, body) in tx.generic_records()? {
             let content = match (path.ends_with(".jsonl"), body) {
@@ -271,6 +394,8 @@ fn render(content: &Content) -> Result<String> {
     Ok(match content {
         Content::Json(v) => pretty_json(v)?,
         Content::Text(t) => t.clone(),
+        // `DayEvents::publish` renders them.
+        Content::Events(_) => String::new(),
         Content::Lines(lines) => {
             let mut s = String::new();
             for l in lines {
@@ -287,7 +412,7 @@ fn same_on_disk(path: &Path, content: &Content, rendered: &str) -> bool {
         return false;
     };
     match content {
-        Content::Text(_) => existing == rendered,
+        Content::Text(_) | Content::Events(_) => existing == rendered,
         Content::Json(v) => serde_json::from_str::<Value>(&existing).is_ok_and(|e| e == *v),
         Content::Lines(lines) => {
             let parsed: std::result::Result<Vec<Value>, _> = existing
@@ -331,26 +456,99 @@ pub fn export_snapshots(store: &ArcStore, bundle_dir: &Path) -> Result<ExportRec
     export_snapshots_with_options(store, bundle_dir, ExportOptions::default())
 }
 
-fn publish_snapshot(bundle: &Path, path: &Path, content: &Content) -> Result<Option<String>> {
+enum Published {
+    /// With the hash of its bytes.
+    Written(String),
+    /// With the hash, when its bytes are the ones this copy would write.
+    Unchanged(Option<String>),
+    /// Another copy's account of a task, which got at least as far.
+    Left,
+    /// Other files hold all of it.
+    Nothing,
+}
+
+fn publish_snapshot(
+    bundle: &Path,
+    path: &Path,
+    content: &Content,
+    last_written: Option<&str>,
+) -> Result<Published> {
+    let write = |content: Content, text: &str| -> Result<_> {
+        if same_on_disk(path, &content, text) {
+            let same = std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes());
+            return Ok(Published::Unchanged(
+                same.then(|| sha256_hex(text.as_bytes())),
+            ));
+        }
+        if let Content::Json(task) = &content
+            && path
+                .parent()
+                .is_some_and(|p| p.ends_with("arc/scheduled-tasks"))
+            && theirs_stays(path, task, text, last_written)
+        {
+            return Ok(Published::Left);
+        }
+        write_atomic(path, text.as_bytes())?;
+        Ok(Published::Written(sha256_hex(text.as_bytes())))
+    };
+    let parse_lines = |text: &str| -> Result<Vec<Value>> {
+        Ok(text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    if let Content::Events(day) = content {
+        return day.publish(bundle, path, |text| match text {
+            "" => Ok(Published::Nothing),
+            text => write(Content::Lines(parse_lines(text)?), text),
+        });
+    }
     let rendered = render(content)?;
-    crate::with_hidden_history(&bundle.join("state"), &rendered, |hidden| -> Result<_> {
+    crate::with_hidden_history(&bundle.join("state"), &rendered, |hidden| {
         let content = match content {
             Content::Json(_) => Content::Json(serde_json::from_str(hidden)?),
-            Content::Lines(_) => Content::Lines(
-                hidden
-                    .lines()
-                    .map(serde_json::from_str)
-                    .collect::<std::result::Result<_, _>>()?,
-            ),
             Content::Text(_) => Content::Text(hidden.into()),
+            _ => Content::Lines(parse_lines(hidden)?),
         };
-        if same_on_disk(path, &content, hidden) {
-            Ok(None)
-        } else {
-            write_atomic(path, hidden.as_bytes())?;
-            Ok(Some(sha256_hex(hidden.as_bytes())))
-        }
+        write(content, hidden)
     })?
+}
+
+/// Whether a task's file is another copy's account that this copy has nothing to add to: what it
+/// would write is what it wrote last, or is no further.
+fn theirs_stays(path: &Path, mine: &Value, rendered: &str, last_written: Option<&str>) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(theirs) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    last_written != Some(sha256_hex(&bytes).as_str())
+        && (last_written == Some(sha256_hex(rendered.as_bytes()).as_str())
+            || keeps_first_task(&theirs, mine) == Some(true))
+}
+
+/// What another copy's file says of a one-time task that this copy still has to run, when it says
+/// that the task ended. The file can come long before or after that copy's own word.
+pub fn task_ended_elsewhere(
+    store: &ArcStore,
+    bundle_dir: &Path,
+    known: &ScheduledTask,
+) -> Option<ScheduledTask> {
+    let rel = format!("{TASKS}{}.json", known.id);
+    let bytes = std::fs::read(bundle_dir.join("arc").join(&rel)).ok()?;
+    let theirs: Value = serde_json::from_slice(&bytes).ok()?;
+    if load_manifest(store).get(&rel) == Some(&sha256_hex(&bytes)) {
+        return None;
+    }
+    // The file has any secret in the task hidden.
+    let known = serde_json::to_string(known).ok()?;
+    let known = serde_json::from_str(&store.hide_chat_text(&known).ok()?).ok()?;
+    let ended = ["completed", "rested", "failed", "cancelled"];
+    let ended = ended.contains(&theirs["status"].as_str()?);
+    (ended && keeps_first_task(&theirs, &known)?)
+        .then(|| serde_json::from_value(theirs).ok())
+        .flatten()
 }
 
 /// Writes the deterministic snapshot of `store` into `<bundle>/arc/` with explicit pruning and
@@ -374,22 +572,44 @@ pub fn export_snapshots_with_options(
     let mut next_manifest = BTreeMap::new();
     let files = collect(store)?;
     let mut receipt = ExportReceipt::default();
+    let mut days = BTreeSet::new();
+    let mut nothing = BTreeSet::new();
     for (rel, content) in &files {
         let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
         let mut content = content.clone();
         merge_habit_last_run(rel, &path, &mut content);
         keep_earlier_first_due(rel, &path, &mut content);
-        if let Some(sha) = publish_snapshot(bundle_dir, &path, &content)? {
-            receipt.written.push(rel.clone());
-            if rel != SUMMARY_FILE {
-                next_manifest.insert(rel.clone(), sha);
+        if let Content::Events(events) = &content {
+            days.insert(events.day.clone());
+        }
+        let last_written = prev_manifest.get(rel);
+        match publish_snapshot(
+            bundle_dir,
+            &path,
+            &content,
+            last_written.map(String::as_str),
+        )? {
+            Published::Written(sha) => {
+                receipt.written.push(rel.clone());
+                if rel != SUMMARY_FILE {
+                    next_manifest.insert(rel.clone(), sha);
+                }
             }
-        } else {
-            receipt.unchanged.push(rel.clone());
-            // Keep ownership only if we already owned this path in a prior export; untouched
-            // v1 originals are never added to the prune manifest.
-            if let Some(prev_sha) = prev_manifest.get(rel) {
-                next_manifest.insert(rel.clone(), prev_sha.clone());
+            Published::Nothing => {
+                nothing.insert(rel);
+            }
+            published => {
+                receipt.unchanged.push(rel.clone());
+                // Keep ownership only if we already owned this path in a prior export; untouched
+                // v1 originals are never added to the prune manifest.
+                if let Some(prev_sha) = last_written {
+                    let sha = match published {
+                        // Another copy can have brought the very file this one would write.
+                        Published::Unchanged(Some(sha)) if rel.starts_with(TASKS) => sha,
+                        _ => prev_sha.clone(),
+                    };
+                    next_manifest.insert(rel.clone(), sha);
+                }
             }
         }
     }
@@ -397,10 +617,18 @@ pub fn export_snapshots_with_options(
     if options.prune_stale {
         for (rel, prev_sha) in &prev_manifest {
             if rel == SUMMARY_FILE
-                || files.contains_key(rel)
+                || files.contains_key(rel) && !nothing.contains(rel)
                 || rel.starts_with('.')
                 || rel.contains("/.")
             {
+                continue;
+            }
+            // A day's file from before this machine had its own still holds what isn't in that.
+            let day = rel
+                .strip_prefix(EVENTS)
+                .and_then(|name| events_of(name.strip_suffix(".jsonl")?));
+            if day.is_some_and(|(day, _)| days.contains(day)) && !nothing.contains(rel) {
+                next_manifest.insert(rel.clone(), prev_sha.clone());
                 continue;
             }
             let path: PathBuf = arc.join(rel.split('/').collect::<PathBuf>());
@@ -455,7 +683,7 @@ mod chat_secret_tests {
                 .path()
                 .join("arc")
                 .join(rel.split('/').collect::<PathBuf>());
-            publish_snapshot(dir.path(), &path, &content).unwrap();
+            publish_snapshot(dir.path(), &path, &content, None).unwrap();
             let saved = std::fs::read(path).unwrap();
             assert!(
                 !saved.windows(secret.len()).any(|v| v == secret.as_bytes()),
