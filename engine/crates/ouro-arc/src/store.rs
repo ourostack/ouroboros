@@ -526,6 +526,7 @@ pub(crate) enum OpenPhase {
     InboundPeerBoardIndex,
     SideEffectAtIndex,
     DaemonEvents,
+    ModelCalls,
     Commit(u32),
 }
 

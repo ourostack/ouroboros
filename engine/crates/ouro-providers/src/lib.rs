@@ -11,6 +11,7 @@ pub mod factory;
 pub mod failover;
 pub mod media;
 mod minimax;
+pub mod prices;
 mod refusal_fallback;
 pub mod responses;
 pub mod retry;

@@ -476,7 +476,10 @@ impl Daemon {
         }
         let (model, pinned) = self.pin_lane(lane)?;
         let reader = Reader {
-            stopping: self.stopping.clone(),
+            stopping: crate::costs::counted(
+                &self.stopping,
+                Some(&self.cost_ledger(&self.ensure_state()?.arc, crate::costs::DAILY_READ)),
+            ),
             lane,
             model,
             executor: pinned.unwrap_or(executor),

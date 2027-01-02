@@ -3620,6 +3620,11 @@ impl HabitRunner for LiveHabitRunner {
         if let Some(line) = req.habit_evidence(&self.redactor) {
             crate::push_line(&mut evidence, &line);
         }
+        if trust == Trust::Family
+            && let Some(text) = crate::costs::jumps_untold(&self.store, &session, now_ms)
+        {
+            crate::push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         let view = crate::proprioception::now_board::View {
             arc: &self.store,
             copies: self.copies.get().map(Arc::as_ref),
@@ -3693,7 +3698,7 @@ impl HabitRunner for LiveHabitRunner {
             self.clock.as_ref(),
         );
         // A habit's history is read at the trust it runs with now.
-        let looped = crate::TrimmingExecutor::new(
+        let mut looped = crate::TrimmingExecutor::new(
             &model,
             budget,
             &session,
@@ -3710,6 +3715,12 @@ impl HabitRunner for LiveHabitRunner {
                 crate::outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.ledger = Some(crate::costs::ledger(
+            &self.store,
+            &self.clock,
+            Arc::clone(&self.sink) as _,
+            &session,
+        ));
         looped.state().notice = unseen;
         let to_save = |history: &[Message]| {
             let mut saved = looped.saved(history).into_owned();

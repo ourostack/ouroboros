@@ -84,8 +84,13 @@ fn words(request: &ModelRequest) -> String {
 }
 
 impl ModelExecutor for Models {
-    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
         self.seen.lock().unwrap().push(request.clone());
+        cancel.dispatch_model(request.asked_model(), None, None);
         if asks_to_pick(request) {
             return says(&self.picks.lock().unwrap().to_string());
         }
@@ -327,6 +332,10 @@ fn the_usual_model_goes_on_from_a_summary_of_the_turn_it_declined() {
     assert!(asked[0].tools.is_empty() && asked[0].messages.len() == 1);
     assert!(question(&asked[0]).contains("right for the path?"));
     assert!(!words(&asked[0]).contains("Row 1"));
+    // It is one of the calls this chat's work cost.
+    let spent = w.daemon.arc_store().unwrap().spent_since(0).unwrap();
+    let chat = spent.iter().filter(|s| s.job == CHAT).map(|s| s.calls);
+    assert_eq!(chat.sum::<u64>(), w.requests(|_| true).len() as u64);
 
     let before = w.saved();
     let next = w.turn("k3", "And after that?");

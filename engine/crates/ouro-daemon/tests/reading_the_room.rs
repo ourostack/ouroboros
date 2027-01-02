@@ -36,6 +36,7 @@ impl Says {
 impl ModelExecutor for Says {
     fn complete(&self, req: &ModelRequest, stop: &CancelToken) -> Result<ModelStream, ModelError> {
         self.1.lock().unwrap().push(req.messages.clone());
+        stop.dispatch_model(req.asked_model(), None, None);
         let Some(text) = self.0 else {
             let began = Instant::now();
             while !stop.is_cancelled() && began.elapsed() < Duration::from_secs(60) {
@@ -117,6 +118,10 @@ fn a_group_turn_sees_whose_message_it_is_and_still_says_what_it_chooses() {
         told.contains("- \"Hi all, I'm Pip.\": Kit wrote <1m later: \"Yes, at noon\""),
         "{told}"
     );
+    // The quick question is a call this chat made, as its answer is.
+    let spent = daemon.arc_store().unwrap().spent_since(0).unwrap();
+    let chat = spent.iter().filter(|s| s.job == "imessage:trip");
+    assert_eq!(chat.map(|s| s.calls).sum::<u64>(), 4, "{spent:?}");
 }
 
 #[test]

@@ -3131,6 +3131,16 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false)
             .refusing_guests(),
             ToolDescriptor::new(
+                "costs",
+                "What your model calls cost today and this month: how many, their tokens and the list price in US dollars, by job (a habit, a scheduled task, a chat), by account and by model. Look here when someone asks what you cost or what used the allowance, before you move work to another model, and after a `cost jump` line. Money or tokens nobody knows say `unknown`. For single calls, or longer ago (92 days are kept), query `model_calls` with `arc_query`. Own or Family trust.",
+                json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+            )
+            .with_effect(Effect::Read, false)
+            .refusing_guests(),
+            ToolDescriptor::new(
                 "sense_status",
                 "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; guests get no paths, machines, lanes or counts.",
                 json!({
@@ -3372,6 +3382,12 @@ impl ToolExecutor for DaemonTools {
                 Ok(self.search(query).to_string())
             }),
             "arc_query" => self.arc_query(&call.input, ctx),
+            "costs" => ctx.needs_own("costs").and_then(|()| {
+                let store = self.store.as_ref().ok_or("nothing is counted here yet")?;
+                let zone = jiff::tz::TimeZone::system();
+                let costs = crate::costs::report(store, self.clock.now_ms(), &zone)?;
+                Ok(self.redactor.redact(&costs.to_string()))
+            }),
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
@@ -4132,6 +4148,7 @@ type CopilotSearch = SignedIn<std::result::Result<CopilotProvider, ModelError>>;
 struct DaemonCopilotSearch {
     credentials: Arc<CredentialManager>,
     clock: Arc<dyn Clock>,
+    ledger: Arc<dyn ouro_core::exec::ModelCallLog>,
     /// With [`CredentialManager::times_forgotten`] as it was before the credential was read.
     provider: Mutex<Option<([u64; 3], Arc<CopilotSearch>)>>,
 }
@@ -4182,13 +4199,16 @@ impl HostedSearch for DaemonCopilotSearch {
         query: &str,
         max_results: usize,
     ) -> std::result::Result<Vec<SearchHit>, String> {
+        let cancel = crate::costs::counted(&CancelToken::new(), Some(&self.ledger));
         let hits = self
             .provider()?
-            .ask(|copilot| {
-                copilot
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .web_search(query, max_results)
+            .ask_named(|account, copilot| {
+                copilot.as_ref().map_err(Clone::clone)?.web_search_in_turn(
+                    query,
+                    max_results,
+                    &cancel,
+                    account,
+                )
             })
             .map_err(|e| e.to_string())?;
         Ok(hits
@@ -4276,6 +4296,12 @@ pub fn build_base_tools_with_credentials(
     .with_clock(Arc::clone(&spec.clock))
     .with_cards(cards)
     .with_wakes(wakes);
+    let ledger = crate::costs::ledger(
+        &store,
+        &spec.clock,
+        Arc::new(NullSink),
+        crate::costs::WEB_SEARCH,
+    );
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
         .with_agent_name(&agent_name)
@@ -4287,6 +4313,7 @@ pub fn build_base_tools_with_credentials(
         web_search = web_search.with_hosted_search(Arc::new(DaemonCopilotSearch {
             credentials,
             clock: Arc::clone(&spec.clock),
+            ledger,
             provider: Mutex::new(None),
         }));
     }
@@ -4564,7 +4591,7 @@ fn run_child(
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
     );
-    let trimmed = crate::TrimmingExecutor::new(
+    let mut trimmed = crate::TrimmingExecutor::new(
         &media,
         rt.context_budget.clone(),
         &cfg.session_id,
@@ -4581,6 +4608,12 @@ fn run_child(
             crate::outbound_record::TakenSends::of(&history),
         ),
     );
+    trimmed.ledger = Some(crate::costs::ledger(
+        &rt.store,
+        &rt.clock,
+        Arc::clone(&rt.telemetry),
+        &cfg.session_id,
+    ));
     let used = Arc::new(Mutex::new(steps.used));
     let let_go = || saves.children.let_go_of(id);
     let model = Counted {
@@ -4870,6 +4903,11 @@ mod web_search_wiring_tests {
         url
     }
 
+    fn search_ledger(store: &Arc<ArcStore>) -> Arc<dyn ouro_core::exec::ModelCallLog> {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        crate::costs::ledger(store, &clock, Arc::new(NullSink), crate::costs::WEB_SEARCH)
+    }
+
     #[test]
     fn copilot_search_moves_to_the_second_sign_in_when_the_first_is_refused() {
         let url = copilot_refusing("gho_refused");
@@ -4877,9 +4915,12 @@ mod web_search_wiring_tests {
             Arc::new(MemoryKeychain::new()),
             &Arc::new(SecretRedactor::new()),
         );
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open(&dir.path().join("arc.sqlite3")).unwrap());
         let search = DaemonCopilotSearch {
             credentials: Arc::clone(&credentials),
             clock: Arc::new(SystemClock),
+            ledger: search_ledger(&store),
             provider: Mutex::new(None),
         };
         let signs_in = |name: &str, token: &str| {
@@ -4894,15 +4935,22 @@ mod web_search_wiring_tests {
         let hits = search.search("q", 5).unwrap();
         assert_eq!(hits[0].url, "https://found.example/");
         assert!(!credentials.sign_ins(0)[0]["refused"].is_null());
+        let calls = store.spent_since(0).unwrap();
+        let second = Some(SECOND_COPILOT);
+        let found = calls.iter().find(|call| call.account.as_deref() == second);
+        assert_eq!(found.unwrap().job, crate::costs::WEB_SEARCH);
     }
 
     #[test]
     fn copilot_search_uses_the_agents_github_copilot_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open(&dir.path().join("arc.sqlite3")).unwrap());
         let redactor = Arc::new(SecretRedactor::new());
         let keychain = Arc::new(MemoryKeychain::new());
         let search = DaemonCopilotSearch {
             credentials: creds(Arc::clone(&keychain), &redactor),
             clock: Arc::new(SystemClock),
+            ledger: search_ledger(&store),
             provider: Mutex::new(None),
         };
         let err = search.search("q", 5).unwrap_err();
