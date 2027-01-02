@@ -13,6 +13,7 @@
 use crate::util::day_from_ms;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 const DAY_MS: u64 = 86_400_000;
 /// How many lines above a line may say who or what it is about.
@@ -101,7 +102,13 @@ fn words(text: &str) -> Vec<Word> {
             gap.clear();
             in_word = true;
         }
-        if let Some(word) = out.last_mut() {
+        let Some(word) = out.last_mut() else {
+            continue;
+        };
+        // Most letters, which need none of Unicode's tables.
+        if c.is_ascii() {
+            word.text.push(c.to_ascii_lowercase());
+        } else {
             word.accented |= c.to_lowercase().any(|c| unaccented(c) != c);
             word.text.extend(c.to_lowercase().map(unaccented));
         }
@@ -381,9 +388,23 @@ fn listed(list: &str, word: &str) -> bool {
         .any(|(at, _)| list[..at].ends_with(' ') && list[at + word.len()..].starts_with(' '))
 }
 
+/// Each name in `lists`, with the place of the first list that has it. Every word of every line is
+/// looked up in these, and searching the lists themselves took most of a search's time.
+fn places(lists: &[&'static str]) -> HashMap<&'static str, usize> {
+    let mut out = HashMap::new();
+    for (at, names) in lists.iter().enumerate() {
+        for name in names.split_whitespace() {
+            out.entry(name).or_insert(at);
+        }
+    }
+    out
+}
+
+static MONTH_OF: LazyLock<HashMap<&str, usize>> = LazyLock::new(|| places(&MONTHS));
+static WEEKDAY_OF: LazyLock<HashMap<&str, usize>> = LazyLock::new(|| places(&WEEKDAYS));
+
 fn month(word: &Word) -> Option<u32> {
-    let at = MONTHS.iter().position(|names| listed(names, &word.text))?;
-    u32::try_from(at + 1).ok()
+    u32::try_from(MONTH_OF.get(word.text.as_str())? + 1).ok()
 }
 
 /// A day of the month, and whether it is written as nothing else is ("14th").
@@ -510,7 +531,7 @@ fn days_named(words: &[Word], at_ms: u64, asking: bool) -> Vec<String> {
             "manana" if previous != "la" => nearby.push(1),
             "yesterday" | "ayer" | "אתמול" => nearby.push(-1),
             text => {
-                let named = WEEKDAYS.iter().position(|names| listed(names, text));
+                let named = WEEKDAY_OF.get(text).copied();
                 let hebrew = || {
                     matches!(previous, "יום" | "ביום" | "ליום")
                         .then(|| HEBREW_WEEKDAYS.iter().position(|name| *name == text))?
@@ -543,6 +564,34 @@ struct Term {
     weight: f64,
     /// `06-14`, not a word.
     day: bool,
+}
+
+/// The terms that are words, by their first byte, so a word is only held against those it might be.
+struct ByInitial([Vec<usize>; 256]);
+
+impl ByInitial {
+    fn new(terms: &[Term]) -> Self {
+        let mut out = Self(std::array::from_fn(|_| Vec::new()));
+        for (i, term) in terms.iter().enumerate().filter(|(_, t)| !t.day) {
+            out.0[Self::initial(&term.text)].push(i);
+        }
+        out
+    }
+
+    fn initial(text: &str) -> usize {
+        text.as_bytes().first().copied().unwrap_or_default().into()
+    }
+
+    /// Where the terms are that start as one of `texts` does, each once.
+    fn like(&self, texts: [&str; 3]) -> impl Iterator<Item = usize> {
+        let [a, b, c] = texts.map(Self::initial);
+        let b = (b != a).then_some(b);
+        let c = (c != a && Some(c) != b).then_some(c);
+        [Some(a), b, c]
+            .into_iter()
+            .flatten()
+            .flat_map(|at| self.0[at].iter().copied())
+    }
 }
 
 fn terms(query: &str, also: &[String], now_ms: u64) -> Vec<Term> {
@@ -589,6 +638,7 @@ struct Written {
 fn read(
     line: &Line<'_>,
     terms: &[Term],
+    by_initial: &ByInitial,
     pronouns: &HashSet<&str>,
     written: &mut [Written],
 ) -> Said {
@@ -596,11 +646,10 @@ fn read(
     let mut own = vec![0.0_f64; terms.len()];
     let mut last = "";
     for word in &found {
-        let stemmed = stem(&word.text);
-        for (i, term) in terms.iter().enumerate() {
-            if term.day {
-                continue;
-            }
+        let stemmed = &*stem(&word.text);
+        // A term is this word, or how it starts, or starts with the word before it.
+        for i in by_initial.like([stemmed, &word.text, last]) {
+            let term = &terms[i];
             if stemmed == term.text {
                 own[i] = 1.0;
                 if word.capital {
@@ -611,7 +660,7 @@ fn read(
                 }
             } else if term.text.len() >= 3 && word.text.starts_with(&term.text) {
                 own[i] = own[i].max(AS_PREFIX);
-            } else if last.len() >= 3 && term.text.strip_prefix(last) == Some(&*stemmed) {
+            } else if last.len() >= 3 && term.text.strip_prefix(last) == Some(stemmed) {
                 // "life jacket" for "lifejacket"
                 own[i] = 1.0;
             }
@@ -620,9 +669,9 @@ fn read(
     }
     let mut in_title = |title: &str| {
         for word in words(title) {
-            let stemmed = stem(&word.text);
-            for (i, term) in terms.iter().enumerate() {
-                if !term.day && stemmed == term.text {
+            let stemmed = &*stem(&word.text);
+            for i in by_initial.like([stemmed; 3]) {
+                if stemmed == terms[i].text {
                     own[i] = own[i].max(IN_TITLE);
                 }
             }
@@ -684,11 +733,12 @@ fn alarm(word: &Word) -> Option<String> {
 /// Every line that shares something with the question, the closest first.
 pub(crate) fn rank(lines: &[Line<'_>], query: &str, also: &[String], now_ms: u64) -> Ranked {
     let terms = terms(query, also, now_ms);
+    let by_initial = ByInitial::new(&terms);
     let pronouns: HashSet<&str> = PRONOUNS.split_whitespace().collect();
     let mut written = vec![Written::default(); terms.len()];
     let said: Vec<Said> = lines
         .iter()
-        .map(|line| read(line, &terms, &pronouns, &mut written))
+        .map(|line| read(line, &terms, &by_initial, &pronouns, &mut written))
         .collect();
     let total_words: usize = said.iter().map(|s| s.length).sum();
     let usual_length = (count(total_words) / count(lines.len().max(1))).max(1.0);
@@ -708,10 +758,8 @@ pub(crate) fn rank(lines: &[Line<'_>], query: &str, also: &[String], now_ms: u64
                 && (w.capital > w.small * 4
                     || (w.small == 0 && w.starting > 0)
                     || is_hebrew_text(&term.text))
-                && !MONTHS
-                    .iter()
-                    .chain(&WEEKDAYS)
-                    .any(|names| listed(names, &term.text))
+                && !MONTH_OF.contains_key(term.text.as_str())
+                && !WEEKDAY_OF.contains_key(term.text.as_str())
         })
         .collect();
 
