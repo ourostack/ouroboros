@@ -1733,13 +1733,36 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
     assert!(last.fallback.is_none() && !told(last).contains("standing in"));
 }
 
+/// Blocked, and the older model writes the whole answer where a first word was asked for.
+struct AnswersInItsWord;
+
+impl ModelExecutor for AnswersInItsWord {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let events = if req.fallback.is_none() {
+            return Err(blocked().unwrap_err());
+        } else if req.beside_another {
+            say("At 4.")
+        } else if req.messages.iter().any(|m| m.text().contains("At 4.")) {
+            calls(&[("r", "rest", json!({"reason": "answered"}))])
+        } else {
+            until("the answer let go for the word", || cancel.is_cancelled());
+            return Err(ModelError::Cancelled);
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
 #[test]
 fn an_older_model_whose_first_word_was_the_answer_still_says_so() {
-    let rig = Rig::new(Scripted::with_replies(vec![
-        blocked(),
-        Ok(say("At 4.")),
-        Ok(calls(&[("r", "rest", json!({"reason": "answered"}))])),
-    ]));
+    let rig = Rig::new(Scripted::new(Vec::new()));
+    let deps = TurnDeps {
+        model: &AnswersInItsWord,
+        ..rig.deps()
+    };
     let mut cfg = cfg();
     cfg.rest_enabled = true;
     cfg.waiting = Some(Waiting {
@@ -1756,7 +1779,7 @@ fn an_older_model_whose_first_word_was_the_answer_still_says_so() {
         ..TurnObserver::default()
     };
     let user = Message::user_text("When is my train?");
-    run_turn_observed(&rig.deps(), &cfg, &mut Vec::new(), user, observer).unwrap();
+    run_turn_observed(&deps, &cfg, &mut Vec::new(), user, observer).unwrap();
     assert_eq!(streamed, format!("At 4.\n\n{LABEL}{STEP_END}"));
 }
 
