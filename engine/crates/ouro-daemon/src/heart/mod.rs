@@ -12,6 +12,7 @@ pub mod daily;
 pub(crate) mod family_reviews;
 pub(crate) mod fresh_look;
 pub mod git;
+pub(crate) mod habit_pause;
 mod keep_checking;
 pub mod launchd;
 pub mod monitors;

@@ -293,6 +293,23 @@ fn background_habits_and_the_heartbeat_followup_share_the_pass_limit() {
 }
 
 #[test]
+fn a_habit_pause_is_reviewed_while_another_habit_is_still_running() {
+    let w = World::new();
+    w.habit("long");
+    let handle = w.scheduler().spawn();
+    assert!(w.model.sees("long started"));
+    std::fs::write(
+        w.root.join("habits/wait.md"),
+        "---\nstatus: paused\npause_reason: Run next.\npause_until: 2020-01-01T00:00:00Z\n---\nNever run the habit.\n",
+    ).unwrap();
+    let heard = w.model.sees("next ended");
+    w.model.let_go();
+    drop(handle);
+    assert!(heard, "{:?}", w.model.seen());
+    assert!(w.runs("wait").is_empty());
+}
+
+#[test]
 fn a_task_that_comes_due_during_a_long_turn_starts_beside_it() {
     let w = World::new();
     let handle = w.start_with_long_going(TICK);

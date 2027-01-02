@@ -810,6 +810,16 @@ impl Copies {
         for (name, result) in results {
             match result {
                 Ok(Ok(result))
+                    if input["status"] == "paused"
+                        && result["status"] == "paused"
+                        && result[crate::heart::schedule_tools::HABIT_STATUS_REVISION]
+                            != input[crate::heart::schedule_tools::HABIT_STATUS_REVISION] =>
+                {
+                    failures.push(format!(
+                        "{name} did not confirm this pause's reason and end"
+                    ));
+                }
+                Ok(Ok(result))
                     if result["status"]
                         .as_str()
                         .zip(input["status"].as_str())
