@@ -49,7 +49,10 @@ impl ProcInfo {
     /// `None` means the saved evidence cannot establish ownership, not that it changed.
     pub fn matches_start(&self, saved: u64, native: Option<u64>, mask: u64) -> Option<bool> {
         if let Some(native) = native {
-            return self.start_unix_us.map(|live| native == live);
+            return self
+                .start_unix_us
+                .filter(|live| *live != 0 && native != 0)
+                .map(|live| native == live);
         }
         // A legacy Mac hash lost its time zone and locale. Even equality can hide pid reuse.
         if cfg!(target_os = "macos") || saved == 0 || self.start_token == 0 {
@@ -104,33 +107,23 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
     let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
     let micros = u32::from_ne_bytes([i, j, k, l]);
     Ok(Some(ProcInfo {
-        start_token: seconds.checked_mul(1_000_000)
+        start_token: seconds
+            .checked_mul(1_000_000)
             .and_then(|s| s.checked_add(u64::from(micros)))
             .filter(|_| micros < 1_000_000)
             .ok_or(std::io::ErrorKind::InvalidData)?,
         zombie: info.zombie,
-        start_unix_us: seconds.checked_mul(1_000_000)
+        start_unix_us: seconds
+            .checked_mul(1_000_000)
             .and_then(|s| s.checked_add(u64::from(micros))),
     }))
 }
 
-/// `inspect` with a token that every process gets the same. On macOS the one from `inspect` also
-/// depends on the locale and time zone of whoever asks, and on Windows it says nothing.
+/// `inspect` with a native token on Windows too, where ordinary inspection says nothing.
 pub fn inspect_exactly(pid: u32) -> std::io::Result<Option<ProcInfo>> {
-    #[cfg(target_os = "macos")]
-    return Ok(kernel_info(pid)?.map(|info| {
-        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
-        let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
-        let micros = u32::from_ne_bytes([i, j, k, l]);
-        ProcInfo {
-            start_token: seconds.wrapping_mul(1_000_000).wrapping_add(micros.into()),
-            zombie: info.zombie,
-            start_unix_us: Some(seconds.wrapping_mul(1_000_000).wrapping_add(micros.into())),
-        }
-    }));
     #[cfg(windows)]
     return crate::inspect_job_process(pid);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(windows))]
     inspect(pid)
 }
 
@@ -273,20 +266,10 @@ fn last_mac_argument(bytes: &[u8]) -> Option<&[u8]> {
     last
 }
 
-/// [`inspect`], with a token that another process reads the same even in another time zone or
-/// locale. [`inspect`]'s own can't change, because older versions saved it.
+/// Native inspection shared by process-lock readers.
 #[cfg(target_os = "macos")]
 pub(crate) fn inspect_for_others(pid: u32) -> std::io::Result<Option<ProcInfo>> {
-    Ok(kernel_info(pid)?.map(|info| {
-        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
-        let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
-        let micros = u64::from(u32::from_ne_bytes([i, j, k, l]));
-        ProcInfo {
-            start_token: seconds.wrapping_mul(1_000_000).wrapping_add(micros),
-            zombie: info.zombie,
-            start_unix_us: Some(seconds.wrapping_mul(1_000_000).wrapping_add(micros)),
-        }
-    }))
+    inspect(pid)
 }
 
 #[cfg(not(target_os = "macos"))]

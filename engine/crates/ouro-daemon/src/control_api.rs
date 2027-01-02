@@ -324,7 +324,7 @@ impl Startup {
         let lock = Self::lock(root)?;
         let pid = std::process::id();
         let identity =
-            ouro_sandbox::inspect_process(pid).map(|info| info.map(|info| (pid, info.start_token)));
+            ouro_sandbox::inspect_exactly(pid).map(|info| info.map(|info| (pid, info.start_token)));
         Self::begin_identified(root, lock, identity)
     }
 
@@ -366,7 +366,7 @@ impl Startup {
         let bytes = std::fs::read(root.join(Self::OWNER)).ok()?;
         let StartupOwner(pid, started, phase) = serde_json::from_slice(&bytes).ok()?;
         // The lock alone answers when the process can't be looked at.
-        let runs = ouro_sandbox::inspect_process(pid).map_or(true, |found| {
+        let runs = ouro_sandbox::inspect_exactly(pid).map_or(true, |found| {
             found.is_some_and(|p| !p.zombie && p.start_token == started)
         });
         (runs && Self::held(root)).then_some((pid, phase))
@@ -399,7 +399,7 @@ impl Starter {
         if Startup::active(root).is_some_and(|(pid, _)| pid == self.pid) {
             return false;
         }
-        ouro_sandbox::inspect_process(self.pid).map_or(true, |found| {
+        ouro_sandbox::inspect_exactly(self.pid).map_or(true, |found| {
             found.is_none_or(|p| p.zombie || p.start_token != self.started)
         })
     }
@@ -4245,6 +4245,57 @@ mod tests {
             Startup::active(dir.path()).is_none(),
             "a reused pid is not the owner"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "process helper for process_identity_startup_survives_a_different_locale"]
+    fn process_identity_startup_owner() {
+        let root = std::env::current_dir().unwrap();
+        let _owner = Startup::begin(&root).unwrap();
+        fs::write(root.join("ready"), "").unwrap();
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "process helper for process_identity_startup_survives_a_different_locale"]
+    fn process_identity_startup_reader() {
+        let root = std::env::current_dir().unwrap();
+        assert!(Startup::in_progress(&root));
+        assert!(!Startup::starter(&root).unwrap().is_gone(&root));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_identity_startup_survives_a_different_locale() {
+        let root = tempfile::tempdir().unwrap();
+        let helper = |name: &str, zone: &str, locale: &str| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let module = module_path!().split_once("::").unwrap().1;
+            command
+                .args(["--ignored", "--exact", &format!("{module}::{name}")])
+                .current_dir(root.path())
+                .env("TZ", zone)
+                .env("LC_ALL", locale);
+            command
+        };
+        let mut owner = helper("process_identity_startup_owner", "UTC", "C")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        crate::patience::until("the startup owner writes its stamp", || {
+            root.path().join("ready").exists()
+        });
+        let read = helper(
+            "process_identity_startup_reader",
+            "Asia/Tokyo",
+            "en_US.UTF-8",
+        )
+        .status();
+        std::io::Write::write_all(&mut owner.stdin.take().unwrap(), b"\n").unwrap();
+        assert!(owner.wait().unwrap().success());
+        assert!(read.unwrap().success());
     }
 
     #[test]

@@ -12,10 +12,11 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
     BackendKind, CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox,
-    SandboxError, SandboxSpec, boot_session_id, booted_at, container_running, remove_container, job_argument_matches, kill_tree, open_plain, try_kill_tree,
+    SandboxError, SandboxSpec, boot_session_id, booted_at, container_running, job_argument_matches,
+    kill_tree, open_plain, remove_container, try_kill_tree,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -168,16 +169,6 @@ fn read_boot_id(dir: &Path) -> Option<String> {
     std::io::read_to_string(file.take(37)).ok()
 }
 
-/// Whether what a look at the job's pid found is the job; `None` when that can't be told.
-fn still_runs(job: &JobRecord, look: Look) -> Option<bool> {
-    match look.ok()? {
-        Some(found) if !found.zombie => {
-            (job.start_time_ns != 0).then(|| token(found.start_token) == job.start_time_ns)
-        }
-        _ => Some(false),
-    }
-}
-
 fn finish_waited(
     store: &ArcStore,
     dir: &Path,
@@ -194,6 +185,10 @@ fn finish_waited(
             .is_none_or(|c| container_running(c) == Some(false));
     let recorded = read_exit(dir, id);
     let code = recorded.or_else(|| status.and_then(ouro_sandbox::exit_code));
+    let finish = waited().as_ref().and_then(|jobs| jobs.get(id).cloned());
+    let _finishing = finish
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
     if completed
         && let Ok(Some(job)) = store.get_job(id)
         && job.status == JobStatus::Running
@@ -240,7 +235,7 @@ impl JobManager {
             return Some(same);
         }
         if !cfg!(target_os = "macos") {
-            return (job.start_time_ns == 0).then_some(true);
+            return None;
         }
         // A runtime's host pid/arguments need not identify the process inside its container.
         if !matches!(
@@ -316,7 +311,9 @@ impl JobManager {
             let runs = self.runs(&job, inspect(job.pid), ask);
             // A command can write the exit file too, so what is seen running isn't judged by it.
             // Read after the look: it may have ended, and said how, meanwhile.
-            if runs == Some(true) && let Some(boot) = &boot {
+            if runs == Some(true)
+                && let Some(boot) = &boot
+            {
                 let _ = write_boot_id(&self.dir.join(&job.job_id), boot);
             }
             if runs != Some(true) && !self.finalize(&job)? && runs == Some(false) {
@@ -481,7 +478,9 @@ impl JobManager {
         let container_running = self.container_running;
         std::thread::Builder::new()
             .spawn(move || {
-                let Ok((detached, _finish)) = starts.recv() else { return; };
+                let Ok((detached, _finish)) = starts.recv() else {
+                    return;
+                };
                 finish_waited(&store, &dir, &job_id, detached, container_running);
             })
             .map_err(|e| {
@@ -605,6 +604,7 @@ impl JobManager {
         // Keep a job of unknown identity during reconciliation, but never signal it by PID alone.
         if let Some(process) = &seen
             && !process.zombie
+            && container_of(&job).is_none()
             && self.identity(&job, process).is_none()
         {
             return Err(JobError::Unidentified(id.into()));
@@ -629,10 +629,9 @@ impl JobManager {
             {
                 remove_container(&container);
                 if (self.container_running)(&container) == Some(false) {
-                    let _ = self
-                        .store
-                        .set_job_status(id, job.generation, JobStatus::Killed, None);
-                    return self.recorded(id);
+                    self.store
+                        .set_job_status(id, job.generation, JobStatus::Killed, None)?;
+                    return Ok((self.recorded(id)?, true));
                 }
             }
             return Err(JobError::Unchecked(
@@ -856,13 +855,14 @@ mod tests {
                     }
                     .into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
             if let Some(code) = recorded {
                 std::fs::create_dir(dir.path().join("job-client")).unwrap();
                 std::fs::write(exit_file(dir.path(), "job-client"), code.to_string()).unwrap();
             }
-            waited().get_or_insert_default().insert("job-client".into());
+            wait_here("job-client");
             finish_waited(
                 &store,
                 dir.path(),
@@ -888,7 +888,7 @@ mod tests {
                 jobs.container_running = look;
                 assert!(jobs.reconcile_with(|_| Ok(None)).unwrap().is_empty());
                 assert!(matches!(
-                    jobs.kill_with("job-client", |_| Ok(None)),
+                    jobs.kill_with("job-client", |_| Ok(None), |_, _| panic!("unknown client")),
                     Err(JobError::Unchecked(..))
                 ));
                 assert_eq!(store.running_job_count().unwrap(), 1);
@@ -899,8 +899,11 @@ mod tests {
                         LOOKS.set(LOOKS.get() + 1);
                         Some(LOOKS.get() < 3)
                     };
-                    let killed = jobs.kill_with("job-client", |_| Ok(None)).unwrap();
+                    let (killed, changed) = jobs
+                        .kill_with("job-client", |_| Ok(None), |_, _| panic!("missing client"))
+                        .unwrap();
                     assert_eq!(killed.status, JobStatus::Killed);
+                    assert!(changed);
                 } else {
                     jobs.container_running = |_| Some(false);
                     let dead = jobs.reconcile_with(|_| Ok(None)).unwrap();
@@ -932,6 +935,7 @@ mod tests {
                     command: "synthetic".into(),
                     sandbox_profile: "none:test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
             let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
@@ -965,6 +969,7 @@ mod tests {
                 command: "synthetic".into(),
                 sandbox_profile: "container-docker:identity".into(),
                 log_path: "out.log".into(),
+                source: ouro_arc::Source::default(),
             })
             .unwrap();
         let mut jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
@@ -982,7 +987,7 @@ mod tests {
             JobStatus::Running
         );
         assert!(matches!(
-            jobs.kill_with("job-unknown", live),
+            jobs.kill_with("job-unknown", live, |_, _| panic!("unknown client")),
             Err(JobError::Unchecked(..))
         ));
         assert_eq!(store.running_job_count().unwrap(), 1);
@@ -1051,7 +1056,8 @@ mod tests {
         let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
         let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
         let own = std::process::id();
-        let started = token(inspect_process(own).unwrap().unwrap().start_token);
+        let process = inspect_process(own).unwrap().unwrap();
+        let started = token(process.start_token);
         let away = "00000000-0000-0000-0000-000000000000";
         for (id, start_time_ns) in [
             ("job-seen", started),
@@ -1066,6 +1072,7 @@ mod tests {
                     pid: own,
                     pgid: None,
                     start_time_ns,
+                    start_unix_us: process.start_unix_us.filter(|_| start_time_ns != 0),
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
@@ -1229,6 +1236,7 @@ mod tests {
                     command: "synthetic".into(),
                     sandbox_profile: "none:test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
             std::fs::create_dir(dir.path().join(id)).unwrap();
@@ -1262,6 +1270,7 @@ mod tests {
                     command: "synthetic".into(),
                     sandbox_profile: "container-docker:test".into(),
                     log_path: "out.log".into(),
+                    source: ouro_arc::Source::default(),
                 })
                 .unwrap();
         }
@@ -1288,7 +1297,7 @@ mod tests {
                     pid: 2_000_000_000,
                     pgid: None,
                     start_time_ns,
-                    start_unix_us: Some(start_time_ns),
+                    start_unix_us: (start_time_ns != 0).then_some(start_time_ns),
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
@@ -1482,6 +1491,7 @@ mod tests {
                 pid: 1,
                 pgid: None,
                 start_time_ns: 42,
+                start_unix_us: None,
                 command: "test".into(),
                 sandbox_profile: "test".into(),
                 log_path: log.to_string_lossy().into_owned(),

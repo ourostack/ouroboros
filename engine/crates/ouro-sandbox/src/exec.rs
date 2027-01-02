@@ -585,6 +585,7 @@ mod tests {
     use super::*;
     use ouro_core::Pause;
 
+    #[cfg(unix)]
     #[test]
     fn a_container_is_gone_only_when_its_runtime_says_so() {
         let ask = |script: &str, wait| {

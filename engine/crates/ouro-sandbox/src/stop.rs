@@ -1,8 +1,8 @@
 //! Stopping foreground commands when their owner ends, before another process resumes its turns.
 
 use crate::exec::{
-    container_removal, ContainerHandle, Launch, RUNTIME_WAIT, container_running_by, remove_container,
-    remove_container_by,
+    ContainerHandle, Launch, RUNTIME_WAIT, container_removal, container_running_by,
+    remove_container, remove_container_by,
 };
 use crate::procinfo;
 use crate::spec::SandboxError;
@@ -281,6 +281,7 @@ fn unix_us(at: std::time::SystemTime) -> Option<u64> {
 
 #[cfg(unix)]
 fn stop_noted(pid: u32) -> bool {
+    ask_to_end(&[pid]);
     procinfo::signal_group(pid, libc::SIGKILL).is_ok()
 }
 
@@ -356,26 +357,15 @@ fn stop_left_with(
             result.owners.push(owner.clone());
             continue;
         }
-        let pid = command["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-        let same = match pid.map(&inspect) {
-            _ if cfg!(windows) => Some(false),
-            Some(Ok(Some(process))) if !process.zombie => process
-                .matches_start(
-                    command["start"].as_u64().unwrap_or(0),
-                    command["start_us"].as_u64(),
-                    u64::MAX,
-                )
-                // An earlier version's record names no usable start on a Mac, but it was written
-                // as its command started.
-                .or_else(|| by_time(&process)),
-            Some(Ok(_)) => Some(false),
-            Some(Err(_)) | None => None,
+        let groups = if cfg!(windows) {
+            Ok(Vec::new())
+        } else {
+            groups_left(&command, written, &inspect)
         };
-        let mut ended = same == Some(false);
-        if let (Some(true), Some(pid)) = (same, pid) {
-            ended = kill(pid);
-            result.stopped += usize::from(ended);
-        }
+        let mut ended = groups
+            .as_ref()
+            .is_ok_and(|groups| groups.iter().all(|pid| kill(*pid)));
+        result.stopped += usize::from(ended && groups.is_ok_and(|groups| !groups.is_empty()));
         // After its client, which could still have started it.
         if !command["container"].is_null() {
             let runtime = serde_json::from_value(command["container"]["runtime"].clone());
@@ -395,6 +385,7 @@ fn stop_left_with(
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+    #[cfg(unix)]
     use std::cell::RefCell;
 
     #[cfg(unix)]
@@ -670,22 +661,30 @@ mod identity_tests {
 }
 
 /// The groups of a `command` that was written down which still hold a process written down there.
-fn groups_left(command: &Value) -> std::io::Result<Vec<u32>> {
+fn groups_left(
+    command: &Value,
+    written: Option<u64>,
+    inspect: impl Fn(u32) -> std::io::Result<Option<procinfo::ProcInfo>>,
+) -> std::io::Result<Vec<u32>> {
     let number = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
     let mut groups = Vec::new();
     for process in
         std::iter::once(command).chain(command["frozen"].as_array().into_iter().flatten())
     {
-        let Some(pid) = number(&process["pid"]) else {
+        let pid = number(&process["pid"]).ok_or(std::io::ErrorKind::InvalidData)?;
+        let group = number(&process["group"]).unwrap_or(pid);
+        let Some(found) = inspect(pid)?.filter(|p| !p.zombie) else {
             continue;
         };
-        let group = number(&process["group"]).unwrap_or(pid);
-        let found = procinfo::inspect(pid)?;
-        // One that has moved on says nothing about who has its old group's number now.
-        if found.is_some_and(|p| p.start_token != 0 && process["start"] == p.start_token)
-            && (group == pid || procinfo::is_in_group(pid, group))
-            && !groups.contains(&group)
-        {
+        let same = found
+            .matches_start(
+                process["start"].as_u64().unwrap_or(0),
+                process["start_us"].as_u64(),
+                u64::MAX,
+            )
+            .or_else(|| found.matches_written(written?))
+            .ok_or_else(|| std::io::Error::other("process ownership is unknown"))?;
+        if same && (group == pid || procinfo::is_in_group(pid, group)) && !groups.contains(&group) {
             groups.push(group);
         }
     }
@@ -846,8 +845,11 @@ impl Foreground {
         let noted = noted.and_then(|text| serde_json::from_str::<Value>(&text).ok());
         let Some(mut noted) = noted else { return };
         let processes = processes.iter().filter_map(|[pid, group]| {
-            let start = procinfo::inspect(*pid).ok()??.start_token;
-            Some(json!({"pid": pid, "group": group, "start": start}))
+            let process = procinfo::inspect(*pid).ok()??;
+            Some(json!({
+                "pid": pid, "group": group, "start": process.saved_token(),
+                "start_us": process.start_unix_us,
+            }))
         });
         noted["frozen"] = processes.collect();
         // Never half written, which would lose the command itself too.
@@ -1212,7 +1214,7 @@ mod tests {
         let survived = procinfo::is_alive(pid);
         procinfo::kill_group(pid);
         assert!(stood_still, "it ran on while it was frozen");
-        assert_eq!(stopped, 1);
+        assert_eq!(stopped.stopped, 1);
         assert!(!survived);
     }
 
