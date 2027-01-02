@@ -227,6 +227,12 @@ struct Note {
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
+    /// The repositories of the desks that Desk's work starter serves there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    serves: Vec<String>,
+    /// The cards something there is on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    on_cards: Vec<String>,
     /// `turns` has every turn that came in since then.
     #[serde(default)]
     turns_since_ms: u64,
@@ -457,6 +463,10 @@ pub struct Here {
     pub running_habits: Vec<String>,
     /// Chats with an approval open.
     pub asking: Vec<String>,
+    /// The repositories of the desks that Desk's work starter serves here.
+    pub serves: Vec<String>,
+    /// The cards something here is on.
+    pub on_cards: Vec<String>,
     /// What this copy says about Teams.
     pub teams: Option<Word>,
     /// Where people reach the agent's iMessage account, from its connected sense.
@@ -516,6 +526,8 @@ impl Here {
             others: daemon.steering.progress(),
             running_habits: daemon.running_habits(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
+            serves: daemon.desks_served_here(),
+            on_cards: lock(&daemon.on_cards).clone(),
             teams: None,
             addresses: host
                 .filter(|h| h.is_connected("imessage"))
@@ -1829,7 +1841,8 @@ impl Copies {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
                 let ran = t.last_run_ms.or(t.created_at_ms).unwrap_or_default();
                 matches!(t.status.as_str(), "active" | "running")
-                    || crate::heart::untold::is_turn(&t.id) && now.saturating_sub(ran) < FORGOTTEN
+                    || (crate::heart::untold::is_turn(&t.id) || crate::heart::left::is_turn(&t.id))
+                        && now.saturating_sub(ran) < FORGOTTEN
                     || pauses.contains(habit_pause::pause_id(&t.id))
                     || t.status != "interrupted"
                         && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))
@@ -1851,6 +1864,8 @@ impl Copies {
             senses: here.senses,
             without,
             asking: here.asking,
+            serves: here.serves,
+            on_cards: here.on_cards,
             turns,
             running_habits: Some(here.running_habits),
             conversation: None,
@@ -2588,6 +2603,26 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
+    /// The repositories of the desks that Desk's work starter serves where the other copies run.
+    /// It goes on while the daemon there stops or restarts, so only one not heard of for long is
+    /// left out, unless `ever`.
+    pub(super) fn desks_served(&self, ever: bool) -> Vec<String> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let heard = state.peers.values();
+        let heard =
+            heard.filter(|p| ever || now.saturating_sub(p.moved_ms) < super::left::STARTER_MS);
+        heard.flat_map(|p| p.note.serves.iter().cloned()).collect()
+    }
+
+    /// The cards something is on where the other copies run.
+    pub(crate) fn on_cards(&self) -> Vec<String> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let up = state.peers.values().filter(|p| p.alive(now));
+        up.flat_map(|p| p.note.on_cards.iter().cloned()).collect()
+    }
+
     /// Whether this copy read the others' notes lately and knows what they are doing.
     pub fn observing(&self) -> bool {
         let now = self.clock.now_ms();
@@ -3305,6 +3340,8 @@ pub fn say_stopped_from(
         senses: last.senses,
         teams: last.teams,
         asking: last.asking,
+        serves: last.serves,
+        on_cards: last.on_cards,
         addresses: last.addresses,
         shown: last.shown,
         answers: last.answers,

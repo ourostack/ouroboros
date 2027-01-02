@@ -26,10 +26,10 @@ pub(super) fn is_turn(id: &str) -> bool {
 }
 
 pub(super) struct Step {
-    name: String,
-    depends_on: Vec<String>,
-    state: String,
-    evidence: String,
+    pub(super) name: String,
+    pub(super) depends_on: Vec<String>,
+    pub(super) state: String,
+    pub(super) evidence: String,
 }
 
 impl Step {
@@ -90,7 +90,7 @@ fn work_is_done(step: &Step, all: &[Step]) -> bool {
     }
 }
 
-fn time(text: &str) -> Option<u64> {
+pub(super) fn time(text: &str) -> Option<u64> {
     let text = text.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     parse_iso8601_utc_ms(text)
         .or_else(|_| parse_iso8601_utc_ms(&format!("{text}T00:00Z")))
@@ -99,7 +99,7 @@ fn time(text: &str) -> Option<u64> {
 
 /// The last date the step says it waits for, past or not: right after `Look again by:`, or in a
 /// sentence that begins with `Waits for`.
-fn waits_until(evidence: &str) -> Option<u64> {
+pub(super) fn waits_until(evidence: &str) -> Option<u64> {
     let text = evidence.to_lowercase();
     let after = |mark| text.split(mark).skip(1);
     let looks = after("look again by:").filter_map(|t| t.split_whitespace().next());

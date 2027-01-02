@@ -1831,12 +1831,19 @@ impl BackgroundScheduler {
         let looked = self.untold_at_ms.load(Ordering::SeqCst);
         if looked == 0 {
             self.untold_at_ms.store(now_ms.max(1), Ordering::SeqCst);
+            // A copy that has been up for long may be about to take up one of these.
+            if let Err(e) = self.daemon.tell_copies_what_is_on(arc, now_ms) {
+                report.errors.push(e.to_string());
+            }
         } else if now_ms.saturating_sub(looked) >= super::untold::LOOK_EVERY_MS {
             self.untold_at_ms.store(now_ms, Ordering::SeqCst);
             if let Err(e) = self.daemon.tell_of_finished_cards(arc, now_ms) {
                 report.errors.push(e.to_string());
             }
             if let Err(e) = self.daemon.keep_checking_cards(arc, now_ms) {
+                report.errors.push(e.to_string());
+            }
+            if let Err(e) = self.daemon.go_on_with_left_steps(arc, now_ms) {
                 report.errors.push(e.to_string());
             }
         }
@@ -2651,24 +2658,28 @@ impl BackgroundScheduler {
         let failed_or_early = task_outcome == "failed" || stopped_early(&task_outcome);
         let told_elsewhere =
             hand_off::goes_on_board(arc, id) || claimed.task.peer_warnings.is_some() || unanswered;
-        let lost =
-            if !claimed.task.one_shot || job.is_some() || fresh_look::is_look(id) || scan_has_it {
-                None
-            } else if let Some(tells_of) = id.strip_prefix(LOST) {
-                // A model wouldn't read what was lost, so the agent hears of it without its words.
-                (refused && !told_elsewhere && !tells_of.starts_with(REFUSED))
-                    .then_some(Lost::Refused)
-            } else if tells_of_lost(id) {
-                None
-            } else if task_outcome == GIVEN_UP || (cut_off && (failed_or_early || unsent)) {
-                Some(Lost::CutOff)
-            } else if told_elsewhere {
-                None
-            } else if refused {
-                Some(Lost::Refused)
-            } else {
-                (failed_or_early || unsent).then_some(Lost::Failed)
-            };
+        let lost = if !claimed.task.one_shot
+                || job.is_some()
+                || fresh_look::is_look(id)
+                || scan_has_it
+                // The next look at the cards tries again, and counts how often.
+                || super::left::is_turn(id)
+        {
+            None
+        } else if let Some(tells_of) = id.strip_prefix(LOST) {
+            // A model wouldn't read what was lost, so the agent hears of it without its words.
+            (refused && !told_elsewhere && !tells_of.starts_with(REFUSED)).then_some(Lost::Refused)
+        } else if tells_of_lost(id) {
+            None
+        } else if task_outcome == GIVEN_UP || (cut_off && (failed_or_early || unsent)) {
+            Some(Lost::CutOff)
+        } else if told_elsewhere {
+            None
+        } else if refused {
+            Some(Lost::Refused)
+        } else {
+            (failed_or_early || unsent).then_some(Lost::Failed)
+        };
         let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let refusal = (outcome_str == "refused").then(|| hand_off::Refusal {
             model: (self.daemon.live_lanes().agent.lane(req.lane).model.clone())
@@ -2842,7 +2853,9 @@ impl BackgroundScheduler {
                 // waits out a model that can't answer: its line reaches no one else.
                 let given_up = task_outcome == GIVEN_UP && job.is_none() && !scan_has_it;
                 let failed_once = task_outcome == "failed" && !no_result;
-                let again = (claimed.task.one_shot && (given_up || failed_once))
+                // The next look at the cards starts another of these, and counts it.
+                let here = claimed.task.one_shot && !super::left::is_turn(&claimed.task.id);
+                let again = (here && (given_up || failed_once))
                     .then(|| backoff(&task_outcome))
                     .flatten();
                 let again = out_wait_ms

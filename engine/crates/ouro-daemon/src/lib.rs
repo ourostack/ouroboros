@@ -1549,6 +1549,12 @@ pub struct Daemon {
     workspace_root: PathBuf,
     /// The home folder whose copy of Desk this daemon uses ([`Self::with_desk`]).
     desk_home: Option<PathBuf>,
+    /// Where Desk's work starter keeps what it knows, if one runs on this machine.
+    work_home: Option<PathBuf>,
+    /// The desks that a starter served lately, as of the last look at the cards' steps.
+    starters: Mutex<heart::Starters>,
+    /// The cards something here was on at that look, for the agent's other copies.
+    on_cards: Mutex<Vec<String>>,
     /// Downloads plugins; tests put their own here. A download that runs holds a second count.
     plugin_fetcher: PluginFetcher,
     /// [`STATIC_INSTRUCTIONS`], [`PSYCHE`], and how to use Desk when the agent has its tools.
@@ -3351,6 +3357,9 @@ impl Daemon {
             versions: Arc::new(BundleVersion::new(bundle, extensions)),
             workspace_root,
             desk_home: None,
+            work_home: heart::work_home(),
+            starters: Mutex::default(),
+            on_cards: Mutex::default(),
             plugin_fetcher: Arc::new(hands::desk::fetch_plugins),
             instructions: hands::desk::instructions(&[]),
             clock,
@@ -3530,6 +3539,12 @@ impl Daemon {
     /// Reads the Messages of the person whose home folder this is, wherever it runs.
     pub fn with_messages_home(mut self, home: &Path) -> Self {
         self.messages_home = Some(home.into());
+        self
+    }
+
+    /// Looks for Desk's work starter in `home` rather than where this user's keeps its state.
+    pub fn with_work_home(mut self, home: &Path) -> Self {
+        self.work_home = Some(home.into());
         self
     }
 

@@ -464,7 +464,12 @@ impl World {
             .unwrap()
             .with_clock(clock.clone())
             .with_machine(id)
-            .with_messages_home(&self.home(machine));
+            .with_messages_home(&self.home(machine))
+            .with_work_home(
+                &self
+                    .home(machine)
+                    .join(".local/state/ouroboros-skills/desk/work"),
+            );
         if let Some(limit) = self.mcp_limit {
             daemon = daemon.with_tools(Box::new(slow_mcp(&root, limit)));
         }
@@ -3061,6 +3066,96 @@ fn a_copy_that_was_away_counts_the_turns_a_finished_card_had() {
         let turns = turns_to_tell(&[&a, &b]);
         assert_eq!(turns.len(), 2, "{turns:?}");
     }
+}
+
+/// Puts a card on the copy's desk with a step whose helper stopped, and a turn that ends there.
+fn leave_step(copy: &Copy) {
+    let card = copy.daemon.bundle().root().join("desk/trips/boat/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = "---\nstatus: processing\nupdated: '2026-01-02T08:00:00Z'\n---\n## Steps\n\n\
+         | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+         | book | — | — | in progress | |\n";
+    std::fs::write(card, text).unwrap();
+    let store = copy.daemon.arc_store().unwrap();
+    assert!(copy.model.trace_turns.set(store).is_ok());
+}
+
+fn turns_for_left_steps(copies: &[&Copy]) -> usize {
+    let asked = copies.iter().flat_map(|copy| {
+        let asked = copy.model.asked.lock().unwrap();
+        let keys = asked.iter().filter_map(|call| call.turn.clone());
+        keys.map(|(key, _)| key).collect::<Vec<_>>()
+    });
+    asked
+        .filter(|key| key.starts_with("scheduled:left-"))
+        .count()
+}
+
+#[test]
+fn a_step_nobody_is_on_starts_one_turn_on_one_copy() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    leave_step(&a);
+    leave_step(&b);
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!(turns_for_left_steps(&[&a, &b]), 1);
+}
+
+/// What a handed-off job waits for isn't copied to the other machines.
+#[cfg(unix)]
+#[test]
+fn a_step_that_a_job_on_another_copy_has_starts_no_turn() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let job = json!({"title": "Boat", "job": "Book it.", "done_when": "It is booked."});
+    let made = tool_on(&a, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let (name, words) = ("look".to_string(), "Look at trips/boat.".to_string());
+    let due = T0 + 90 * MINUTE;
+    let mut task = (a.store).wake_task(name.clone(), name, words, "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    a.store.create_scheduled_task(&task).unwrap();
+    leave_step(&a);
+    w.pass(6 * MINUTE, &[&a, &b]);
+    leave_step(&b);
+    w.pass(40 * MINUTE, &[&a, &b]);
+    assert!(b.store.get_scheduled_task("look").unwrap().is_none());
+    assert_eq!(turns_for_left_steps(&[&a, &b]), 0);
+}
+
+#[test]
+fn a_copy_leaves_alone_the_desk_that_a_starter_serves_on_another_machine() {
+    let w = World::new();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut git = std::process::Command::new("git");
+        assert!(
+            git.arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let work = w
+        .home("mini")
+        .join(".local/state/ouroboros-skills/desk/work");
+    let url = "https://github.com/nora/desk.git";
+    for dir in [
+        work.join("desk-0a1b"),
+        w.root("mini").join("desk"),
+        w.root("studio").join("desk"),
+    ] {
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "remote.origin.url", url]);
+    }
+    std::fs::write(work.join("serve.json"), "{}").unwrap();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    leave_step(&a);
+    leave_step(&b);
+    w.pass(3 * 60 * MINUTE, &[&a, &b]);
+    assert_eq!(turns_for_left_steps(&[&a, &b]), 0);
 }
 
 fn put_checked_card(copy: &Copy, updated: &str, section: &str) {
