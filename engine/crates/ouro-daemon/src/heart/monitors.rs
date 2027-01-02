@@ -2159,11 +2159,13 @@ mod turn_tests {
     fn scheduled_retries_keep_earlier_jobs_without_an_abandoned_turn_holding_them() {
         let (_dir, arc) = job_with_news();
         let redactor = SecretRedactor::new();
-        let mut task = arc.get_scheduled_task("watch").unwrap().unwrap().body;
+        let record = arc.get_scheduled_task("watch").unwrap().unwrap();
+        let mut task = record.body;
         task.created_by_session = Some("scheduled:work".into());
-        arc.put_record(
+        arc.cas_update(
             KIND_SCHEDULED_TASKS,
             "watch",
+            record.generation,
             &serde_json::to_value(task).unwrap(),
         )
         .unwrap();

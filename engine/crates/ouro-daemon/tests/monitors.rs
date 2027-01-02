@@ -3406,9 +3406,14 @@ fn an_abandoned_reply_still_in_a_model_call_does_not_hold_its_jobs_news() {
         );
         let tick = w.scheduler.tick();
         overlap.let_older_finish.store(true, Ordering::SeqCst);
+        assert!(tick.errors.is_empty(), "{tick:?}");
         assert_eq!(tick.tasks_ran, ["abandoned"]);
         let _ = older.join().unwrap();
     });
+    assert_eq!(w.status("abandoned"), "completed");
+    let settled = w.scheduler.tick();
+    assert!(settled.errors.is_empty(), "{settled:?}");
+    assert!(settled.tasks_ran.is_empty(), "{settled:?}");
     assert!(w.record("abandoned").done);
     assert!(
         w.model
@@ -3416,7 +3421,6 @@ fn an_abandoned_reply_still_in_a_model_call_does_not_hold_its_jobs_news() {
             .iter()
             .any(|prompt| prompt.contains("news-abandoned"))
     );
-    assert!(w.scheduler.tick().tasks_ran.is_empty());
 }
 
 #[test]
