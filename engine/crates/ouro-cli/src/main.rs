@@ -14,6 +14,8 @@ fn main() {
         return;
     }
     ouro_core::panics::end_process_on_panic();
+    #[cfg(target_os = "linux")]
+    ouro_cli::begin_again_with_git();
     if let Err(error) = ouro_cli::track_installation() {
         eprintln!("{error}");
         std::process::exit(1);

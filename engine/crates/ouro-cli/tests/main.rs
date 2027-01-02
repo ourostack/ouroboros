@@ -23,6 +23,8 @@ mod doctor_fleet;
 mod doctor_self_healing;
 #[cfg(unix)]
 mod ends_on_panic;
+#[cfg(target_os = "linux")]
+mod git_cli;
 mod hatch;
 mod mcp_cli;
 mod memory_cli;
@@ -42,3 +44,5 @@ mod up_with_a_locked_database;
 mod windows_daemon_record;
 #[cfg(windows)]
 mod windows_down;
+#[cfg(target_os = "linux")]
+mod zz_probe;

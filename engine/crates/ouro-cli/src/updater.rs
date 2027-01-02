@@ -1237,7 +1237,7 @@ fn tar_executable() -> PathBuf {
     }
 }
 
-fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<(), String> {
+pub(crate) fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<(), String> {
     let tar = tar_executable();
     let list_out = Command::new(&tar)
         .arg("-tzf")
