@@ -15,6 +15,7 @@ mod people;
 mod put_in_chat;
 mod ready_early;
 mod relay;
+mod repeats;
 mod reply_context;
 mod second_look;
 mod side;
