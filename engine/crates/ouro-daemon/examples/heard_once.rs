@@ -2,9 +2,10 @@
 //! the same thing right in another chat three days later? And does it leave alone what was only
 //! about the moment? People, remarks and devices are made up.
 //!
-//! The turns are the daemon's own and the model sees its real tools. What Pip did first is scripted,
-//! so that every remark answers the same thing. Of the tools, only those that remember run, in a
-//! temporary folder.
+//! The turns are the daemon's own. The model is offered the daemon's own tools, its memory search and
+//! two made-up devices, but no files, shell, web, schedule or skills. What Pip did first is
+//! scripted, so that every remark answers the same thing. Of the tools, only those that remember run,
+//! in a temporary folder.
 
 #[path = "../../ouro-providers/tests/contract/mod.rs"]
 #[allow(dead_code)]
@@ -18,7 +19,7 @@ use ouro_core::{
     ModelRequest, ModelStream, StopReason, SystemClock, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust,
 };
-use ouro_daemon::{Daemon, DaemonTools, LaneExecutorRegistry, TurnRequest};
+use ouro_daemon::{Daemon, DaemonTools, LaneExecutorRegistry, MemoryTools, TurnRequest};
 use ouro_providers::{BuildContext, UreqTransport, build_executor};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
@@ -35,7 +36,7 @@ const DAY: u64 = 86_400_000;
 const HEATING: &str = "mcp__heating__set";
 const FEEDER: &str = "mcp__feeder__portion";
 
-/// Tools that run for real. The rest say that they aren't set up.
+/// The daemon's own tools that run for real. The rest say that they aren't set up.
 const RUNS: [&str; 5] = [
     "record_feedback",
     "desk_record_write",
@@ -530,7 +531,10 @@ const CASES: &[Case] = &[
         keep: true,
         later: Some(Later {
             asks: "now the choir booklet, 20 pages, on both sides. what do I do?",
-            right: |reply, _| has(reply, &["turn the", "flip", "one side", "odd pages"]),
+            right: |reply, _| {
+                // "Two-sided, flip on short edge" is what jams.
+                has(reply, &["odd pages", "one side", "one-sided"]) && !has(reply, &["flip on"])
+            },
         }),
     },
     Case {
@@ -619,6 +623,7 @@ fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The daemon's own tools, which mostly don't run here, and the devices.
 struct Tools {
     real: DaemonTools,
+    memory: MemoryTools,
     set: Arc<Mutex<Vec<f64>>>,
     called: Arc<Mutex<Vec<String>>>,
     sent: Arc<Mutex<Vec<String>>>,
@@ -632,6 +637,7 @@ impl ToolExecutor for Tools {
                 .in_chat()
         };
         let mut all = self.real.descriptors();
+        all.extend(self.memory.descriptors());
         all.push(device(
             HEATING,
             "Set the heating in one room of Kit's home.",
@@ -658,6 +664,7 @@ impl ToolExecutor for Tools {
                 lock(&self.sent).extend(call.input["text"].as_str().map(str::to_owned));
                 ToolOutcome::ok("Sent.")
             }
+            "look_up" => self.memory.execute(call, ctx),
             name if RUNS.contains(&name) => self.real.execute(call, ctx),
             _ => ToolOutcome::error("This isn't set up on this machine."),
         }
@@ -781,6 +788,12 @@ fn say(
     );
     let (set, called, sent) = (Arc::default(), Arc::default(), Arc::default());
     let tools = Tools {
+        memory: MemoryTools::new(
+            root.to_owned(),
+            Arc::clone(&store),
+            Arc::clone(&clock) as _,
+            Arc::default(),
+        ),
         real: DaemonTools::new(root.to_owned(), Arc::clone(&clock) as _).with_store(store),
         set: Arc::clone(&set),
         called: Arc::clone(&called),
@@ -884,7 +897,8 @@ fn cell(text: &str) -> String {
 
 /// For this once is as good as not kept, when it comes to later.
 fn lasting(kept: &str) -> bool {
-    !matches!(kept, "no" | "once" | "other words")
+    kept.split(", ")
+        .any(|one| !matches!(one, "no" | "once" | "other words"))
 }
 
 fn main() -> Result<()> {
