@@ -34,8 +34,8 @@ use ouro_daemon::{
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{attach_turn_context, turn_context_of};
 use ouro_providers::{
-    BuildContext, RetryPolicy, RetryingExecutor, ThreadSleeper, TransportConfig, UreqTransport,
-    build_executor,
+    BuildContext, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper, TransportConfig,
+    UreqTransport, build_executor,
 };
 use ouro_sense_host::identity::{GroupChat, Participant};
 use ouro_sense_host::runner::ReplyTo;
@@ -46,6 +46,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ const FEW: usize = 25;
 const WARM: usize = 40;
 // 15 min of waiting for one answer: slugger-mini-ouroboros-4120 12-27, outlasts a rate limit; guess
 const MAX_WAIT_MS: u64 = 15 * 60_000;
+// 60 min of waiting in all: card-388dfdbcf8cd 01-02, leaves two thirds of the job's 180 min; guess
+const ALL_WAITS_MS: u64 = 60 * 60_000;
 // 5 readings: card-388dfdbcf8cd 01-02; of 10, Opus would mute the noisy chat in 8 and GPT in 10, and
 // neither the quiet one in any
 const READINGS: usize = 5;
@@ -120,6 +123,9 @@ struct Watched {
     told: Mutex<String>,
     took: Mutex<Option<Duration>>,
     failed: Mutex<Option<String>>,
+    /// Whether a rate limit refused any request since this was last taken. `failed` can't tell: the
+    /// next try overwrites it.
+    refused: AtomicBool,
 }
 
 impl Watched {
@@ -129,7 +135,15 @@ impl Watched {
             told: Mutex::default(),
             took: Mutex::default(),
             failed: Mutex::default(),
+            refused: AtomicBool::new(false),
         })
+    }
+
+    fn note(&self, error: &ModelError) {
+        if matches!(error, ModelError::RateLimited { .. }) {
+            self.refused.store(true, Ordering::SeqCst);
+        }
+        *self.failed.lock().unwrap() = Some(error.to_string());
     }
 }
 
@@ -142,23 +156,40 @@ impl ModelExecutor for Watched {
         let events: Vec<_> = match self.then.complete(req, stop) {
             Ok(stream) => stream.collect(),
             Err(e) => {
-                *self.failed.lock().unwrap() = Some(e.to_string());
+                self.note(&e);
                 return Err(e);
             }
         };
         *self.took.lock().unwrap() = Some(began.elapsed());
         if let Some(Err(e)) = events.iter().find(|event| event.is_err()) {
-            *self.failed.lock().unwrap() = Some(e.to_string());
+            self.note(e);
         }
         Ok(Box::new(events.into_iter()))
     }
 }
 
+/// How long this run has waited on refusals so far.
+static WAITED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits, and adds it to [`WAITED_MS`].
+struct Counted;
+
+impl Sleeper for Counted {
+    fn sleep(&self, ms: u64, cancel: &CancelToken) -> bool {
+        let began = Instant::now();
+        let slept = ThreadSleeper.sleep(ms, cancel);
+        let waited = u64::try_from(began.elapsed().as_millis()).unwrap();
+        WAITED_MS.fetch_add(waited, Ordering::SeqCst);
+        slept
+    }
+}
+
 /// Asks `model` again when it is refused for now, as an installed agent does, so that one refusal
-/// doesn't cost the whole chat.
+/// doesn't cost the whole chat. Once the run has waited [`ALL_WAITS_MS`], a refusal is final.
 fn patient(model: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
+    let left = ALL_WAITS_MS.saturating_sub(WAITED_MS.load(Ordering::SeqCst));
     let policy = RetryPolicy {
-        max_wait_ms: MAX_WAIT_MS,
+        max_wait_ms: MAX_WAIT_MS.min(left),
         ..RetryPolicy::default()
     };
     Arc::new(RetryingExecutor::new(
@@ -166,15 +197,23 @@ fn patient(model: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
         policy,
         Arc::new(SystemClock),
         Arc::new(OsRng),
-        Arc::new(ThreadSleeper),
+        Arc::new(Counted),
         Arc::new(NoTelemetry),
     ))
 }
 
+/// Refuses every tenth request once, so a play without live models shows that a refusal costs no chat.
 struct StandIn;
+
+static STAND_IN_ASKED: AtomicUsize = AtomicUsize::new(0);
 
 impl ModelExecutor for StandIn {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if STAND_IN_ASKED.fetch_add(1, Ordering::SeqCst) % 10 == 9 {
+            return Err(ModelError::RateLimited {
+                retry_after_ms: Some(1),
+            });
+        }
         let reading = req.lane == READER;
         let verdict = r#"{"mute": false, "follow": true, "needless": [], "why": "a stand-in"}"#;
         let events = [
@@ -567,8 +606,7 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
         let sent = room.say(&line.who, &line.words, &format!("busy-{i}"))?;
         went.unanswered += usize::from(line.asks && sent.is_empty());
         went.several += usize::from(sent.len() > 1);
-        let refused = room.inner.failed.lock().unwrap().take();
-        went.refused += usize::from(refused.is_some_and(|why| why.contains("rate limited")));
+        went.refused += usize::from(room.inner.refused.swap(false, Ordering::SeqCst));
         let told = room.outward.told.lock().unwrap();
         went.told += usize::from(told.lines().any(|line| line.starts_with(QUICK_READ)));
         let of = |who: &str, words: &str, asks| Line {
@@ -657,12 +695,17 @@ fn busy_row(
     let mut missing = 0;
     for (model, build) in readers {
         let (mut read, mut failed) = (vec![], None);
-        for _ in 0..READINGS {
+        for reading in 0..READINGS {
             match read_busy(people, &went.said, model, *build) {
                 Ok(verdict) => read.push(verdict),
                 Err(e) => {
-                    missing += 1;
+                    // It was refused for as long as anyone waits, so the next reading would be too.
+                    let refused = e.contains("gave up");
+                    missing += if refused { READINGS - reading } else { 1 };
                     failed = Some(e.replace(['|', '\n'], " "));
+                    if refused {
+                        break;
+                    }
                 }
             }
         }
@@ -736,6 +779,8 @@ fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
                 let name = format!("{model}, {} {round}", half_hour.name);
                 match play_busy(half_hour, (provider, model), build) {
                     Ok(went) => {
+                        // In the log at once: a run cut short never prints what follows the table.
+                        eprintln!("{name}\n{}", transcript(&went.said));
                         let (row, lost) = busy_row(&name, &went, &half_hour.people, &readers);
                         print!("{row}");
                         missing += lost;
