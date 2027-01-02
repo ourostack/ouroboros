@@ -1,19 +1,23 @@
 //! What the agent's work costs: by job, account and model, never zero for a price nobody knows,
 //! and told when a job suddenly costs far more than it usually does.
 
-use ouro_arc::{InboundEvent, TurnStatus, parse_iso8601_utc_ms};
+use ouro_arc::parse_iso8601_utc_ms;
+#[cfg(unix)]
+use ouro_arc::{InboundEvent, TurnStatus};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, Usage,
 };
-use ouro_daemon::{
-    ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, run_habit_now_on_daemon,
-};
+#[cfg(unix)]
+use ouro_daemon::{ControlConfig, ControlServer};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, run_habit_now_on_daemon};
 use ouro_sense_host::identity::{GroupChat, Participant};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 
 const MINUTE: u64 = 60_000;
 const DAY: u64 = 24 * 60 * MINUTE;
@@ -474,6 +478,7 @@ fn a_long_turn_that_gets_somewhere_hears_once_what_it_has_used() {
     once(&child);
 }
 
+#[cfg(unix)]
 /// A [`Busy`] whose second call in each daemon stays open until that daemon is being replaced.
 struct Updated {
     busy: Arc<Busy>,
@@ -481,6 +486,7 @@ struct Updated {
     replaced: Mutex<mpsc::Receiver<()>>,
 }
 
+#[cfg(unix)]
 impl ModelExecutor for Updated {
     fn complete(
         &self,
@@ -498,12 +504,17 @@ impl ModelExecutor for Updated {
     }
 }
 
+/// Only there does a daemon let its turns go for an update.
+#[cfg(unix)]
 #[test]
 fn a_long_turn_that_was_restarted_hears_what_it_has_used_since_it_began() {
     let w = world();
     let root = w.daemon.bundle().root().to_path_buf();
-    // A server would run it beside the turn.
+    // A server runs due habits beside the turn, and both would ask the same model.
     std::fs::remove_file(root.join("habits/tidy.md")).unwrap();
+    let paused = "---\ncadence: 30m\nstatus: paused\npause_reason: Testing one turn alone\n\
+                  pause_until: permanent\n---\nBeat.\n";
+    std::fs::write(root.join("habits/heartbeat.md"), paused).unwrap();
     let store = w.daemon.arc_store().unwrap();
     let open = || {
         let daemon = Daemon::open(&root).unwrap().with_clock(w.clock.clone());
