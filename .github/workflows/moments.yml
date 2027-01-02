@@ -30,6 +30,9 @@ on:
       model:
         description: "planted-words: only models with this in their name"
         default: ""
+      only:
+        description: "tool-gap: play one place, such as: in the chat (empty plays all four)"
+        default: ""
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -301,7 +304,8 @@ jobs:
     name: tool_gap, ${{ matrix.version }}
     if: github.event_name == 'pull_request' || inputs.play == 'moments' || inputs.play == 'tool-gap'
     runs-on: ubuntu-latest
-    # #5227, 2026-12-31: cold build and 120 live turns per round, including two habit occurrences;
+    # #5227, 2026-12-31: cold build and 120 live turns per round, including two habit occurrences
+    # (135 since #4103 added a moment);
     # 90 minutes is a guess, not measured.
     timeout-minutes: 90
     strategy:
@@ -311,14 +315,15 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          # Both have #5225 and #5264; only the habit/task brief differs.
-          - { version: before-habit-brief, ref: 580be5626556f372119bca988a2f86db5eb0dadb }
+          # Both have the second look (#4111); only the later one's offers a report (#4103).
+          - { version: before-look-offers, ref: ab11b20186845c8dcd6b64abf39435d68d8de3c9 }
           - { version: now }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
       ROUNDS: ${{ inputs.rounds }}
       LABEL: ${{ matrix.version }}
+      ONLY: ${{ inputs.only }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
@@ -350,7 +355,7 @@ jobs:
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
-          subject/engine/target/debug/examples/tool_gap --label "$LABEL" --insists 1 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+          subject/engine/target/debug/examples/tool_gap --label "$LABEL" --insists 1 ${ONLY:+--only "$ONLY"} --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
 
   feedback:
     if: github.event_name == 'pull_request' || inputs.play == 'feedback'

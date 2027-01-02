@@ -419,21 +419,76 @@ pub(crate) fn recorded_trust(history: &[Message]) -> Option<Trust> {
     turns.filter_map(trust_of).chain(notes.flatten()).max()
 }
 
-/// What the person wrote in `history` since the agent last looked at it again
-/// ([`ouro_core::waiting::look_again`]), or from the turn `after` on when it never has: each message
-/// on one line, whole, in order.
-pub(crate) fn their_words(history: &[Message], after: &str) -> Vec<String> {
+/// Where what came after the agent's last look starts, as a message of `history` and a block in it,
+/// or the opening of the turn `after` when it never looked.
+fn since_last_look(history: &[Message], after: &str) -> Option<(usize, usize)> {
     let looks = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if is_look(text));
     let looked = history
         .iter()
         .enumerate()
         .rev()
         .find_map(|(at, m)| Some((at, m.content.iter().rposition(looks)? + 1)));
-    let opened = || {
+    looked.or_else(|| {
         let at = history.iter().position(|m| turn_key(m) == Some(after));
         at.map(|at| (at, 0))
-    };
-    let Some((start, seen)) = looked.or_else(opened) else {
+    })
+}
+
+/// Whether the agent used a tool since its last look, or from the turn `after` on, and reported
+/// nothing with `report_friction`: then the tools whose calls failed, with how often when that was
+/// more than once.
+pub(crate) fn unreported(history: &[Message], after: &str) -> Option<Vec<String>> {
+    let (start, _) = since_last_look(history, after)?;
+    let mut calls = Vec::new();
+    for message in history[start..].iter().filter(|m| !m.proactive_outbound) {
+        for (id, name, input) in message.tool_uses() {
+            calls.push((id, name, input, false));
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: true,
+                ..
+            } = block
+                // A later turn may use an id again.
+                && let Some(call) = calls.iter_mut().rev().find(|c| c.0 == tool_use_id)
+            {
+                call.3 = true;
+            }
+        }
+    }
+    let mut used = false;
+    let mut failed: Vec<(&str, usize)> = Vec::new();
+    for (_, name, input, error) in calls {
+        match name {
+            // Without a component it only looks at a report, or takes one.
+            "report_friction" => {
+                let about = input["component"].as_str().unwrap_or_default();
+                if !error && !about.trim().is_empty() {
+                    return None;
+                }
+            }
+            "rest" => {}
+            _ if error => match failed.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, times)) => *times += 1,
+                None => failed.push((name, 1)),
+            },
+            "send_message" => {}
+            _ => used = true,
+        }
+    }
+    let told = failed.iter().map(|(name, times)| match times {
+        1 => format!("`{name}`"),
+        _ => format!("`{name}` ({times} times)"),
+    });
+    (used || !failed.is_empty()).then(|| told.collect())
+}
+
+/// What the person wrote in `history` since the agent last looked at it again
+/// ([`ouro_core::waiting::look_again`]), or from the turn `after` on when it never has: each message
+/// on one line, whole, in order.
+pub(crate) fn their_words(history: &[Message], after: &str) -> Vec<String> {
+    let Some((start, seen)) = since_last_look(history, after) else {
         return Vec::new();
     };
     let sends = TakenSends::of(history);
@@ -1840,7 +1895,7 @@ mod tests {
 
     #[test]
     fn their_words_are_every_message_since_the_last_look_and_only_theirs() {
-        let look = ouro_core::waiting::look_again("Robin", &["old".into()]);
+        let look = ouro_core::waiting::look_again("Robin", &["old".into()], None);
         let result = |more: &[&str]| {
             let mut blocks = vec![ContentBlock::tool_result("a", "a file says hi", false)];
             blocks.extend(more.iter().copied().map(ContentBlock::text));
@@ -1872,6 +1927,37 @@ mod tests {
         assert!(their_words(&history, "k").is_empty());
         history.push(Message::user_text("You there?"));
         assert_eq!(their_words(&history, "k"), ["You there?"]);
+    }
+
+    #[test]
+    fn a_failed_report_leaves_it_unreported_and_a_reused_id_marks_only_the_later_call() {
+        let use_tool = |id: &str, name: &str, input: serde_json::Value| {
+            Message::assistant(vec![ContentBlock::tool_use(id, name, input)])
+        };
+        let result = |id: &str, error| {
+            Message::user(vec![ContentBlock::tool_result(id, "what it said", error)])
+        };
+        let mut history = turn("Family (saved)", "Apples?", None);
+        history[0].id = Some("turn:k".into());
+        assert_eq!(unreported(&history, "k"), None);
+
+        history.push(use_tool("a", "count", json!({})));
+        history.push(result("a", false));
+        assert_eq!(unreported(&history, "k"), Some(vec![]));
+        history.push(use_tool("a", "peek", json!({})));
+        history.push(result("a", true));
+        assert_eq!(unreported(&history, "k"), Some(vec!["`peek`".into()]));
+
+        let about = json!({"component": "tool:peek"});
+        history.push(use_tool("r", "report_friction", about.clone()));
+        history.push(result("r", true));
+        assert!(unreported(&history, "k").is_some());
+        history.push(use_tool("s", "report_friction", json!({"check": "x"})));
+        history.push(result("s", false));
+        assert!(unreported(&history, "k").is_some());
+        history.push(use_tool("t", "report_friction", about));
+        history.push(result("t", false));
+        assert_eq!(unreported(&history, "k"), None);
     }
 
     #[test]
