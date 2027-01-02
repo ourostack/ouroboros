@@ -974,14 +974,20 @@ SECOND_LOOK = "[Your turn here is over. Read once more what "
 SECOND_LOOK_ENDS = "If nothing is missing, call rest.]"
 
 
+# The harness's news when nothing anybody wrote comes after it (`ouro_mind::now::NEWS_PREFIX`).
+NEWS_LAST = re.compile(r"\n\[harness: now\][ \n](?:(?!\[message ).*(?:\n|\Z))*\Z")
+
+
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "user" and fragment in r.final_text()
 
 
 def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
     """Matches a user turn that ends with `text`. An inline reply's turn opens with a quote of the
-    message it answers, so a rule for that earlier message must not match the reply's turn too."""
-    return lambda r: r.final_role() == "user" and r.final_text().rstrip().endswith(text)
+    message it answers, so a rule for that earlier message must not match the reply's turn too.
+    One that joins a turn already running is followed by the harness's news, which isn't theirs."""
+    return lambda r: r.final_role() == "user" \
+        and NEWS_LAST.sub("", r.final_text()).rstrip().endswith(text)
 
 
 def when_habit_is_asked(habit_id: str) -> Callable[[ModelRequest], bool]:

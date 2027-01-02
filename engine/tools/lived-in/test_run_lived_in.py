@@ -696,6 +696,19 @@ class ModelRequestTests(unittest.TestCase):
         self.assertFalse(li.when_user_ends_with(reply)(self.request(
             [{"role": "user", "content": reply}, {"role": "tool", "content": reply}])))
 
+    def test_a_rule_for_a_message_sees_it_join_a_running_turn(self) -> None:
+        older, newer = "Is the archive copied?", "what time's the van?"
+        news = "\n[harness: now]\ntime_utc: 2027-01-02T01:19:46Z\nlocal_time: Sat 2 Jan 1:19am"
+        joined = self.request([{"role": "user", "content": f"[message b]\n{newer}{news}"}])
+        self.assertTrue(li.when_user_ends_with(newer)(joined))
+        peers = "\n[harness: now] background, not a message to answer: go on.\n- sent <1m ago"
+        self.assertTrue(li.when_user_ends_with(newer)(self.request(
+            [{"role": "user", "content": f"[message b]\n{newer}{peers}{news}"}])))
+        both = self.request([{"role": "user",
+                              "content": f"[message a]\n{older}{news}\n[message b]\n{newer}"}])
+        self.assertTrue(li.when_user_ends_with(newer)(both))
+        self.assertFalse(li.when_user_ends_with(older)(both))
+
     def sent(self, raw: bytes) -> li.ModelRequest:
         return li.ModelRequest(1, "/chat/completions", {}, {}, raw=raw)
 
