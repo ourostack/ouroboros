@@ -724,6 +724,14 @@ class ModelRequestTests(unittest.TestCase):
         self.assertFalse(li.when_user_ends_with(reply)(self.request(
             [{"role": "user", "content": reply}, {"role": "tool", "content": reply}])))
 
+    def test_a_rule_for_a_message_sees_past_what_became_of_its_key(self) -> None:
+        ask = "The vendor key is made-up."
+        note = li.KEY_NOT_SAVED + " Tell them what happened briefly."
+        self.assertTrue(li.when_user_ends_with(ask)(self.request(
+            [{"role": "user", "content": ask + note}])))
+        self.assertFalse(li.when_user_ends_with(ask)(self.request(
+            [{"role": "user", "content": f"{ask}\nAnd one more thing.{note}"}])))
+
     def test_a_rule_for_a_message_sees_it_join_a_running_turn(self) -> None:
         older, newer = "Is the archive copied?", "what time's the van?"
         news = "\n[harness: now]\ntime_utc: 2027-01-02T01:19:46Z\nlocal_time: Sat 2 Jan 1:19am"

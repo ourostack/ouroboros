@@ -991,6 +991,11 @@ SECOND_LOOK_ENDS = "If nothing is missing, call rest.]"
 # The harness's news when nothing anybody wrote comes after it (`ouro_mind::now::NEWS_PREFIX`).
 NEWS_LAST = re.compile(r"\n\[harness: now\][ \n](?:(?!\[message ).*(?:\n|\Z))*\Z")
 
+# What follows a pasted key's message when the vault can't save it (`Host::inbound`, custody).
+KEY_NOT_SAVED = "\n[harness: chat secret custody] The vault is unavailable. " \
+    "I haven't hidden the only copy; it is still usable here."
+CUSTODY_LAST = re.compile(r"\n\[harness: chat secret custody\] .*\Z")
+
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "user" and fragment in r.final_text()
@@ -999,9 +1004,10 @@ def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
 def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
     """Matches a user turn that ends with `text`. An inline reply's turn opens with a quote of the
     message it answers, so a rule for that earlier message must not match the reply's turn too.
-    One that joins a turn already running is followed by the harness's news, which isn't theirs."""
+    One that joins a turn already running is followed by the harness's news, and one with a key in
+    it by what became of the key. Neither is theirs."""
     return lambda r: r.final_role() == "user" \
-        and NEWS_LAST.sub("", r.final_text()).rstrip().endswith(text)
+        and CUSTODY_LAST.sub("", NEWS_LAST.sub("", r.final_text()).rstrip()).endswith(text)
 
 
 def when_asked_for_a_word(request: ModelRequest) -> bool:
@@ -4643,12 +4649,13 @@ def scenario_s(ctx: Context) -> ScenarioResult:
             and session.get("last_role") == "assistant" and session.get("last_message") == PROMISE
         shown_ok = shown["exit"] == 0 and shown["data"].get("session") == IMESSAGE_SESSION \
             and len(messages) == 2 and messages[0][0] == "user" \
-            and str(messages[0][1]).endswith(PROMISE_ASK.format(key=REDACTED_KEY)) \
+            and PROMISE_ASK.format(key=REDACTED_KEY) + KEY_NOT_SAVED in str(messages[0][1]) \
             and messages[1] == ("assistant", PROMISE)
         r.check("sessions_lists_the_conversation", listed_ok and shown_ok,
                 f"sessions --json listed one session, `{IMESSAGE_SESSION}` (its canonical id, "
                 "not its file's stand-in), with the promise as its last words, past the second look; sessions --show "
-                f"showed the friend's message with the key as {REDACTED_KEY}, and no look"
+                f"showed the friend's message with the key as {REDACTED_KEY}, that the vault couldn't "
+                "save it, and no look"
                 if listed_ok and shown_ok
                 else f"sessions --json exited {listed['exit']} listing "
                      f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "
