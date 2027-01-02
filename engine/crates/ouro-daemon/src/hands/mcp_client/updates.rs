@@ -1177,6 +1177,7 @@ for line in sys.stdin:
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             tools.execute(&call, &ctx).content
         };
