@@ -4419,9 +4419,30 @@ fn waits_until_it_can_hear(
         assert_eq!(ran, [0, 0], "{home} can't be heard");
         assert_eq!(first.asked("remember later"), usize::from(!dies));
         assert_eq!(copy.asked("remember own"), 1);
-        let waiting = || copy.daemon.status().unwrap()["waiting_for_home"].clone();
+        let waiting_and_report = || {
+            let status = copy.daemon.status().unwrap();
+            let waiting = json!(copy.copies.waiting().unwrap());
+            if status["waiting_for_home"].is_null() {
+                assert_eq!(status["status"], "partial", "{status}");
+                assert!(
+                    status["state"]["read_error"]
+                        .as_str()
+                        .is_some_and(|why| !why.is_empty()),
+                    "{status}"
+                );
+                assert!(
+                    status["state"]["unread"]
+                        .as_array()
+                        .is_some_and(|parts| parts.contains(&json!("waiting_for_home"))),
+                    "{status}"
+                );
+            } else {
+                assert_eq!(status["waiting_for_home"], waiting, "{status}");
+            }
+            waiting
+        };
         if dies {
-            let waiting = waiting();
+            let waiting = waiting_and_report();
             let waiting = waiting.as_array().unwrap();
             assert_eq!(waiting.len(), 2, "{waiting:?}");
             assert!(waiting.iter().all(|w| w["why"] == why && w["home"] == home));
@@ -4431,7 +4452,7 @@ fn waits_until_it_can_hear(
         w.pass(17 * MINUTE, &up);
         assert_eq!(copy.asked("remember later"), usize::from(dies));
         assert_eq!(copy.asked("Take the pulse") > 0, dies);
-        assert_eq!(waiting(), json!([]));
+        assert_eq!(waiting_and_report(), json!([]));
     }
 }
 
