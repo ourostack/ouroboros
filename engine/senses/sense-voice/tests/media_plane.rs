@@ -4065,6 +4065,10 @@ fn the_model_is_told_to_keep_a_voicemail_several_people_hear_short() {
     let sessions = cloud.frames_of("session.update");
     let brief = sessions[0]["session"]["instructions"].as_str().unwrap();
     assert!(brief.contains("not a word about why you rang"), "{brief}");
+    assert!(
+        brief.contains("Leave out a name you may not say"),
+        "{brief}"
+    );
     assert!(!brief.contains("A voicemail says only"), "{brief}");
 }
 
@@ -4080,13 +4084,18 @@ fn after_the_opening_the_model_answers_by_itself() {
         "+15550142",
         OPENING,
         "at eight or nine",
-        "each new person starts with \"Hi, I'm a digital assistant,\"",
-        "\"Hi, I'm [their name]'s digital assistant,\"",
+        "each new person starts with \"Hi, I'm [their name]'s digital assistant,\"",
+        "who you work for and may say it, or else \"Hi, I'm a digital assistant,\"",
+        "If you're told not to say, tell them politely that you can't.",
+        "give the name and nothing else about them",
+        "say you haven't been told",
         "If asked, you're an AI assistant.",
         "the one you rang is theirs",
     ] {
         assert!(brief.contains(part), "no {part:?} in {brief}");
     }
+    // Told only that there is such a person, it made up who: "calling for my client".
+    assert!(!brief.contains("the person you work for"), "{brief}");
     let tools = first["tools"].as_array().unwrap().iter();
     let tools: Vec<_> = tools.map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tools, ["ask", "hang_up", "press_keys", "stay_quiet"]);
