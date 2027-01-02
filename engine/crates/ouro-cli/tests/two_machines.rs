@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "../../../test-support/patience.rs"]
+mod patience;
+
 struct Machine {
     home: PathBuf,
     root: PathBuf,
@@ -455,9 +458,10 @@ fn doctor_gives_the_remote_s_own_words_for_a_note_it_refuses_until_it_takes_one(
 #[test]
 fn advice_on_failing_notes_fits_whether_the_copy_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let remote = private_remote(dir.path());
-    std::fs::rename(&remote, dir.path().join("away")).unwrap();
+    private_remote(dir.path());
     let mut a = Machine::new(dir.path(), "desk", "desk");
+    over_ssh(dir.path(), &a);
+    std::fs::write(dir.path().join("ssh.readonly"), "").unwrap();
     let sibling = a.home.join("usual.ouro");
     std::fs::create_dir_all(&sibling).unwrap();
     std::fs::copy(a.root().join("agent.json"), sibling.join("agent.json")).unwrap();
@@ -474,7 +478,7 @@ fn advice_on_failing_notes_fits_whether_the_copy_runs() {
         let told = Command::new("kill").args([what, &pid]).status();
         assert!(told.unwrap().success());
     };
-    wait_for("the sibling's advice", Duration::from_secs(30), || {
+    patience::until_some("the sibling's advice", || {
         let line = line(&sibling, "local copy")?;
         fix(&line).contains("refs/ouro/copies/*").then_some(())
     });
@@ -715,12 +719,24 @@ fn an_up_waits_for_a_signalled_daemon_to_end_and_starts_a_new_one() {
     let mut leaving = b.daemon.take().unwrap();
     let told = Command::new("kill").arg(old.pid.to_string()).status();
     assert!(told.unwrap().success());
-    wait_for("it says it is stopping", Duration::from_secs(10), || {
+    patience::until_some("it says it is stopping", || {
         let health = ControlClient::from_descriptor(&old).health().ok()?;
         (health["stopping"] == true).then_some(())
     });
     std::fs::remove_file(&slow).unwrap();
-    b.start_with(&flags);
+    // Foreground starts refuse an existing owner; the ordinary command waits for it.
+    let socket = root.join("state/test.sock");
+    let up = run(
+        &b.home,
+        &root,
+        &[
+            "up",
+            "--synthetic",
+            "--sense-socket",
+            socket.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(up["ok"], true, "{up}");
     assert!(leaving.try_wait().unwrap().is_some(), "both ran at once");
 
     let up = run(&b.home, &root, &["up", "--synthetic"]);
@@ -731,6 +747,7 @@ fn an_up_waits_for_a_signalled_daemon_to_end_and_starts_a_new_one() {
     assert_eq!(there["stopped"], false, "{there}");
     assert!(there["started_ms"].as_u64().unwrap() > old.started_at_ms);
     assert_ne!(read_descriptor(&root).unwrap().pid, old.pid);
+    assert_eq!(run(&b.home, &root, &["down"])["ok"], true);
 }
 
 fn run(home: &Path, bundle: &Path, args: &[&str]) -> Value {
@@ -856,6 +873,9 @@ fn a_daemon_that_closed_its_port_but_has_not_ended_is_not_recorded_as_stopped() 
         "no record",
         "a daemon that takes its record away first",
     ] {
+        if meets == "no record" {
+            std::fs::remove_file(&record).unwrap();
+        }
         if meets.starts_with("a daemon") {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             desc["addr"] = json!(listener.local_addr().unwrap().to_string());
@@ -884,7 +904,7 @@ fn a_daemon_that_closed_its_port_but_has_not_ended_is_not_recorded_as_stopped() 
         }
         let down = run(&home, &root, &["down"]);
         assert_eq!(down["error"]["code"], "still_running", "{meets}: {down}");
-        assert!(!record.exists(), "{meets}");
+        assert_eq!(record.exists(), meets == "a closed port", "{meets}");
         assert!(copies()["stopped_ms"].is_null(), "{}", copies());
     }
 
