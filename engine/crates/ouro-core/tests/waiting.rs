@@ -1659,12 +1659,20 @@ fn an_answer_that_is_ready_goes_out_without_a_late_word() {
 #[test]
 fn a_late_word_goes_out_beside_a_reply_that_reaches_nobody() {
     let label = "[Answered by other/model, because a safety check stopped our/model.]";
+    let mut label_then_thought = says("\nNO_REPLY");
+    let thought = ModelEvent::Block(ContentBlock::Thinking {
+        provider: "test".into(),
+        thinking: "Nothing more is due.".into(),
+        signature: None,
+    });
+    label_then_thought.splice(0..0, [ModelEvent::TextDelta(label.into()), thought]);
     let mut with_call = calls("Let me see.", &[shell("s3")]);
     *with_call.last_mut().unwrap() = ModelEvent::Stop(StopReason::EndTurn);
     let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
     for (sent_before, reply) in [
         (false, says("NO_REPLY")),
         (false, says(label)),
+        (false, label_then_thought),
         (false, with_call),
         // It sent them something before they wrote again, so without the line its text would be
         // handed back to it.

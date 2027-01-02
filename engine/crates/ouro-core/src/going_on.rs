@@ -138,7 +138,12 @@ impl Running {
                 }
                 match &event {
                     Ok(ModelEvent::TextDelta(text)) => wrote.borrow_mut().push_str(text),
-                    Ok(ModelEvent::Block(ContentBlock::ToolUse { .. })) => called.set(true),
+                    Ok(ModelEvent::Block(block)) => {
+                        // A label also goes where a block follows it.
+                        let kept = crate::copied_label::without(&wrote.borrow()).len();
+                        wrote.borrow_mut().truncate(kept);
+                        called.set(called.get() || matches!(block, ContentBlock::ToolUse { .. }));
+                    }
                     // Some providers end a reply with calls in it this way too.
                     Ok(ModelEvent::Stop(StopReason::EndTurn)) if text_goes_out && !called.get() => {
                         if !crate::is_silent_reply(crate::copied_label::without(&wrote.borrow())) {
