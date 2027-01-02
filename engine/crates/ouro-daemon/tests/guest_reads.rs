@@ -1847,12 +1847,17 @@ fn a_turn_is_told_its_limits_in_the_words_of_its_trust() {
         w.clock.advance(10);
         w.daemon.run_turn(&turn, &model).unwrap();
     }
-    for request in model.requests() {
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    for (request, trust) in requests.into_iter().zip([Trust::Friend, Trust::Own]) {
         let told = format!("{request:?}");
-        for word in ["a guest", "guest's", "or guests"] {
+        for word in ["a guest", "guest's", "or guests", "Guests are"] {
             let at = told.find(word).map(|at| &told[at..]);
             let at = at.map(|rest| rest.chars().take(120).collect::<String>());
             assert_eq!(at, None, "the context names no such level");
+        }
+        if trust == Trust::Friend {
+            assert!(told.contains("changing its files needs Family trust"), "{told}");
         }
     }
     let (said, _) = w.call(

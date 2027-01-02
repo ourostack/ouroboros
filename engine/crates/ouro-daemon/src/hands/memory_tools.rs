@@ -496,7 +496,7 @@ impl MemoryTools {
                 "hint".into(),
                 if guest {
                     json!(format!(
-                        "Nothing kept from this chat matched, and a guest's turn searches nothing \
+                        "Nothing kept from this chat matched, and a turn below Own trust searches nothing \
                          else. Fix: {}.",
                         ctx.private_fix()
                     ))
