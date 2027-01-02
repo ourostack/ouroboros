@@ -128,6 +128,7 @@ const BEHIND: &str = "behind ";
 /// Starts the marker of a merge that was replacing files, as `Half` writes it.
 const HALF: &str = "files ";
 const RESTAGED: &str = "the staged files changed during sync; check `git status`";
+const LOCAL_SUMMARY: &str = "arc/SUMMARY.md";
 
 /// What `git merge --ff-only` says when it stops before it changes any file or the index.
 const UNTOUCHED: [&str; 5] = [
@@ -825,7 +826,10 @@ impl Repo<'_> {
         let before = self.settled(again)?.unwrap_or(before);
         let mut left_out = Vec::from_iter(self.new_limits());
         let unowned = !left_out.is_empty();
-        let mut add = vec![".".to_string()];
+        let mut add = vec![
+            ".".to_string(),
+            format!(":(exclude,literal){LOCAL_SUMMARY}"),
+        ];
         let (changed, maybe, waiting) = self.note_unfinished()?;
         self.at("staging what changed");
         for path in waiting.keys() {
@@ -845,6 +849,7 @@ impl Repo<'_> {
         }
         self.ready()?;
         self.on_paths(&["add", "-A"], &add, LONG)?;
+        self.git(&["update-index", "--force-remove", "--", LOCAL_SUMMARY])?;
         Ok((before, left_out, unowned, maybe))
     }
 
@@ -857,6 +862,9 @@ impl Repo<'_> {
             || self.stage(again),
         )?;
         let mut tree = self.staged_tree()?;
+        if self.entry(&tree, LOCAL_SUMMARY)?.is_some() {
+            return self.start_over(&before, again, RESTAGED.into());
+        }
 
         // What is staged now is what counts: a file can grow, or have been staged before.
         let base = if before.is_empty() {
@@ -1343,6 +1351,18 @@ impl Repo<'_> {
 
     /// The commit that has both sides, made if there is none yet, or `ours` and what they clash on.
     fn joined(&self, ours: &str, theirs: &str) -> Result<Merged, String> {
+        let without_summary = |commit: &str| -> Result<String, String> {
+            if self.entry(commit, LOCAL_SUMMARY)?.is_none() {
+                return Ok(commit.to_string());
+            }
+            self.with_entries(
+                commit,
+                &[(LOCAL_SUMMARY, format!("0 {}", "0".repeat(commit.len())))],
+            )
+        };
+        let ours = without_summary(ours)?;
+        let theirs = without_summary(theirs)?;
+        let (ours, theirs) = (ours.as_str(), theirs.as_str());
         if self.count(&format!("{ours}..{theirs}"))? == 0 {
             return Ok((ours.to_string(), Vec::new()));
         }
@@ -1496,6 +1516,7 @@ impl Repo<'_> {
         let (old, target, now) = (of(&half.old)?, of(&half.target)?, of(local)?);
         let index = self.entries(&["ls-files", "-s", "-z"])?;
         let mut merged = differ(&old, &target);
+        merged.remove(LOCAL_SUMMARY);
         merged.retain(|path| now.get(*path) != old.get(*path));
         let disk = self.on_disk(&merged)?;
         let earlier: Vec<Entries> = half.seen.iter().filter_map(|tree| of(tree).ok()).collect();
@@ -1617,7 +1638,9 @@ impl Repo<'_> {
         let mut known = vec![&target, &old, &now, &want];
         known.extend(&earlier);
         let mut restaged = differ(&index, &want);
-        restaged.retain(|path| !known.iter().any(|k| k.get(*path) == index.get(*path)));
+        restaged.retain(|path| {
+            *path != LOCAL_SUMMARY && !known.iter().any(|k| k.get(*path) == index.get(*path))
+        });
         if !restaged.is_empty() {
             let each = Vec::from_iter(restaged.iter().map(|path| format!("`{path}`")));
             return Err(format!("{RESTAGED}. {}", half_done(&each.join(", "))));
@@ -1625,6 +1648,7 @@ impl Repo<'_> {
 
         let mut replacing = differ(&old, &target);
         replacing.extend(differ(&now, &want));
+        replacing.remove(LOCAL_SUMMARY);
         let disk = self.on_disk(&replacing)?;
         let mut from = want.clone();
         let mut odd = Vec::new();
@@ -2778,6 +2802,209 @@ exec git "$@"
             assert_eq!(self.sh("git -C remote.git show main:b.md"), "remote");
             assert_eq!(self.sh("git -C twin.ouro status --porcelain"), "");
         }
+    }
+
+    #[test]
+    fn generated_summary_is_local_even_when_previously_tracked_or_staged() {
+        for tracked in [false, true] {
+            let w = World::new();
+            let summary = w.bundle().join("arc/SUMMARY.md");
+            fs::create_dir_all(summary.parent().unwrap()).unwrap();
+            fs::write(&summary, "old generated summary\n").unwrap();
+            if tracked {
+                w.sh("cd twin.ouro && git add arc/SUMMARY.md && git -c user.name=o -c user.email=o@x commit -qm summary && git push -q origin main");
+            }
+            fs::write(&summary, "this machine's generated summary\n").unwrap();
+            w.sh("cd twin.ouro && echo shared > diary.md && git add arc/SUMMARY.md");
+            assert!(w.sync(), "{:?}", w.line());
+            let shared = w.sh("git -C remote.git ls-tree -r --name-only main");
+            assert!(!shared.lines().any(|p| p == "arc/SUMMARY.md"), "{shared}");
+            assert!(shared.lines().any(|p| p == "diary.md"), "{shared}");
+            assert_eq!(
+                fs::read_to_string(&summary).unwrap(),
+                "this machine's generated summary\n"
+            );
+            assert!(w.sync(), "{:?}", w.line());
+        }
+    }
+
+    #[test]
+    fn an_older_copy_changing_its_summary_cannot_block_sync_or_replace_ours() {
+        let w = World::new();
+        w.sh("cd twin.ouro && mkdir arc && echo base > arc/SUMMARY.md && git add arc && git -c user.name=o -c user.email=o@x commit -qm summary && git push -q origin main
+              cd ../other && git pull -q && echo theirs > arc/SUMMARY.md && echo remote > remote.md && git add -A && git commit -qm remote && git push -q
+              cd ../twin.ouro && echo ours > arc/SUMMARY.md && echo local > diary.md");
+        assert!(w.sync(), "{:?}", w.line());
+        let shared = w.sh("git -C remote.git ls-tree -r --name-only main");
+        assert!(!shared.lines().any(|p| p == LOCAL_SUMMARY), "{shared}");
+        assert!(shared.lines().any(|p| p == "remote.md"), "{shared}");
+        assert!(shared.lines().any(|p| p == "diary.md"), "{shared}");
+        assert_eq!(
+            fs::read_to_string(w.bundle().join(LOCAL_SUMMARY)).unwrap(),
+            "ours\n"
+        );
+        assert!(w.sync(), "{:?}", w.line());
+    }
+
+    #[test]
+    fn an_interrupted_merge_keeps_the_local_summary_when_recovery_untracks_it() {
+        let w = World::new();
+        w.sh("cd twin.ouro && mkdir arc && echo local > arc/SUMMARY.md && git add arc && git -c user.name=o -c user.email=o@x commit -qm summary && git push -q origin main
+              cd ../other && git pull -q && echo remote > remote.md && git add remote.md && git commit -qm remote && git push -q
+              cd ../twin.ouro && git fetch -q origin main");
+        let old = w.sh("git -C twin.ouro rev-parse HEAD");
+        let target = w.sh("git -C other rev-parse HEAD");
+        let half = Half {
+            old,
+            target: target.clone(),
+            theirs: target,
+            seen: Vec::new(),
+            held: Vec::new(),
+        };
+        fs::write(w.bundle().join(INTERRUPTED), half.text()).unwrap();
+        fs::write(w.bundle().join("diary.md"), "local work\n").unwrap();
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            fs::read_to_string(w.bundle().join(LOCAL_SUMMARY)).unwrap(),
+            "local\n"
+        );
+        assert!(
+            !w.sh("git -C remote.git ls-tree -r --name-only main")
+                .lines()
+                .any(|p| p == LOCAL_SUMMARY)
+        );
+        assert_eq!(w.sh("git -C remote.git show main:remote.md"), "remote");
+    }
+
+    #[test]
+    fn a_synced_rebuild_tells_the_model_only_of_work_still_on_cards() {
+        use ouro_arc::KIND_OBLIGATIONS;
+        use ouro_core::{ContentBlock, ModelEvent, StopReason, Trust};
+        use ouro_daemon::{Daemon, TurnRequest};
+        use ouro_mind::testing::ScriptedModel;
+
+        let w = World::new();
+        let root = w.bundle();
+        fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "synthetic",
+                "humanFacing": {"provider": "synthetic", "model": "synthetic-1"},
+                "agentFacing": {"provider": "synthetic", "model": "synthetic-1"},
+                "sync": {"enabled": true}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir(root.join("desk")).unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let arc = daemon.arc_store().unwrap();
+        for (id, words) in [
+            ("1764579600001-aa", "Book the boat"),
+            ("1764579600002-bb", "Sort lunch"),
+        ] {
+            arc.put_record(
+                KIND_OBLIGATIONS,
+                id,
+                &json!({
+                    "words": words, "status": "asked", "createdAt": "2026-12-01T09:00:00.000Z",
+                    "steps": [{"step": "Arrange it"}]
+                }),
+            )
+            .unwrap();
+        }
+        ouro_arc::export_snapshots(&arc, &root).unwrap();
+        daemon.put_old_asks_on_cards();
+        daemon.finish_old_asks().unwrap().join().unwrap();
+        fn cards(dir: &Path) -> Vec<PathBuf> {
+            let mut found = Vec::new();
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    found.extend(cards(&entry.path()));
+                } else if entry.file_name() == "task.md" {
+                    found.push(entry.path());
+                }
+            }
+            found
+        }
+        let mut remaining = None;
+        for card in cards(&root.join("desk")) {
+            let text = fs::read_to_string(&card).unwrap();
+            if text.contains("1764579600001-aa") {
+                fs::write(&card, text.replace("status: processing", "status: done")).unwrap();
+                fs::remove_file(&card).unwrap();
+            } else {
+                let text = text
+                    .replace("| pending |", "| delivered |")
+                    .replace("| — |\n", "| Lunch is at one |\n");
+                fs::write(&card, text).unwrap();
+                remaining = Some(
+                    card.strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+        drop(daemon);
+        drop(arc);
+        assert!(w.sync(), "{:?}", w.line());
+        let tree = w.sh("git -C remote.git ls-tree -r --name-only main");
+        assert!(tree.contains("arc/old-asks-on-cards/"), "{tree}");
+        assert!(!tree.lines().any(|p| p == LOCAL_SUMMARY), "{tree}");
+        w.sh("git clone -q remote.git rebuilt");
+        let rebuilt = w.dir.path().join("rebuilt");
+        assert!(!rebuilt.join("state/ouro.db").exists());
+        let daemon = Arc::new(Daemon::open(&rebuilt).unwrap());
+        daemon.migrate_arc().unwrap();
+        daemon.put_old_asks_on_cards();
+        daemon.finish_old_asks().unwrap().join().unwrap();
+        let left = cards(&rebuilt.join("desk"));
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            fs::read_to_string(&left[0])
+                .unwrap()
+                .contains("| delivered | Lunch is at one |")
+        );
+        let path = remaining.unwrap();
+        let model = ScriptedModel::new(Box::new(move |_, step| {
+            Ok(if step == 0 {
+                vec![
+                    ModelEvent::Block(ContentBlock::tool_use(
+                        "read-card",
+                        "read_file",
+                        json!({"path": path}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("Lunch is arranged; no boat work remains.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        }));
+        let mut request = TurnRequest::new("rebuilt", "What work is still on my cards?");
+        request.trust = Trust::Family;
+        let reply = daemon.run_turn(&request, &model).unwrap();
+        assert_eq!(reply.status, "completed");
+        let requests = model.requests();
+        assert!(requests.len() >= 2);
+        let seen = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+        assert!(seen.contains("| delivered | Lunch is at one |"), "{seen}");
+        assert!(!seen.contains("2 idle cards"), "{seen}");
+        assert!(
+            !requests[0]
+                .tools
+                .iter()
+                .any(|tool| tool.name == "track_promise")
+        );
+        assert_eq!(cards(&rebuilt.join("desk")), left);
+        eprintln!(
+            "Shared tree after sync:\n{tree}\nSynthetic agent reply:\n{}\nRead-file evidence reached the next model request: delivered / Lunch is at one\nDeleted boat card is absent after fresh rebuild.",
+            reply.text
+        );
     }
 
     #[test]
