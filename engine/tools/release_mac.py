@@ -3,10 +3,12 @@
 
 GitHub's Macs take most of an hour to come. A release used to ask for its own only once the one before it was out, so a
 merged fix waited twice (#5558). Now every push to main asks at once, and whichever Mac comes first builds the newest
-engine change on main that isn't released. The other systems build each push as it lands, since those machines come at once.
+engine change on main that isn't released. The other systems' machines come at once, so a push has 15 minutes before it asks for
+them, and doesn't ask when a newer one can carry it by then.
 
   release_mac.py version                 the version HEAD is released as, and the release that already has it
   release_mac.py take --run <this run>   the commit this Mac should build, or nothing
+  release_mac.py carried                 whether a newer push's release carries HEAD, so the other systems needn't build it
   release_mac.py wait --run <its run>    until the other systems' builds of that commit have passed
 
 Two Macs that come in the same moment can take the same commit. That costs one Mac, and the second to finish publishes nothing.
@@ -88,6 +90,11 @@ def why_not(push, this_run):
         return False, "it was built before it landed, and is published"
     if any(j["conclusion"] not in (None, "success") for j in its if OTHERS.match(j["name"])):
         return True, "another system's build of it didn't pass"
+    return on_a_mac(commit, this_run)
+
+
+def on_a_mac(commit, this_run=None):
+    """As `why_not`, when a Mac other than this run's has this commit, or failed on it."""
     for other in took(commit):
         ends = {j["name"]: j for j in jobs(other)}
         mac, release = ends.get(MAC), ends.get(RELEASE)
@@ -100,16 +107,47 @@ def why_not(push, this_run):
     return None
 
 
+def recent():
+    """The newest pushes to main that release something, newest first."""
+    pushes = api(f"actions/workflows/{WORKFLOW}/runs?branch=main&event=push&per_page={RECENT}")["workflow_runs"]
+    return sorted(pushes, key=lambda p: p["created_at"], reverse=True)
+
+
+def fetch():
+    run("git", "fetch", "--quiet", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+
+
+def carried():
+    """Why the other systems needn't build this push, or None. A newer one has everything it has, and a Mac takes the newest.
+
+    It gives way only to one that is out, or that a Mac has or could take now. So the newest of those that weren't built before they
+    landed never gives way, and a Mac finds something to release however fast changes land. What a Mac has already is finished."""
+    fetch()
+    commit = os.environ["GITHUB_SHA"]
+    if tag := released(commit):
+        return f"it's in {tag}"
+    mac = on_a_mac(commit)
+    if mac and not mac[0]:
+        return None
+    for push in recent():
+        if push["head_sha"] == commit:
+            return None
+        no = why_not(push, None)
+        if not no or not no[0]:
+            return f"{push['head_sha'][:9]} carries it"
+        print(f"{push['head_sha'][:9]} can't carry it: {no[1]}.", file=sys.stderr)
+    return None
+
+
 def take(this_run):
     """(commit, its run) for the newest push that isn't released, or None. An older one goes only when a newer one can't."""
-    pushes = api(f"actions/workflows/{WORKFLOW}/runs?branch=main&event=push&per_page={RECENT}")["workflow_runs"]
-    fetch = lambda: run("git", "fetch", "--quiet", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    fetch()
-    pushes.sort(key=lambda p: p["created_at"], reverse=True)
+    pushes = recent()
     # The newest may turn out not to be built ahead, and then it's this Mac's. 25 minutes: over what release_ahead.py waits at most.
     end = time.monotonic() + 25 * 60
     while pushes and (why_not(pushes[0], this_run) or ("", ""))[1] == LOOKING and time.monotonic() < end:
         time.sleep(30)
+    # Asked again, because those it knew of can have given way to one that landed meanwhile: `carried`.
+    pushes = recent()
     fetch()
     for push in pushes:
         commit = push["head_sha"]
@@ -144,7 +182,7 @@ def wait(run_id, minutes, pause=20):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["version", "take", "wait"])
+    parser.add_argument("what", choices=["version", "take", "carried", "wait"])
     parser.add_argument("--run", type=int)
     parser.add_argument("--minutes", type=int, default=45)
     args = parser.parse_args()
@@ -156,6 +194,10 @@ def main():
         print(f"commit={found[0] if found else ''}")
         print(f"run={found[1] if found else ''}")
         print(f"version={version(found[0]) if found else ''}")
+    elif args.what == "carried":
+        why = carried()
+        print(f"Not built for Linux and Windows: {why}." if why else "Nothing newer can carry it yet, so it's built.", file=sys.stderr)
+        print(f"carried={'true' if why else 'false'}")
     else:
         wait(args.run, args.minutes)
 

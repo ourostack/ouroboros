@@ -4,10 +4,11 @@ name: rust-v2-release
 # - A push to main that changes what the binaries are built from, or this gate, releases itself. Nobody types
 #   a version or pushes a tag: the number goes up by one for each commit since the last v2-X.Y.Z tag,
 #   and `release` creates that tag with the GitHub Release, once everything below has passed.
-#   Every push builds for Linux and Windows and asks for a Mac at once. A Mac can take an hour to come, so it
+#   Every push asks for a Mac at once. A Mac can take an hour to come, so it
 #   takes the newest unreleased commit when it does, whichever push asked for it (#5558,
 #   engine/tools/release_mac.py). Merges that land meanwhile share that release, and a Mac with nothing left to
-#   build stops within a minute. A failed release makes no tag; the next one carries its changes.
+#   build stops within a minute. So a push builds for Linux and Windows 15 minutes later, and only when no newer one
+#   can carry it by then: `carried`. A failed release makes no tag; the next one carries its changes.
 #   A manual run on main releases main as it is.
 # - Most of that is done before the merge. The merge queue's run of this workflow builds each queued commit beside its tests,
 #   and rust-v2-release-macos.yml does it for the Macs. When the commit lands, `ahead` signs and publishes those programs, and
@@ -341,10 +342,41 @@ jobs:
           fi
           printf '%s\n' "version=$VERSION" "publish=$PUBLISH" "build=$BUILD" | tee -a "$GITHUB_OUTPUT"
 
+  # Every build below is for nothing when a newer push is released instead. In the nine and a half hours to 07:00 UTC on 2 January 2027
+  # a newer one could carry 17 of 23 pushes within these 15 minutes, and their Linux and Windows jobs took 524 machine-minutes.
+  # No release waits for it: the soonest a Mac came was after 21 minutes, and it then works for about 22, longer than these do.
+  carried:
+    name: whether a newer release carries this one
+    needs: resolve-version
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.resolve-version.outputs.build == 'true' }}
+    # The 15 minutes are its wait timer, in the repository's settings under Environments (Slugger, 2 January 2027). GitHub asks for a
+    # machine once they're over. With no timer there, this looks at once.
+    environment: release-not-built-ahead
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    continue-on-error: true # without an answer, it's built
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      carried: ${{ steps.look.outputs.carried }}
+    steps:
+      - name: Checkout every tag, without old file contents
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - name: Look for a newer one
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 engine/tools/release_mac.py carried | tee -a "$GITHUB_OUTPUT"
+
   build-binaries:
     name: build (${{ matrix.target }}${{ matrix.half && format(', {0}', matrix.half) }})
-    needs: resolve-version
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.resolve-version.outputs.build == 'true' }}
+    needs: [resolve-version, carried]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.resolve-version.outputs.build == 'true' && needs.carried.outputs.carried != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -881,8 +913,8 @@ jobs:
 
   build-container:
     name: container (${{ matrix.arch }})
-    needs: resolve-version
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.resolve-version.outputs.build == 'true' && !inputs.binary_verification_only }}
+    needs: [resolve-version, carried]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.resolve-version.outputs.build == 'true' && needs.carried.outputs.carried != 'true' && !inputs.binary_verification_only }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:

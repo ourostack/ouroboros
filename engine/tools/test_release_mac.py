@@ -42,20 +42,27 @@ class Take(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "a change")
         return self.git("rev-parse", "HEAD")
 
-    def take(self, pushes=None):
+    def take(self, pushes=None, do=None):
         """pushes: commits by index, oldest first. Each push's run is its place."""
-        runs = [{"id": i, "head_sha": self.commits[i], "created_at": f"2026-12-30T10:0{i}:00Z"} for i in pushes or range(1, len(self.commits))]
+        runs = lambda: [{"id": i, "head_sha": self.commits[i], "created_at": f"2026-12-30T10:0{i}:00Z"} for i in pushes or range(1, len(self.commits))]
 
         def api(path):
             if path.startswith("actions/workflows/"):
-                return {"workflow_runs": runs}
+                return {"workflow_runs": runs()}
             if path.startswith("actions/artifacts"):
                 commit = path.split("mac-takes-")[1].split("&")[0]
                 return {"artifacts": [{"workflow_run": {"id": i}} for i in self.takes.get(commit, [])]}
             return {"jobs": self.jobs.get(int(path.split("/")[2]), PASSED)}
         with mock.patch.object(r, "api", api):
+            if do:
+                return do()
             found = r.take(HERE)
         return found and self.commits.index(found[0])
+
+    def carried(self, place):
+        """Whether the push at this place leaves its Linux and Windows programs to a newer one."""
+        with mock.patch.dict(os.environ, GITHUB_SHA=self.commits[place]):
+            return bool(self.take(do=r.carried))
 
     def test_the_newest_push_goes_whichever_push_asked(self):
         self.assertEqual(self.take(), 3)
@@ -136,6 +143,50 @@ class Take(unittest.TestCase):
             self.assertEqual(self.take(), 2)  # this Mac has come, so it doesn't leave with nothing
         self.jobs[3] = [job(r.AHEAD, conclusion="cancelled"), job(r.NUMBER, conclusion="skipped"), job("build (${{ matrix.target }})", conclusion="skipped")]
         self.assertEqual(self.take(), 2)
+
+    def test_a_landing_while_this_mac_waited_to_hear_is_taken(self):
+        self.jobs[3] = [job(r.AHEAD, "in_progress")]
+
+        def meanwhile(_):
+            self.commits.append(self.commit())
+            # The one it waited for has given way to the newer one, so nobody builds its other programs.
+            self.jobs[3] = [job(r.AHEAD), job(r.NUMBER), job("build (${{ matrix.target }})", conclusion="skipped")]
+        with mock.patch.object(r.time, "sleep", meanwhile):
+            self.assertEqual(self.take(), 4)
+
+    def test_an_older_push_leaves_its_builds_to_a_newer_one_that_can_be_released(self):
+        self.assertTrue(self.carried(2))
+        self.assertTrue(self.carried(1))
+
+    def test_the_newest_one_never_gives_way_however_fast_changes_land(self):
+        self.assertFalse(self.carried(3))
+        # Nobody knows yet whether the newer one needs a build, so it can't be counted on.
+        for looking in [], [job(r.AHEAD, "in_progress")], [job(r.AHEAD)]:
+            self.jobs[3] = looking
+            self.assertFalse(self.carried(2))
+            self.assertTrue(self.carried(1))
+
+    def test_nothing_gives_way_to_one_that_cant_be_released(self):
+        for end in "failure", "cancelled", "skipped":
+            with self.subTest(end):
+                self.jobs[3] = [job(r.AHEAD), job(r.NUMBER), job("build (x86_64-unknown-linux-gnu)", conclusion=end)]
+                self.assertFalse(self.carried(2))
+
+    def test_what_a_mac_has_is_finished(self):
+        self.takes[self.commits[2]] = [OTHER]
+        for mac in job(r.MAC, "in_progress"), job(r.MAC):
+            self.jobs[OTHER] = [mac]
+            self.assertFalse(self.carried(2))
+        self.takes[self.commits[2]] = [2]  # its own Mac
+        self.jobs[2] = [*PASSED, job(r.MAC, "in_progress")]
+        self.assertFalse(self.carried(2))
+        self.jobs[2] = [*PASSED, job(r.MAC, conclusion="failure")]
+        self.assertTrue(self.carried(2))
+
+    def test_what_is_released_needs_no_builds(self):
+        self.git("tag", "v2-2.0.69", self.commits[3])
+        self.assertTrue(self.carried(3))
+        self.assertTrue(self.carried(2))
 
     def test_versions_only_go_up_and_dont_depend_on_what_came_out_meanwhile(self):
         first = [r.version(c) for c in self.commits[1:]]
