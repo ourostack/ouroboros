@@ -105,6 +105,14 @@ pub(crate) fn current_main_binary() -> Result<String, String> {
         .map(|executable| installed_binary_name(&executable, std::env::consts::EXE_SUFFIX))
 }
 
+/// What people call this program where it is installed, for the commands its answers name.
+pub(crate) fn program_name() -> &'static str {
+    match current_main_binary() {
+        Ok(name) if name == format!("ouro{}", std::env::consts::EXE_SUFFIX) => "ouro",
+        _ => crate::TOOL_NAME,
+    }
+}
+
 fn verify_native_destination(dir: &Path, main: &str) -> Result<(), String> {
     if main != format!("ouro{}", std::env::consts::EXE_SUFFIX) {
         return Ok(());

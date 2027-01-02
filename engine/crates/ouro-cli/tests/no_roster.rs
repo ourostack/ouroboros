@@ -17,7 +17,7 @@ fn write(root: &Path, rel: &str, text: &str) {
 }
 
 /// An agent on ouro-v2 that `ouro-v2 doctor` can check offline.
-fn on_v2(home: &Path, name: &str) -> PathBuf {
+pub(crate) fn on_v2(home: &Path, name: &str) -> PathBuf {
     let root = home.join("AgentBundles").join(format!("{name}.ouro"));
     let lane = json!({"provider": "synthetic", "model": "m1"});
     let agent = json!({"name": name, "humanFacing": lane, "agentFacing": lane,
@@ -41,7 +41,7 @@ fn on_v1_in(folder: &Path, name: &str) -> PathBuf {
     root
 }
 
-fn on_v1(home: &Path, name: &str) -> PathBuf {
+pub(crate) fn on_v1(home: &Path, name: &str) -> PathBuf {
     on_v1_in(&home.join("AgentBundles"), name)
 }
 
@@ -51,13 +51,13 @@ fn descriptor(root: &Path, pid: u32, addr: &str) {
     write(root, "state/daemon.json", &desc.to_string());
 }
 
-struct Ran {
-    exit: i32,
-    out: String,
-    err: String,
+pub(crate) struct Ran {
+    pub(crate) exit: i32,
+    pub(crate) out: String,
+    pub(crate) err: String,
 }
 
-fn ouro_v2_with(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Ran {
+pub(crate) fn ouro_v2_with(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Ran {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
     cmd.args(args)
         .current_dir(home)
@@ -79,12 +79,12 @@ fn ouro_v2(home: &Path, args: &[&str]) -> Ran {
     ouro_v2_with(home, &[], args)
 }
 
-fn json_of(ran: &Ran) -> Value {
+pub(crate) fn json_of(ran: &Ran) -> Value {
     serde_json::from_str(ran.out.trim()).unwrap_or_else(|e| panic!("{e}: {}{}", ran.out, ran.err))
 }
 
 /// Every folder and file under `dir`, with what each file holds.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(crate) fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut found = BTreeMap::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(next) = todo.pop() {
@@ -103,7 +103,7 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 /// Runs ouro-v2 where no v1 `ouro` can be found: only the system's own folders are searched.
-fn without_v1(home: &Path, args: &[&str]) -> Ran {
+pub(crate) fn without_v1(home: &Path, args: &[&str]) -> Ran {
     #[cfg(windows)]
     let system = format!(
         "{}\\System32",

@@ -11,6 +11,7 @@
 
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+mod about_cli;
 mod acp;
 mod auto_update;
 pub mod ax;
@@ -1458,6 +1459,48 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 rollback --json",
     },
     Command {
+        name: "version",
+        aliases: &[],
+        summary: "Show which build this is, the one `rollback` returns to, and any wait before updates",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[],
+        refusals: &[],
+        example: "ouro-v2 version --json",
+    },
+    Command {
+        name: "whoami",
+        aliases: &[],
+        summary: "Show which agent a command run here is about, and the folder it lives in",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["bundle_unreadable"],
+        example: "ouro-v2 whoami --json",
+    },
+    Command {
+        name: "changelog",
+        aliases: &[],
+        summary: "Show what each release changed, newest first, up to this build",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            Flag::str_opt("from", "Only releases after this version, such as v2-2.0.1"),
+            Flag::str_opt(
+                "agent",
+                "Taken because `ouro changelog` takes it; the notes are the same for every agent",
+            ),
+        ],
+        refusals: &[],
+        example: "ouro-v2 changelog --from v2-2.0.1",
+    },
+    Command {
         name: "help",
         aliases: &[],
         summary: "List every command, or show what one command does and takes (--json for the machine-readable catalog)",
@@ -1850,7 +1893,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
             status_daemon: std::cell::OnceCell::new(),
             json,
             command: "version".into(),
-            invoked_as: "version".into(),
+            invoked_as: "--version".into(),
             args: BTreeMap::new(),
             flags: BTreeMap::new(),
         });
@@ -5608,29 +5651,11 @@ fn execute(
         return help(p.args.get("command").map(String::as_str));
     }
 
-    if p.command == "version" {
-        let text = ouro_core::build::describe(TOOL_NAME);
-        let mut out = OutcomeBuilder::done("version", &text);
-        out.postcondition = Postcondition {
-            checked: true,
-            holds: Some(true),
-            how: "reported compiled ouro-v2 version".into(),
-        };
-        let mut info = ouro_daemon::installation::current();
-        info["tool"] = json!(TOOL_NAME);
-        if p.json
-            && let Ok(dir) = updater::default_install_dir()
-        {
-            let (kept, hold) =
-                previous::info(&dir, ouro_core::Clock::now_ms(&ouro_core::SystemClock));
-            info["previous"] = kept;
-            info["hold"] = hold;
-        }
-        out.data = Some(info);
-        return Ok(ExecResult::Outcome {
-            outcome: Box::new(out),
-            text,
-        });
+    match p.command.as_str() {
+        "version" => return Ok(about_cli::version(p)),
+        "whoami" => return about_cli::whoami(p),
+        "changelog" => return about_cli::changelog(p),
+        _ => {}
     }
 
     if p.command == "rollback" {

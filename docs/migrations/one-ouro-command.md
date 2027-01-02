@@ -22,6 +22,7 @@ Each command is in one row, and the row says one of these:
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
+| `version`, `whoami`, `changelog` | In ouro-v2 | `version` is about ouro-v2's own builds, and `changelog` has its own releases' notes. |
 | `help` | In ouro-v2 | Each program lists its own commands. The Node program's list goes with it. |
 | `approve`, `promises` | In ouro-v2 | Other words for `approvals` and `obligations`. |
 
@@ -45,7 +46,6 @@ Each command is in one row, and the row says one of these:
 
 | Commands | What becomes of them | Notes |
 |---|---|---|
-| `version`, `whoami`, `changelog` | To build | Which builds are here, which agent this is, and what changed. `ouro-v2 --version` gives its own build alone. |
 | `msg` | To build | `run-turn` does the job. People, scripts and other programs already type `msg`, so the name stays. |
 | `event`, `event submit` | To build | Adds an outside event to the agent's events, where a watch it set can match it. |
 | `connect`, `account`, `account ensure` | To build | On a Mac, `senses --connect` sets up each channel, and `auth` stores a search key. What is missing is the guided choice, the questions it asks, the test of a search key before it is saved, and setup on other systems. |

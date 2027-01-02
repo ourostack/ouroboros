@@ -825,7 +825,13 @@ describe("commands that find the agent, and v1's own ones asked of an agent on o
 
   it("sends `ouro logs` to doctor where every agent runs on ouro-v2, and shows v1's log anywhere else", async () => {
     const tailLogs = vi.fn()
-    await expect(cli(home({ slugger: "v2" }), { tailLogs }).run("logs")).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("Run: ouro doctor") })
+    const root = home({ slugger: "v2" })
+    const logs = () => cli(root, { tailLogs }).run("logs")
+    await expect(logs()).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringMatching(/log this shows\. Doctor says .*Run: ouro doctor$/) })
+    const log = path.join(root, "slugger.ouro", "state", "daemon.log")
+    fs.mkdirSync(path.dirname(log), { recursive: true })
+    fs.writeFileSync(log, "")
+    await expect(logs()).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringContaining(`ouro-v2's own is in ${log}. Doctor`) })
     expect(tailLogs).not.toHaveBeenCalled()
     await cli(home({ slugger: "v2", butler: "v1" }), { tailLogs }).run("logs")
     expect(tailLogs).toHaveBeenCalledTimes(1)

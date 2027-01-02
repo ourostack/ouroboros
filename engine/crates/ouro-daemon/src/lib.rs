@@ -182,6 +182,7 @@ pub use sense_bridge::{
     host_config_from_daemon, sense_token_path, senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
+pub use version_notice::{ReleaseNotes, release_notes};
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;

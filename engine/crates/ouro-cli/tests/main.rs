@@ -5,6 +5,7 @@ mod patience;
 #[cfg(windows)]
 mod windows_vault_auth;
 
+mod about_cli;
 mod acp_workspace;
 mod ax_conformance;
 mod backup_cli;

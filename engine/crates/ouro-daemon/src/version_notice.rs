@@ -7,7 +7,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ContentBlock, Message};
 use ouro_mind::now::gist;
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -123,13 +123,19 @@ const UNRELEASED: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Default, Deserialize)]
 struct Changelog {
-    versions: Vec<Entry>,
+    versions: Vec<ReleaseNotes>,
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    version: String,
-    changes: Vec<String>,
+/// One release's change notes, each on a line of its own.
+#[derive(Deserialize, Serialize)]
+pub struct ReleaseNotes {
+    pub version: String,
+    pub changes: Vec<String>,
+}
+
+/// The notes of this release and the ones before it, newest first. A build no release made has none.
+pub fn release_notes() -> Vec<ReleaseNotes> {
+    changelog().versions
 }
 
 /// What this release and the ones before it changed, as its release job collected it.
