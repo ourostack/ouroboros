@@ -341,6 +341,8 @@ fn a_danger_nobody_answered_is_looked_at_again_at_its_time() {
         let call = format!("/tool family_request {how}");
         let mut turn = TurnRequest::new("desktop:owner", &call);
         turn.trust = Trust::Family;
+        // Two turns at one moment would be the same turn.
+        w.clock.advance(10);
         w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
         w.arc().dangers_since(0).unwrap().remove(0)
     };
