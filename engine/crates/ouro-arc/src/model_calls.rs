@@ -47,7 +47,7 @@ pub struct Spent {
     pub account: Option<String>,
     pub model: String,
     pub calls: u64,
-    /// Calls whose tokens the provider reported, which are all that `tokens` adds up.
+    /// Calls whose input and output the provider reported, which are all that `tokens` adds up.
     pub counted: u64,
     pub tokens: CallTokens,
     /// Calls with a known price, which are all that `usd` adds up.
@@ -144,12 +144,13 @@ impl ArcStore {
     fn spent(&self, since_ms: u64, session: Option<&str>) -> Result<Vec<Spent>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
-                "WITH calls AS (SELECT *, input_tokens IS NOT NULL AND cached_tokens IS NOT NULL \
-                 AND cache_write_tokens IS NOT NULL AND output_tokens IS NOT NULL AS counted \
-                 FROM model_calls WHERE started_ms >= ?1 AND (?2 IS NULL OR session = ?2 \
+                "WITH calls AS (SELECT *, fresh IS NOT NULL AND output_tokens IS NOT NULL AS counted \
+                 FROM (SELECT *, coalesce(input_tokens, max(0, total_input_tokens \
+                 - coalesce(cached_tokens, 0) - coalesce(cache_write_tokens, 0))) AS fresh \
+                 FROM model_calls) WHERE started_ms >= ?1 AND (?2 IS NULL OR session = ?2 \
                  OR substr(session, 1, length(?2) + 5) = ?2 || '/sub-')) \
                  SELECT job, account, coalesce(actual_model, model), count(*), sum(counted), \
-                 coalesce(sum(CASE WHEN counted THEN input_tokens END), 0), \
+                 coalesce(sum(CASE WHEN counted THEN fresh END), 0), \
                  coalesce(sum(CASE WHEN counted THEN cached_tokens END), 0), \
                  coalesce(sum(CASE WHEN counted THEN cache_write_tokens END), 0), \
                  coalesce(sum(CASE WHEN counted THEN output_tokens END), 0), \
@@ -181,12 +182,13 @@ impl ArcStore {
     pub fn job_hours_since(&self, since_ms: u64) -> Result<Vec<JobHour>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
-                "WITH calls AS (SELECT *, input_tokens IS NOT NULL AND cached_tokens IS NOT NULL \
-                 AND cache_write_tokens IS NOT NULL AND output_tokens IS NOT NULL AS counted \
-                 FROM model_calls WHERE started_ms >= ?1) \
+                "WITH calls AS (SELECT *, fresh IS NOT NULL AND output_tokens IS NOT NULL AS counted \
+                 FROM (SELECT *, coalesce(input_tokens, max(0, total_input_tokens \
+                 - coalesce(cached_tokens, 0) - coalesce(cache_write_tokens, 0))) AS fresh \
+                 FROM model_calls) WHERE started_ms >= ?1) \
                  SELECT job, started_ms / ?2, count(*), sum(counted), \
                  coalesce(sum(CASE WHEN counted THEN \
-                 input_tokens + cached_tokens + cache_write_tokens + output_tokens END), 0), \
+                 fresh + coalesce(cached_tokens, 0) + coalesce(cache_write_tokens, 0) + output_tokens END), 0), \
                  count(usd), total(usd) \
                  FROM calls GROUP BY 1, 2 ORDER BY 1, 2",
             )?;

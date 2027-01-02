@@ -98,7 +98,7 @@ fn older_call_rows_stay_unknown_and_turn_activity_survives_call_updates() {
 }
 
 #[test]
-fn partial_usage_stays_unknown_and_out_of_complete_usage_totals() {
+fn usage_without_cache_counts_is_totalled_and_usage_without_output_is_not() {
     use ouro_arc::{ModelCallRow, query_readonly_sql};
     use ouro_core::exec::{ReportedUsage, Usage};
 
@@ -106,6 +106,13 @@ fn partial_usage_stays_unknown_and_out_of_complete_usage_totals() {
     let store = store_in(b.path());
     for (id, tokens) in [
         ("unknown", None),
+        (
+            "no-output",
+            Some(ReportedUsage {
+                total_input_tokens: Some(50),
+                ..ReportedUsage::default()
+            }),
+        ),
         (
             "partial",
             Some(ReportedUsage {
@@ -139,13 +146,13 @@ fn partial_usage_stays_unknown_and_out_of_complete_usage_totals() {
             .unwrap();
     }
     let spent = store.spent_since(0).unwrap().remove(0);
-    assert_eq!((spent.calls, spent.counted), (3, 1));
+    assert_eq!((spent.calls, spent.counted), (4, 2));
     assert_eq!(
         (spent.tokens.input, spent.tokens.cached, spent.tokens.output),
-        (6, 3, 2)
+        (15, 3, 5)
     );
     let hours = store.job_hours_since(0).unwrap().remove(0);
-    assert_eq!((hours.calls, hours.counted, hours.tokens), (3, 1, 11));
+    assert_eq!((hours.calls, hours.counted, hours.tokens), (4, 2, 23));
     drop(store);
     let store = store_in(b.path());
     let rows = query_readonly_sql(
