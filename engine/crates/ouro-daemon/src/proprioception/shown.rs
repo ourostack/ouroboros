@@ -19,6 +19,7 @@ use super::seals::Seal;
 use super::steering::Steering;
 use crate::heart::copies::from_abroad;
 use crate::heart::hand_off::{job_in, of};
+use crate::heart::keep_checking;
 use crate::sense_bridge::transport_in;
 use ouro_arc::{
     ArcStore, KIND_HABITS, KIND_SCHEDULED_TASKS, Moment, Place, ScheduledTask, parse_iso8601_utc_ms,
@@ -468,7 +469,23 @@ impl Shown {
     /// may, as before places were kept, unless some place is sealed.
     pub(crate) fn session(&self, arc: &ArcStore, session: &str) -> bool {
         !self.keeps_chat_of(arc, session)
+            && !self.checks_held_card(arc, session)
             && (self.seal.as_ref()).is_none_or(|seal| seal.session(arc, session))
+    }
+
+    /// Whether `session` is a check of a card that isn't shown here.
+    fn checks_held_card(&self, arc: &ArcStore, session: &str) -> bool {
+        let id = turn_of(session).strip_prefix("scheduled:");
+        let Some(id) = id.filter(|id| !self.all() && keep_checking::is_check(id)) else {
+            return false;
+        };
+        let task = arc.get_scheduled_task(id);
+        task.is_ok_and(|task| task.is_some_and(|task| self.is_of_held_card(arc, &task.body)))
+    }
+
+    fn is_of_held_card(&self, arc: &ArcStore, task: &ScheduledTask) -> bool {
+        let held = |card| !self.held_cards(arc).is_ok_and(|held| !held.contains(card));
+        keep_checking::card_checked(task).is_some_and(held)
     }
 
     /// Whether a limit holds back the chat behind `session`.
@@ -483,6 +500,7 @@ impl Shown {
         self.all()
             || self.saved_from(arc, KIND_SCHEDULED_TASKS, &task.id, by.is_some())
                 && by.is_none_or(|by| self.session(arc, by))
+                && !self.is_of_held_card(arc, task)
     }
 
     /// Whether the place the `kind` record `id` was saved from may be shown here. When nothing was

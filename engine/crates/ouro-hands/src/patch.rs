@@ -679,6 +679,21 @@ fn apply_hunks(display_path: &str, original: &str, hunks: &[Hunk]) -> Result<Str
     Ok(join_lines(&lines, trailing_newline, line_ending))
 }
 
+/// The files that `patch` writes, each with the one it was moved from. None when it can't be read,
+/// for then it isn't applied.
+pub fn files_written(patch: &str) -> Vec<(String, Option<String>)> {
+    let ops = parse_patch(patch).unwrap_or_default().into_iter();
+    ops.filter_map(|op| match op {
+        FileOp::Add { path, .. } => Some((path, None)),
+        FileOp::Delete { .. } => None,
+        FileOp::Update { path, move_to, .. } => Some(match move_to {
+            Some(to) => (to, Some(path)),
+            None => (path, None),
+        }),
+    })
+    .collect()
+}
+
 fn parse_patch(raw: &str) -> Result<Vec<FileOp>, String> {
     let normalized = raw.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();

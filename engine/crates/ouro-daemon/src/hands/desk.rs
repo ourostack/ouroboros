@@ -81,55 +81,67 @@ fn lock() -> Lock {
     serde_json::from_str(include_str!("../../desk.lock.json")).expect("desk.lock.json is valid")
 }
 
-/// The folders of the cards that `call` writes, when it is for a tool of one of the desks.
-pub(crate) fn cards_written(call: &ToolCall) -> Vec<String> {
+/// A card, by its folder, with the one whose words it takes over.
+type Written = (String, Option<String>);
+
+/// Which tool of one of the desks `call` is for.
+fn desk_tool(call: &ToolCall) -> Option<&str> {
+    let (server, tool) = call.name.strip_prefix("mcp__")?.split_once("__")?;
     // Another desk's server is `desk-<name>`.
-    let Some((server, tool)) = (call.name.strip_prefix("mcp__")).and_then(|n| n.split_once("__"))
-    else {
-        return Vec::new();
-    };
-    if server == BROWSER || server != SERVER && !server.starts_with("desk-") {
-        return Vec::new();
-    }
-    let text = |field: &str| call.input[field].as_str();
-    match tool {
+    (server != BROWSER && (server == SERVER || server.starts_with("desk-"))).then_some(tool)
+}
+
+/// The cards that `call` writes, when it is for a tool of one of the desks.
+pub(crate) fn cards_written(call: &ToolCall) -> Vec<Written> {
+    let text = |field: &str| call.input[field].as_str().map(str::to_owned);
+    match desk_tool(call).unwrap_or_default() {
         "task_create" | "task_update" | "task_archive" | "task_signoff" => {
-            text("slug").map(str::to_owned).into_iter().collect()
+            let from = text("slug");
+            let to = ["into_task", "to_slug"].into_iter().filter_map(text);
+            let to = to.map(|to| (to, from.clone()));
+            to.chain(from.clone().map(|card| (card, None))).collect()
         }
         "desk_save" => {
             let files = call.input["files"].as_array().into_iter().flatten();
             let files = files.filter_map(|file| file["path"].as_str());
             let paths = call.input["paths"].as_array().into_iter().flatten();
             (paths.filter_map(Value::as_str).chain(files))
-                .filter_map(card_at)
+                .filter_map(|path| Some((card_at(path)?, None)))
                 .collect()
         }
         _ => Vec::new(),
     }
 }
 
-/// The folders of the cards whose page or log `call` writes as a file.
-fn card_files_written(call: &ToolCall) -> Vec<String> {
+/// The card that `answer` to `call` says it wrote: Desk gives a new card another name when the one
+/// it was given is taken, and a handle names a card without saying its folder.
+pub(crate) fn card_answered(call: &ToolCall, answer: &str) -> Option<Written> {
+    let field = match desk_tool(call)? {
+        "task_create" => "\"path\":",
+        "task_update" if call.input["handle"].is_string() => "\"to\":",
+        _ => return None,
+    };
+    let (_, rest) = answer.split_once(field)?;
+    let path = rest.trim_start().strip_prefix('"')?.split('"').next()?;
+    let card = card_at(path).or_else(|| path.rsplit('/').next().map(str::to_owned))?;
+    Some((card, None))
+}
+
+/// The cards whose page or log `call` writes as a file.
+fn card_files_written(call: &ToolCall) -> Vec<Written> {
     let text = |field: &str| call.input[field].as_str();
-    match call.name.as_str() {
+    let files = match call.name.as_str() {
         "write_file" | "append_file" | "edit_file" => {
-            text("path").and_then(card_at).into_iter().collect()
+            let path = text("path").map(str::to_owned);
+            path.map(|path| (path, None)).into_iter().collect()
         }
-        "apply_patch" => {
-            let files = [
-                "*** Add File: ",
-                "*** Update File: ",
-                "*** Move to: ",
-                "+++ ",
-            ];
-            let lines = text("patch").unwrap_or_default().lines();
-            lines
-                .filter_map(|line| files.iter().find_map(|f| line.strip_prefix(f)))
-                .filter_map(|path| card_at(path.trim()))
-                .collect()
-        }
+        "apply_patch" => ouro_hands::patch::files_written(text("patch").unwrap_or_default()),
         _ => Vec::new(),
-    }
+    };
+    let card = |(path, from): (String, Option<String>)| {
+        Some((card_at(&path)?, from.as_deref().and_then(card_at)))
+    };
+    files.into_iter().filter_map(card).collect()
 }
 
 /// `tools`, keeping which chat each card they write as a file is from.
@@ -510,6 +522,55 @@ mod tests {
         skill(&root.join("skills"), "mine", "from Desk");
         fs::write(root.join(STAMP), json!({"tree": lock().tree}).to_string()).unwrap();
         home
+    }
+
+    fn call(name: &str, input: Value) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            input,
+        }
+    }
+
+    #[test]
+    fn a_card_written_by_any_patch_that_applies_is_known() {
+        let card = "desk/home/picnic/task.md";
+        for (patch, from) in [
+            (
+                format!(
+                    "--- a/{card}\t2027-01-01\n+++ b/{card}\t2027-01-02\n@@ -1 +1 @@\n-a\n+b\n"
+                ),
+                None,
+            ),
+            (
+                format!("--- /dev/null\n+++ \"b/{card}\"\n@@ -0,0 +1 @@\n+a\n"),
+                None,
+            ),
+            (
+                format!("*** Begin Patch\n*** Add File:{card}\n+a\n*** End Patch\n"),
+                None,
+            ),
+            (
+                format!(
+                    "diff --git a/desk/home/boat/task.md b/{card}\nsimilarity index 100%\n\
+                     rename from desk/home/boat/task.md\nrename to {card}\n"
+                ),
+                Some("boat".to_owned()),
+            ),
+        ] {
+            let written = card_files_written(&call("apply_patch", json!({"patch": patch})));
+            assert_eq!(written, [("picnic".to_owned(), from)], "{patch}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_desk_gave_another_name_is_known_by_that_one() {
+        let made = call("mcp__desk__task_create", json!({"slug": "picnic"}));
+        let answer = r#"{"status": "created", "path": "home/picnic-2/task.md", "cards_already_there": [{"path": "home/picnic/task.md"}]}"#;
+        let card = Some(("picnic-2".to_owned(), None));
+        assert_eq!(card_answered(&made, answer), card);
+        let refused = "task_create: `slug` is required";
+        assert_eq!(card_answered(&made, refused), None);
     }
 
     fn agent(config: serde_json::Value) -> tempfile::TempDir {

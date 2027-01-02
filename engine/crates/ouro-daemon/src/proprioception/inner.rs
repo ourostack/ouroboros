@@ -56,7 +56,15 @@ pub(crate) fn with_desk(
             disk_of(view.bundle_root),
             model.cached_token_expiry_ms(),
             &|| match view.shown.unplaced() {
-                true => notes::past(view.bundle_root, now_ms, &notes::on_github),
+                true => {
+                    let held = view.shown.held_cards(view.arc);
+                    let mut past = notes::past(view.bundle_root, now_ms, &notes::on_github);
+                    past.retain(|past| {
+                        let shown = |card| held.as_ref().is_ok_and(|held| !held.contains(card));
+                        past.card().is_none_or(shown)
+                    });
+                    past
+                }
                 // A note says nothing of the chat it came from.
                 false => Vec::new(),
             },

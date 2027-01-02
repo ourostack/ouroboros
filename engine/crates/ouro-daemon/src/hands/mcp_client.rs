@@ -4087,6 +4087,11 @@ impl ToolExecutor for McpClientTools {
             store.keep_card_places(&super::desk::cards_written(call), ctx);
         }
         let out = self.run(call, ctx, cancel, None);
+        if let Some(store) = self.store.get()
+            && let Some(card) = super::desk::card_answered(call, &out.content)
+        {
+            store.keep_card_places(&[card], ctx);
+        }
         // Also after an error: a call that ran out of time may have written its card.
         if names_server(&call.name, super::desk::SERVER)
             && let Some(tell) = self.desk_changed.get()

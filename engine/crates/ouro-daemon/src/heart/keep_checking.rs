@@ -17,6 +17,16 @@ const TASK: &str = "check-";
 pub(crate) fn is_check(id: &str) -> bool {
     id.starts_with(TASK)
 }
+
+/// What the title of such a check starts with; the card's id comes after it.
+const TITLE: &str = "Keep checking ";
+
+/// The folder of the card that `task` is a check of.
+pub(crate) fn card_checked(task: &ouro_arc::ScheduledTask) -> Option<&str> {
+    let card = is_check(&task.id).then(|| task.title.strip_prefix(TITLE))??;
+    card.rsplit('/').next()
+}
+
 /// How often to check when the card's `Every:` can't be read, so that a slip there doesn't leave
 /// it unchecked. The plan for #4137 chose a day on 2027-01-01; a guess, not measured.
 const EVERY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -307,7 +317,7 @@ impl crate::Daemon {
             // Every copy gives it the same id and no machine, so only the first in line runs it.
             let mut task = arc.wake_task(
                 task_id(&key, from),
-                format!("Keep checking {}", card.id),
+                format!("{TITLE}{}", card.id),
                 prompt(&card.id, check),
                 Trust::Family.as_str(),
                 now_ms,

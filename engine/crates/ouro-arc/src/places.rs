@@ -120,8 +120,13 @@ fn line_key(machine: &str, line: &str) -> String {
     format!("lines/{}", sha256_hex(known_by.as_bytes()))
 }
 
-/// A card is known by its folder alone: its track can get another name.
+/// A card is known by its folder alone: its track can get another name. Each machine has records
+/// of its own, as for a line.
 const CARDS: &str = "cards/";
+
+fn card_key(machine: &str, card: &str) -> String {
+    format!("{CARDS}{}/{card}", sha256_hex(machine.as_bytes()))
+}
 
 // Both a kind (obligations/inner) and an id may contain slashes.
 fn record_key(kind: &str, id: &str) -> String {
@@ -150,6 +155,25 @@ impl Tx<'_> {
             rusqlite::params![SOURCES, record_key(kind, id)],
         )?;
         Ok(())
+    }
+
+    fn card_places(&self) -> Result<Vec<(String, BTreeSet<Place>)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT substr(id, ?2), body FROM arc_records
+             WHERE kind = ?1 AND id >= ?3 AND id < ?4",
+        )?;
+        // `0` is the character after `/`.
+        let end = CARDS.replace('/', "0");
+        let before = card_key("", "").len() + 1;
+        let mut rows = stmt.query(rusqlite::params![SOURCES, before, CARDS, end])?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next()? {
+            let places = serde_json::from_slice(row.get_ref(1)?.as_bytes().unwrap_or_default());
+            // What a later build wrote is from a place this one doesn't know.
+            let places = places.unwrap_or_else(|_| BTreeSet::from([Place::Unknown]));
+            cards.push((row.get(0)?, places));
+        }
+        Ok(cards)
     }
 
     fn saved_source(&self, kind: &str, id: &str) -> Result<Source> {
@@ -195,47 +219,39 @@ impl ArcStore {
             .unwrap_or_default()
     }
 
-    /// Keeps that the chat behind `ctx` is about to write each of `cards`, by folder; other chats
-    /// may have written one too. Not being able to is no reason to refuse the work.
-    pub fn keep_card_places(&self, cards: &[String], ctx: &ToolContext) {
+    /// Keeps that the chat behind `ctx` writes each of `cards`, by folder; other chats may have
+    /// written one too. A card that takes over the words of another, which is named beside it, is
+    /// from that one's places as well. Not being able to is no reason to refuse the work.
+    pub fn keep_card_places(&self, cards: &[(String, Option<String>)], ctx: &ToolContext) {
         if cards.is_empty() {
             return;
         }
         let place = self.tool_source(ctx, 0).place;
-        let _ = self.transaction(|tx| {
-            for card in cards {
-                let key = format!("{CARDS}{card}");
+        for (card, taken_from) in cards {
+            // Each by itself, so that a name that can't be kept loses no other card its place.
+            let _ = self.transaction(|tx| {
+                let key = card_key(&remembered(tx)?.unwrap_or_default(), card);
                 let kept = tx.get_record(SOURCES, &key)?;
-                let places = kept.and_then(|kept| serde_json::from_value(kept.body).ok());
-                let mut places: BTreeSet<Place> = places.unwrap_or_default();
-                if places.insert(place.clone()) {
+                let kept = kept.and_then(|kept| serde_json::from_value(kept.body).ok());
+                let kept: BTreeSet<Place> = kept.unwrap_or_default();
+                let mut places = kept.clone();
+                places.insert(place.clone());
+                if let Some(from) = taken_from {
+                    let all = tx.card_places()?.into_iter();
+                    places.extend(all.filter(|(card, _)| card == from).flat_map(|(_, at)| at));
+                }
+                if places != kept {
                     tx.put_record(SOURCES, &key, &serde_json::to_value(places)?)?;
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
     }
 
-    /// Each card's folder with the places it was written from, as far as this machine knows: what
-    /// another machine or another program wrote on it isn't there.
+    /// Each card's folder with places it was written from, as far as this machine knows: what
+    /// another program wrote on it isn't there. A card is there once for each machine.
     pub fn card_places(&self) -> Result<Vec<(String, BTreeSet<Place>)>> {
-        self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "SELECT substr(id, ?2), body FROM arc_records
-                 WHERE kind = ?1 AND id >= ?3 AND id < ?4",
-            )?;
-            // `0` is the character after `/`.
-            let end = CARDS.replace('/', "0");
-            let mut rows = stmt.query(rusqlite::params![SOURCES, CARDS.len() + 1, CARDS, end])?;
-            let mut cards = Vec::new();
-            while let Some(row) = rows.next()? {
-                let places = serde_json::from_slice(row.get_ref(1)?.as_bytes().unwrap_or_default());
-                // What a later build wrote is from a place this one doesn't know.
-                let places = places.unwrap_or_else(|_| BTreeSet::from([Place::Unknown]));
-                cards.push((row.get(0)?, places));
-            }
-            Ok(cards)
-        })
+        self.read_transaction(|tx| tx.card_places())
     }
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {

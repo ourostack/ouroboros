@@ -898,6 +898,63 @@ fn a_card_the_desks_own_tools_write_keeps_its_chat() {
 }
 
 #[test]
+fn a_card_that_takes_over_a_held_one_is_held_too() {
+    for field in ["into_task", "to_slug"] {
+        let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+        let root = home.d.bundle().root();
+        write(root, "desk/home/picnic/task.md", PICNIC);
+        other_cards(&home);
+        let update = |who: &str, input| {
+            let call = ToolCall {
+                id: "c1".into(),
+                name: "mcp__desk__task_update".into(),
+                input,
+            };
+            let ctx = ToolContext {
+                bundle_id: "test".into(),
+                session_id: format!("imessage:chat-{who}"),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            };
+            home.d.mcp_tools().execute(&call, &ctx);
+        };
+        update("Mum", json!({"slug": "boat"}));
+        assert!(sees_picnic(&home, "Pia", "Pia"));
+        update("pat", json!({"slug": "boat", field: "picnic"}));
+        assert!(!sees_picnic(&home, "Pia", "Pia"), "{field}");
+        assert!(sees_picnic(&home, "Mum", "Mum"), "{field}");
+    }
+}
+
+#[test]
+fn a_running_check_of_a_held_card_is_not_named_elsewhere() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    picnic(&home, "Mum", "Mum", ("write_file", "content"));
+    let arc = home.d.arc_store().unwrap();
+    let title = "Keep checking home/picnic".to_owned();
+    let mut task = arc.wake_task(
+        "check-abc-def".into(),
+        title,
+        "Look.".into(),
+        "family",
+        T1430,
+    );
+    task.one_shot = false;
+    arc.create_local_task(&task, None).unwrap();
+    home.told("scheduled:check-abc-def", None, "the harbour lamp");
+    for (who, friend, sees) in [("Pia", "Pia", false), ("pat", "owner", true)] {
+        let session = format!("imessage:chat-{who}");
+        let listed = called(&home, &session, friend, "list_scheduled_tasks", json!({}));
+        assert_eq!(listed.contains("home/picnic"), sees, "{who}: {listed}");
+        let run = json!({"session": "scheduled:check-abc-def"});
+        let read = called(&home, &session, friend, "peek_session", run);
+        assert_eq!(read.contains("harbour lamp"), sees, "{who}: {read}");
+    }
+}
+
+#[test]
 fn a_lesson_noted_in_a_held_chat_is_not_quoted_elsewhere() {
     let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
     let tacit = "- Label every spare key with the door it opens.\n\

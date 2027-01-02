@@ -93,6 +93,16 @@ pub(crate) struct Past {
     pub ago: Option<String>,
 }
 
+impl Past {
+    /// The folder of the card it is on.
+    pub(crate) fn card(&self) -> Option<&str> {
+        self.place.strip_prefix(CARD)?.rsplit('/').next()
+    }
+}
+
+/// What the place of a note on a card starts with.
+const CARD: &str = "card ";
+
 impl std::fmt::Display for Past {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.place, self.what)?;
@@ -155,7 +165,7 @@ fn notes(root: &Path) -> Vec<Note> {
             let track = dir.parent().map(name).unwrap_or_default();
             let steps = card.lines().filter(|l| l.starts_with("**Next step:**"));
             notes.extend(steps.map(|line| Note {
-                place: format!("card {track}/{}", name(&dir)),
+                place: format!("{CARD}{track}/{}", name(&dir)),
                 text: line.into(),
                 repos: repos.clone(),
                 file: None,
