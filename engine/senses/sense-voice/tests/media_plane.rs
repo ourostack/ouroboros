@@ -4065,6 +4065,9 @@ fn after_the_opening_the_model_answers_by_itself() {
         "+15550142",
         OPENING,
         "at eight or nine",
+        "each new person starts with \"Hi, I'm a digital assistant,\"",
+        "If asked, you're an AI assistant.",
+        "the one you rang is theirs",
     ] {
         assert!(brief.contains(part), "no {part:?} in {brief}");
     }
