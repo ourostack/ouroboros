@@ -68,7 +68,13 @@ fn check(card: &str) -> Option<Check> {
         return None;
     }
     let lines = card.lines().skip_while(|l| l.trim_end() != SECTION).skip(1);
-    let section = lines.take_while(|l| !l.starts_with("## "));
+    let mut next_step = false;
+    let section = lines.take_while(|l| !l.starts_with("## ")).filter(|l| {
+        // Desk puts the card's next step at its end, so here when this is the last section. It
+        // changes with the work, and would pass for somebody asking for another check.
+        next_step = l.starts_with("**Next step:**") || next_step && !l.trim().is_empty();
+        !next_step
+    });
     let section = section.collect::<Vec<_>>().join("\n");
     let section = section.trim();
     if section.is_empty() {
