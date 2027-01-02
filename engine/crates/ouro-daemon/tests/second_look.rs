@@ -495,10 +495,14 @@ impl ModelExecutor for Noting {
 #[test]
 fn who_writes_while_a_note_is_written_out_is_answered_after_it() {
     let found = || Ok(say("Milk too."));
-    for (look, sent) in [
-        (found as fn() -> Reply, &[NOTE, "Milk too."][..]),
+    let asks = ("did we get milk?", "did we get milk?");
+    // Only a picture, which is read as its name.
+    let picture = ("", "fridge.png");
+    for ((text, read), look, sent) in [
+        (asks, found as fn() -> Reply, &[NOTE, "Milk too."][..]),
+        (picture, found, &[NOTE, "Milk too."]),
         // The note was their answer.
-        (rest, &[NOTE]),
+        (asks, rest, &[NOTE]),
     ] {
         let (begun, at_note) = channel();
         let (go, wait) = channel();
@@ -521,15 +525,19 @@ fn who_writes_while_a_note_is_written_out_is_answered_after_it() {
             .unwrap();
         at_note.recv_timeout(crate::patience::PATIENCE).unwrap();
         let teams = w.teams.as_ref().unwrap();
-        teams.nora_sends("m1", "did we get milk?");
+        let mut meta = json!({"message_id": "m1"});
+        if text.is_empty() {
+            meta["attachment_errors"] = json!([{"name": "fridge.png", "reason": "cut off"}]);
+        }
+        teams.nora_sends_with(text, meta);
         go.send(()).unwrap();
         teams.idle();
         assert_eq!(w.sent(), sent);
         // It was asked once whether the note still goes, and looked once.
         let asked = w.model.prompts();
         assert_eq!(asked.len(), 2, "{asked:#?}");
-        assert!(asked[0].contains("did we get milk?") && asked[0].contains("SEND"));
+        assert!(asked[0].contains(read) && asked[0].contains("SEND"));
         let looks = w.looks();
-        assert!(looks[0].contains("- \"did we get milk?\"\n"), "{looks:#?}");
+        assert!(looks[0].contains(read), "{looks:#?}");
     }
 }
