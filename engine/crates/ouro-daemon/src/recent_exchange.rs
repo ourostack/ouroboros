@@ -1959,6 +1959,9 @@ mod tests {
         assert!(their_words(&history, "k").is_empty());
         history.push(Message::user_text("You there?"));
         assert_eq!(their_words(&history, "k"), ["You there?"]);
+        // A look that goes on after a restart quotes what it did before, and not what came since.
+        history.push(Message::user_text(format!("{GO_ON}.]\n\n{look}")));
+        assert_eq!(their_words(&history, "k"), ["You there?"]);
     }
 
     #[test]
