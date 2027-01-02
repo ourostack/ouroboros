@@ -8581,21 +8581,25 @@ impl Daemon {
         cfg
     }
 
-    /// What `first_look` runs with in the turn for `req`, or `None` where it isn't offered: in a chat
-    /// or a call, somebody would wait for it. Like a handed-off job's look, it is shown no board and
-    /// no card.
+    /// What `first_look` runs with in the turn for `req`, or `None` where it isn't offered: somebody
+    /// in a messaging app or a call would wait for it, and so would an agent that asks. A mail may take
+    /// minutes and can't be unsent, so its turn has the tool. Like a handed-off job's look, it is
+    /// shown no board and no card.
     fn first_look_config(
         &self,
         req: &TurnRequest,
         turn: &TurnConfig,
         now_ms: u64,
     ) -> Option<TurnConfig> {
-        let sense = turn_sense(req);
+        // A turn that goes on after a yes has no transport: its session says which chat it is.
+        let named = || req.session.split(':').next().unwrap_or_default();
+        let sense = req.transport.as_deref().unwrap_or_else(named);
+        let waited_for = HANDS_OFF_IN.contains(&sense)
+            || matches!(sense, "a2a" | "mcp" | "subagent")
+            || sense.starts_with("voice");
         let offered = heart::fresh_look::offered_in(&req.session)
             && req.trust > Trust::Stranger
-            && !HANDS_OFF_IN.contains(&sense)
-            && !sense.starts_with("voice")
-            && sense != "subagent";
+            && !waited_for;
         offered.then(|| {
             let mut bare = TurnRequest::new(&req.session, "");
             (bare.trust, bare.lane) = (req.trust, req.lane);
