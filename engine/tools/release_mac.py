@@ -3,12 +3,15 @@
 
 GitHub's Macs take most of an hour to come. A release used to ask for its own only once the one before it was out, so a
 merged fix waited twice (#5558). Now every push to main asks at once, and whichever Mac comes first builds the newest
-engine change on main that isn't released. The other systems build each push as it lands, since those machines come at once.
+engine change on main that isn't released. The merge queue's own run has built that very commit for the other systems, or still is, so
+the release takes those programs. A push builds them only when the queue doesn't have them (ourostack/.github#922).
 
   release_mac.py version                 the version HEAD is released as, and the release that already has it
+  release_mac.py queue --commit <c>      the queue's run that has its Linux and Windows programs, or nothing
   release_mac.py take --run <this run>   the commit this Mac should build, or nothing
-  release_mac.py wait --run <its run>    until the other systems' builds of that commit have passed. With --commit <it>, or until
-                                         a release has it, and says which
+  release_mac.py wait --run <its run>    until the other systems' builds of that commit have passed. With --commit <it>, also when
+                                         the queue has them, and then it says which run, or until a release has it, and says which
+  release_mac.py fetch --run <the queue's> --commit <c> --to <folder>   those programs, each saying that its commit is on main
 
 Two Macs that come in the same moment can take the same commit. That costs one Mac, and the second to finish publishes nothing.
 """
@@ -17,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +79,50 @@ def took(commit):
     return [a["workflow_run"]["id"] for a in api(f"actions/artifacts?name=mac-takes-{commit}&per_page=100")["artifacts"]]
 
 
+def the_queues(commit):
+    """The merge queue's own run that has this commit's Linux and Windows programs, or is still making them. None when nothing says it
+    is, when anything in it failed or was cancelled, and when its programs are gone. It passed every check a push's own builds do."""
+    import release_ahead as ahead  # it imports this file
+    found = ahead.from_the_queue(commit)
+    if not found:
+        return None
+    run_id, passed = found
+    if passed:
+        there = {a["name"] for a in api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"] if not a["expired"]}
+        has_them = {f"ahead-{target}-{commit}" for target in ahead.OTHER_TARGETS} <= there
+    else:
+        # None is listed until it knows whether there's anything to build.
+        others = [j for j in jobs(run_id) if OTHERS.match(j["name"])]
+        has_them = bool(others) and all(j["conclusion"] in (None, "success") for j in others)
+    return run_id if has_them else None
+
+
+def left_to_the_queue(others):
+    """Whether a push built nothing for the other systems. GitHub lists a job that never started under the name in the workflow, with
+    `${{ matrix.target }}` still in it."""
+    return bool(others) and all(j["conclusion"] == "skipped" for j in others)
+
+
+def fetch(run_id, commit, folder):
+    """The queue's programs of this commit, a folder for each system, checked and stamped by the code that does it for a release that was
+    ready when it landed."""
+    import release_ahead as ahead
+    for target in ahead.OTHER_TARGETS:
+        there = os.path.join(folder, target)
+        for pause in (5, 15, 30, None):
+            try:
+                ahead.fetch(run_id, f"ahead-{target}-{commit}", there)
+                break
+            except subprocess.CalledProcessError as error:
+                if pause is None:
+                    raise
+                print(f"{target}: {error.stderr or error}; asking again in {pause} s", file=sys.stderr)
+                shutil.rmtree(there, ignore_errors=True)
+                time.sleep(pause)
+    ahead.MAC_TARGETS = ()  # those come from the Mac that took the commit, and say so already
+    ahead.stamp_all(folder, commit, run("git", "rev-parse", "refs/remotes/origin/main"), version(commit))
+
+
 def why_not(push, this_run):
     """Why this push shouldn't be built here, as (whether an older one might, the reason), or None to build it."""
     commit = push["head_sha"]
@@ -89,7 +137,8 @@ def why_not(push, this_run):
         return True, LOOKING
     if ends[AHEAD] == "success" and ends[NUMBER] == "skipped":
         return False, "it was built before it landed, and is published"
-    if any(j["conclusion"] not in (None, "success") for j in its if OTHERS.match(j["name"])):
+    others = [j for j in its if OTHERS.match(j["name"])]
+    if not the_queues(commit) if left_to_the_queue(others) else any(j["conclusion"] not in (None, "success") for j in others):
         return True, "another system's build of it didn't pass"
     for other in took(commit):
         ends = {j["name"]: j for j in jobs(other)}
@@ -130,29 +179,40 @@ def take(this_run):
 
 
 def wait(run_id, minutes, commit=None, pause=20):
-    """Until every other system's build of that push has passed, or the commit is out in a release, which it answers. One that
-    failed, or never started, stops the release.
+    """Until every other system's build of that push has passed, or the commit is out in a release. It answers that release, and the
+    queue's run when the push left those builds to it. One that failed, or never started, stops the release.
+
+    That's also so when the queue's run fails after its push counted on it. Nothing is built again then: what failed is the same check
+    of the same commit, and the next push's release has the change too, as when a push's own builds fail. Of the 19 pushes on 2 January
+    2027 that had such a run, 16 had passed by 16:45 UTC and 3 were still going.
 
     Time in a line for a machine doesn't count. It did, and on 2 January 2027 two finished Mac builds were thrown away for
     checks that passed 10 and 13 minutes later. The minutes are for a job that runs without ending, or that isn't
     listed though nothing waits in line and nothing starts or ends."""
-    seen, since = None, {}
+    queue, seen, since = None, None, {}
     while True:
         if commit:
             # A try that fails is made again at the next look.
             subprocess.run(["git", "fetch", "--quiet", "origin", "refs/tags/v2-*:refs/tags/v2-*"])
             if tag := released(commit):
                 print(f"{commit[:9]} is in {tag} already.", file=sys.stderr)
-                return tag
+                return tag, None
         its = jobs(run_id)
         others = [j for j in its if OTHERS.match(j["name"])]
+        if commit and left_to_the_queue(others):
+            queue = the_queues(commit)
+            if not queue:
+                raise SystemExit(f"::error::The queue's run doesn't have {commit[:9]}'s Linux and Windows programs any more, or didn't pass, so this isn't released. The next push is.")
+            print(f"Its Linux and Windows builds are in the queue's run {queue}.", file=sys.stderr)
+            run_id, seen, since = queue, None, {}
+            continue
         bad = [j["name"] for j in others if j["status"] == "completed" and j["conclusion"] != "success"]
         if bad:
             raise SystemExit(f"::error::{', '.join(bad)} didn't pass in run {run_id}, so this isn't released. The next push is.")
         left = [j["name"] for j in others if j["status"] != "completed"]
         left += sorted(set(CHECKS) - {j["name"] for j in others})
         if not left:
-            return None
+            return None, queue
         # The others are listed once their version is known, and that job stands in a line too.
         now, at = {j["name"]: j["status"] for j in its if j["name"] == NUMBER or OTHERS.match(j["name"])}, time.monotonic()
         in_line = {name for name, status in now.items() if status not in ("in_progress", "completed")}
@@ -169,21 +229,27 @@ def wait(run_id, minutes, commit=None, pause=20):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["version", "take", "wait"])
+    parser.add_argument("what", choices=["version", "queue", "take", "wait", "fetch"])
     parser.add_argument("--run", type=int)
     parser.add_argument("--commit")
+    parser.add_argument("--to")
     parser.add_argument("--minutes", type=int, default=STILL)
     args = parser.parse_args()
     if args.what == "version":
         print(f"version={version('HEAD')}")
         print(f"released={released('HEAD') or ''}")
+    elif args.what == "queue":
+        print(f"queue={the_queues(args.commit) or ''}")
     elif args.what == "take":
         found = take(args.run)
         print(f"commit={found[0] if found else ''}")
         print(f"run={found[1] if found else ''}")
         print(f"version={version(found[0]) if found else ''}")
+    elif args.what == "fetch":
+        fetch(args.run, args.commit, args.to)
     else:
-        print(f"released={wait(args.run, args.minutes, args.commit) or ''}")
+        tag, queue = wait(args.run, args.minutes, args.commit)
+        print(f"released={tag or ''}\nqueue={queue or ''}")
 
 
 if __name__ == "__main__":

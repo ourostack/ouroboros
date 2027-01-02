@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """What a release Mac takes, against a real git history and a made-up GitHub."""
 
+import io
 import os
 import re
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
+import release_ahead
 import release_mac as r
 
-HERE, OTHER = 900, 901
+HERE, OTHER, QUEUE = 900, 901, 902
 
 
 def job(name, status="completed", conclusion="success"):
@@ -18,6 +21,31 @@ def job(name, status="completed", conclusion="success"):
 
 
 PASSED = [job(r.AHEAD), job("resolve release version"), job("build (x86_64-unknown-linux-gnu)"), job("container (amd64)")]
+# What GitHub lists for jobs that never started (run 53314665558). Their names keep what would have filled them in.
+SKIPPED = [job(name, conclusion="skipped") for name in ("build (${{ matrix.target }}${{ (matrix.half && format(', {0}', matrix.half)) }})",
+                                                        "container (${{ matrix.arch }})", "check (${{ matrix.target }})")]
+LEFT_TO_THE_QUEUE = [job(r.AHEAD), job(r.NUMBER), *SKIPPED]
+
+
+class GitHub:
+    """The merge queue's runs of some commits, each {id, head_sha, conclusion, jobs, artifacts}."""
+
+    def __init__(self, *runs):
+        self.runs = runs
+
+    def __call__(self, path):
+        if path.startswith("actions/workflows/"):
+            workflow, commit, event = re.match(r"actions/workflows/(.+)/runs\?head_sha=(\w+)&event=(\w+)", path).groups()
+            assert (workflow, event) == (r.WORKFLOW, "merge_group")
+            return {"workflow_runs": [{"id": run["id"], "head_sha": commit, "event": event, "conclusion": run["conclusion"],
+                                       "status": "completed" if run["conclusion"] else "in_progress"} for run in self.runs if run["head_sha"] == commit]}
+        its = next(run for run in self.runs if run["id"] == int(path.split("/")[2]))
+        return {"artifacts": [{"name": name, "expired": name in its.get("expired", ())} for name in its["artifacts"]]} if "/artifacts" in path else {"jobs": its["jobs"]}
+
+
+def queue_run(commit, conclusion="success", jobs=None, **more):
+    jobs = [*PASSED[1:], *map(job, r.CHECKS)] if jobs is None else jobs
+    return {"id": QUEUE, "head_sha": commit, "conclusion": conclusion, "jobs": jobs, "artifacts": [f"ahead-{t}-{commit}" for t in release_ahead.OTHER_TARGETS], **more}
 
 
 class Take(unittest.TestCase):
@@ -38,6 +66,7 @@ class Take(unittest.TestCase):
         self.addCleanup(sha.stop)
         self.jobs = {}  # run: its jobs
         self.takes = {}  # commit: the runs whose Mac took it
+        self.queue = GitHub()
 
     def commit(self):
         self.git("commit", "-q", "--allow-empty", "-m", "a change")
@@ -48,13 +77,15 @@ class Take(unittest.TestCase):
         runs = [{"id": i, "head_sha": self.commits[i], "created_at": f"2026-12-30T10:0{i}:00Z"} for i in pushes or range(1, len(self.commits))]
 
         def api(path):
+            if "event=merge_group" in path or f"runs/{QUEUE}" in path or f"runs/{QUEUE + 1}" in path:
+                return self.queue(path)
             if path.startswith("actions/workflows/"):
                 return {"workflow_runs": runs}
             if path.startswith("actions/artifacts"):
                 commit = path.split("mac-takes-")[1].split("&")[0]
                 return {"artifacts": [{"workflow_run": {"id": i}} for i in self.takes.get(commit, [])]}
             return {"jobs": self.jobs.get(int(path.split("/")[2]), PASSED)}
-        with mock.patch.object(r, "api", api):
+        with mock.patch.object(r, "api", api), mock.patch.object(release_ahead, "api", api):
             found = r.take(HERE)
         return found and self.commits.index(found[0])
 
@@ -121,6 +152,20 @@ class Take(unittest.TestCase):
         self.jobs[3] = [job(r.AHEAD, conclusion="failure"), job("build (x86_64-unknown-linux-gnu)", "queued"), job(r.MAC, "in_progress")]
         self.assertEqual(self.take(), 3)
 
+    def test_one_whose_other_builds_were_left_to_the_queue_can_be_taken(self):
+        self.jobs[3] = LEFT_TO_THE_QUEUE
+        for its in queue_run(self.commits[3]), queue_run(self.commits[3], None, [*PASSED[1:], job(r.CHECKS[0], "queued")]):
+            with self.subTest(its["conclusion"]):
+                self.queue = GitHub(its)
+                self.assertEqual(self.take(), 3)
+
+    def test_one_that_the_queue_then_didnt_pass_lets_the_one_before_it_out(self):
+        self.jobs[3] = self.jobs[2] = LEFT_TO_THE_QUEUE
+        for conclusion in "failure", "cancelled":
+            with self.subTest(conclusion):
+                self.queue = GitHub(queue_run(self.commits[3], conclusion), queue_run(self.commits[2], id=QUEUE + 1))
+                self.assertEqual(self.take(), 2)
+
     def test_it_waits_to_hear_whether_the_newest_was_built_ahead(self):
         looking = [], [job(r.AHEAD, "in_progress")], [job(r.AHEAD)]
         published = [job(r.AHEAD), job(r.NUMBER, conclusion="skipped"), job("build (${{ matrix.target }})", conclusion="skipped")]
@@ -148,7 +193,7 @@ class Take(unittest.TestCase):
     def test_the_release_stops_waiting_once_a_newer_one_that_came_out_meanwhile_has_it(self):
         self.git("tag", "v2-2.0.69", self.commits[3])
         with mock.patch.object(r, "jobs", return_value=[job("check (x86_64-unknown-linux-gnu)", "queued")]):
-            self.assertEqual(r.wait(3, 0, self.commits[2]), "v2-2.0.69")
+            self.assertEqual(r.wait(3, 0, self.commits[2]), ("v2-2.0.69", None))
 
     def test_the_release_waits_for_a_check_that_github_doesnt_list_yet(self):
         checks = ["check (x86_64-unknown-linux-gnu)", "check (aarch64-unknown-linux-gnu)", "check (x86_64-pc-windows-msvc)"]
@@ -204,13 +249,15 @@ class Wait(unittest.TestCase):
     """Against a clock that only sleeping moves."""
 
     def wait(self, begins, jobs_at, out=lambda now: None, commit=None):
-        """(what it answers, when)."""
+        """(the release that has it, when). It never looked at the queue's run."""
         now = [clock(begins)]
         with mock.patch.object(r.time, "monotonic", lambda: now[0]), mock.patch.object(r.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)), \
                 mock.patch.object(r, "jobs", lambda _: jobs_at(now[0])), mock.patch.object(r, "released", lambda _: out(now[0])), \
                 mock.patch.object(r.subprocess, "run"):
             try:
-                return r.wait(3, r.STILL, commit), now[0]
+                tag, queue = r.wait(3, r.STILL, commit)
+                self.assertIsNone(queue)
+                return tag, now[0]
             finally:
                 self.ended = now[0]
 
@@ -272,6 +319,198 @@ class Wait(unittest.TestCase):
         for name in "resolve-version", "build-binaries", "check-binaries", "build-container":
             self.assertLess(limit(name), r.STILL)
         self.assertEqual(limit("release"), 360)  # GitHub's most: a shorter one would end the wait for a machine
+
+
+# The five releases that were open at once on 2 January 2027, 16:38 UTC (ourostack/.github#922). For each: when its push decided what to
+# build, and when the last jobs of the queue's own run of that commit got in line, began and ended ("": not yet when this was read, at
+# 16:46:51). Every one of them started four builds, three checks and two containers of its own. All the builds of each queue run had passed.
+OPEN_AT_ONCE = {
+    "05d55aa63": ("16:13:48", {WINDOWS: ("15:53:29", "16:17:14", "16:18:06"), ARM: ("15:53:29", "16:06:48", "16:07:14"), LINUX: ("15:53:29", "16:19:12", "16:25:11")}),
+    "713863abc": ("16:30:01", {WINDOWS: ("15:54:49", "16:23:03", "16:24:04"), ARM: ("15:54:49", "16:06:18", "16:06:52"), LINUX: ("15:54:49", "16:22:11", "16:28:02")}),
+    "709a752bf": ("16:43:15", {WINDOWS: ("16:37:11", "", ""), ARM: ("16:37:11", "16:44:55", "16:45:22"), LINUX: ("16:37:11", "16:42:38", "")}),
+    "9efb52fb0": ("16:43:28", {WINDOWS: ("16:37:00", "", ""), ARM: ("16:37:00", "16:42:47", "16:43:12"), LINUX: ("16:37:00", "16:43:39", "")}),
+    "9fb1c98be": ("16:45:03", {WINDOWS: ("16:38:34", "", ""), ARM: ("16:38:34", "16:45:54", "16:46:08"), LINUX: ("16:38:34", "16:46:04", "")}),
+}
+BUILDS = [job(r.NUMBER), *(job(f"build ({t})") for t in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc, ouro-v2", "x86_64-pc-windows-msvc, senses")),
+          job("container (amd64)"), job("container (arm64)")]
+
+
+def at_that_time(commit, checks, now):
+    later = lambda text: clock(text) if text else 10**9
+    jobs = [job(name, "queued" if now < later(began) else "in_progress" if now < later(ended) else "completed") for name, (_, began, ended) in checks.items()]
+    passed = all(j["conclusion"] for j in jobs)
+    return queue_run(commit, "success" if passed else None, [*BUILDS, *jobs], **({} if passed else {"artifacts": []}))
+
+
+class LeftToTheQueue(unittest.TestCase):
+    def ask(self, *runs, commit="abc"):
+        with mock.patch.object(r, "api", GitHub(*runs)), mock.patch.object(release_ahead, "api", GitHub(*runs)):
+            return r.the_queues(commit)
+
+    def test_none_of_the_five_open_at_once_builds_again_what_the_queue_has(self):
+        for commit, (decided, checks) in OPEN_AT_ONCE.items():
+            with self.subTest(commit):
+                self.assertEqual(self.ask(at_that_time(commit, checks, clock(decided)), commit=commit), QUEUE)
+
+    def test_it_builds_when_the_queue_has_nothing_to_give(self):
+        going = [*BUILDS, job(LINUX, "queued")]
+        for why, runs in {
+            "no run": [],
+            "another commit's": [queue_run("def")],
+            "failed": [queue_run("abc", "failure")],
+            "cancelled": [queue_run("abc", "cancelled")],
+            "still going, and a check failed": [queue_run("abc", None, [*going, job(WINDOWS, conclusion="failure")])],
+            "still going, and a container failed": [queue_run("abc", None, [*going, job("container (arm64)", conclusion="failure")])],
+            "hasn't decided whether it builds": [queue_run("abc", None, [job(r.NUMBER, "queued")])],
+            "had nothing to build": [queue_run("abc", "success", [job(r.NUMBER), *SKIPPED], artifacts=[])],
+            "its programs are gone": [queue_run("abc", expired=[f"ahead-{WINDOWS[7:-1]}-abc"])],
+            "one was never handed over": [queue_run("abc", artifacts=[f"ahead-{LINUX[7:-1]}-abc", f"ahead-{ARM[7:-1]}-abc"])],
+        }.items():
+            with self.subTest(why):
+                self.assertIsNone(self.ask(*runs))
+
+    def test_one_that_passed_counts_beside_one_that_didnt(self):
+        self.assertEqual(self.ask(queue_run("abc", "cancelled") | {"id": OTHER}, queue_run("abc")), QUEUE)
+
+    def wait(self, begins, runs_at, push=LEFT_TO_THE_QUEUE, out=lambda now: None):
+        now = [clock(begins)]
+        api = lambda path: GitHub(*runs_at(now[0]))(path) if "merge_group" in path or f"runs/{QUEUE}/" in path else {"jobs": push}
+        with mock.patch.object(r.time, "monotonic", lambda: now[0]), mock.patch.object(r.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)), \
+                mock.patch.object(r, "api", api), mock.patch.object(release_ahead, "api", api), mock.patch.object(r, "released", lambda _: out(now[0])), mock.patch.object(r.subprocess, "run"):
+            try:
+                return r.wait(3, r.STILL, "abc")
+            finally:
+                self.ended = now[0]
+
+    def test_the_release_waits_for_the_queues_run_and_says_which(self):
+        for commit in "05d55aa63", "713863abc":
+            decided, checks = OPEN_AT_ONCE[commit]
+            with self.subTest(commit):
+                self.assertEqual(self.wait(decided, lambda now: [at_that_time("abc", checks, now)]), (None, QUEUE))
+                self.assertLessEqual(self.ended - max(clock(decided), clock(checks[LINUX][2])), 60)
+
+    def test_a_queue_run_that_fails_late_ends_the_release_at_once(self):
+        decided, checks = OPEN_AT_ONCE["05d55aa63"]
+        for end in "failure", "cancelled", "timed_out":
+            def runs(now):
+                its = at_that_time("abc", checks, now)
+                return [its if its["conclusion"] is None else its | {"conclusion": "failure", "jobs": [*its["jobs"][:-1], job(LINUX, conclusion=end)]}]
+            with self.subTest(end), self.assertRaisesRegex(SystemExit, f"x86_64-unknown-linux-gnu.* didn't pass in run {QUEUE}"):
+                self.wait(decided, runs)
+            self.assertLessEqual(self.ended - clock(checks[LINUX][2]), 60)
+
+    def test_one_that_had_failed_before_the_release_looked_ends_it_too(self):
+        for runs in [], [queue_run("abc", "failure")], [queue_run("abc", "success", [job(r.NUMBER), *SKIPPED], artifacts=[])]:
+            with self.assertRaisesRegex(SystemExit, "queue.*isn't released"):
+                self.wait("16:30:01", lambda _: runs)
+            self.assertEqual(self.ended, clock("16:30:01"))
+
+    def test_it_ends_quietly_when_a_newer_release_has_it(self):
+        decided, checks = OPEN_AT_ONCE["709a752bf"]
+        newer = lambda now: "v2-2.0.1500" if now > clock("17:00:00") else None
+        self.assertEqual(self.wait(decided, lambda now: [at_that_time("abc", checks, now)], out=newer), ("v2-2.0.1500", None))
+
+    def test_the_pushs_own_builds_are_used_when_it_has_them(self):
+        self.assertEqual(self.wait("16:30:01", lambda _: self.fail("it asked about the queue"), [*PASSED, *map(job, r.CHECKS)]), (None, None))
+
+    def test_what_it_fetches_says_its_on_main_and_a_lost_answer_isnt_the_end(self):
+        names, main, commit = ["ouro-v2", "ouro-sense"], "b" * 40, "a" * 40
+        record = lambda name, *fields: b"\x1eouro-v2-build:" + (b"" if name == "ouro-v2" else name.encode() + b":") + "|".join(fields).encode() + b"\x1e"
+        files, asked = "0" * 40 + "," + "1" * 40, []
+
+        def gh(*command):
+            if command[0] == "git":
+                return main
+            asked.append(command)
+            artifact, folder = command[command.index("--name") + 1], command[-1]
+            if len(asked) == 1:
+                os.makedirs(os.path.join(folder, "half"))
+                raise subprocess.CalledProcessError(1, command)
+            os.makedirs(folder)
+            for name in names:
+                with open(os.path.join(folder, name + (".exe" if "windows" in artifact else "")), "wb") as file:
+                    file.write(b"code" + record(name, commit, "", "", "false", "v2-2.0.99", "", files, "," * 84) + b"more")
+
+        with tempfile.TemporaryDirectory() as there, mock.patch.object(r, "run", gh), mock.patch.object(release_ahead.numbers, "run", gh), \
+                mock.patch.object(r, "version", return_value="v2-2.0.99"), mock.patch.object(release_ahead, "on_main", return_value=True), \
+                mock.patch.object(release_ahead, "MAC_TARGETS", release_ahead.MAC_TARGETS), mock.patch.object(r.time, "sleep"), \
+                mock.patch.dict(os.environ, GITHUB_REPOSITORY="o/r"), mock.patch("builtins.open", self.inventory(names)):
+            r.fetch(QUEUE, commit, there)
+            self.assertEqual({a[a.index("--name") + 1] for a in asked}, {f"ahead-{t}-{commit}" for t in release_ahead.OTHER_TARGETS})
+            self.assertTrue(all(str(QUEUE) in a for a in asked))
+            self.assertEqual(sorted(os.listdir(there)), sorted(release_ahead.OTHER_TARGETS))
+            for target in release_ahead.OTHER_TARGETS:
+                for name in names:
+                    with open(os.path.join(there, target, name + (".exe" if "windows" in target else "")), "rb") as file:
+                        self.assertEqual(file.read(), b"code" + record(name, commit, main, "true", "false", "v2-2.0.99", commit, files, "") + b"more")
+
+    @staticmethod
+    def inventory(names):
+        real = open
+        return lambda path, *more, **rest: io.StringIO("\n".join(names)) if str(path).endswith("release-binaries.txt") else real(path, *more, **rest)
+
+
+class Workflow(unittest.TestCase):
+    """The lines of the workflow that decide and use what release_mac.py answers."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.github/workflows", r.WORKFLOW)) as file:
+            cls.jobs = {b.split(":")[0]: b for b in re.split(r"\n  (?=[a-z-]+:\n)", file.read())}
+
+    def step(self, job_, name):
+        step = next(s for s in self.jobs[job_].split("\n      - ") if f"name: {name}\n" in s)
+        return textwrap.dedent(re.search(r"\n        run: (?:&\S+ )?\|\n((?:          .*\n|\n)*)", step + "\n")[1])
+
+    def number(self, answer, **env):
+        """What `resolve-version` answers, with a git and a python3 of our own."""
+        script = re.sub(r"\$\{\{.*?\}\}", "false", self.step("resolve-version", "Number this commit"))
+        with tempfile.TemporaryDirectory() as there:
+            for name, lines in {"python3": f'case "$*" in *" version") echo version=v2-2.0.99; echo released= ;; *" queue "*) {answer} ;; *changed*) echo changed=true ;; esac',
+                                "timeout": 'shift; exec "$@"'}.items():
+                with open(os.path.join(there, name), "w") as file:
+                    file.write(f"#!/bin/bash\n{lines}\n")
+                os.chmod(os.path.join(there, name), 0o755)
+            out = os.path.join(there, "out")
+            env = {"PATH": f"{there}:{os.environ['PATH']}", "RUNNER_TEMP": there, "GITHUB_OUTPUT": out, "GITHUB_SHA": "a" * 40, "GITHUB_REF": "refs/heads/main", "BASE": "", **env}
+            subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, check=True, capture_output=True)
+            with open(out) as file:
+                return dict(line.split("=", 1) for line in file.read().split())
+
+    def test_a_push_builds_only_what_the_queue_doesnt_have(self):
+        self.assertEqual(self.number("echo queue=902", GITHUB_EVENT_NAME="push"), {"version": "v2-2.0.99", "publish": "true", "build": "false"})
+        # Also when GitHub doesn't answer: building it once too often is better than not at all.
+        for answer in "echo queue=", "exit 1":
+            self.assertEqual(self.number(answer, GITHUB_EVENT_NAME="push")["build"], "true")
+
+    def test_mains_caches_are_made_again_when_a_system_has_none(self):
+        """A push that leaves its builds to the queue saves no cache, so a Linux one that GitHub threw away would stay away."""
+        script = self.step("ahead", "Say whether the libraries changed")
+        for gone, changed in ((), ""), (("x86_64-unknown-linux-gnu",), "libraries=changed\n"), (("x86_64-pc-windows-msvc",), "libraries=changed\n"):
+            with self.subTest(gone), tempfile.TemporaryDirectory() as there:
+                for name, lines in {"git": "exit 0", "gh": f'case "$2" in {"|".join(f"*release-{t}-" for t in gone) or "none"}) echo 0 ;; *) echo 1 ;; esac'}.items():
+                    with open(os.path.join(there, name), "w") as file:
+                        file.write(f"#!/bin/bash\n{lines}\n")
+                    os.chmod(os.path.join(there, name), 0o755)
+                out = os.path.join(there, "out")
+                open(out, "w").close()
+                subprocess.run(["bash", "-eo", "pipefail", "-c", script], check=True, env={"PATH": f"{there}:{os.environ['PATH']}", "GITHUB_OUTPUT": out, "GITHUB_REPOSITORY": "o/r", "BEFORE": "a"})
+                with open(out) as file:
+                    self.assertEqual(file.read(), changed)
+
+    def test_the_release_takes_them_from_one_place_or_the_other(self):
+        release = self.jobs["release"]
+        when = {name: re.search(rf"name: {name}\n +if: (.+)", release)[1] for name in
+                ("Take its Linux and Windows programs from the queue's run", "Check that they say what they are", "Package them", "Download its Linux and Windows archives")}
+        self.assertEqual(list(when.values()), ["env.COMMIT && env.QUEUE"] * 3 + ["env.COMMIT && !env.QUEUE"])
+        self.assertLess(release.index("name: Package them"), release.index("name: Check that all five are here"))
+
+    def test_nothing_else_asks_about_the_queue(self):
+        for env, build, publish in (({"GITHUB_EVENT_NAME": "workflow_dispatch"}, "true", "true"), ({"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/main/x"}, "true", "false"),
+                                    ({"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/branch"}, "true", "false")):
+            with self.subTest(env):
+                its = self.number("echo asked >&2; exit 9", **env)
+                self.assertEqual((its["build"], its["publish"]), (build, publish))
 
 
 if __name__ == "__main__":
