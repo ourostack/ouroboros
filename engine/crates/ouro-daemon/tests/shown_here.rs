@@ -78,6 +78,38 @@ fn mums(room: &str) -> Value {
     kept
 }
 
+/// Mum writes in `chat`, which `people` read.
+fn group(d: &Daemon, chat: &str, people: &[&str], at_ms: u64) {
+    let people: Vec<_> = people
+        .iter()
+        .map(|id| format!("{id}@example.com"))
+        .collect();
+    let payload = json!({"sense_id": "imessage", "params": {
+        "conversation_id": chat, "transport": "imessage",
+        "sender_external_id": "Mum@example.com",
+        "content_blocks": [{"kind": "text", "text": "hello all"}],
+        "transport_meta": {"is_group": true, "participant_count": people.len(),
+            "participants": people}}});
+    let event = ouro_arc::InboundEvent {
+        transport: "imessage",
+        idempotency_key: &format!("imessage:{chat}:{at_ms}"),
+        payload: &payload,
+    };
+    let arc = d.arc_store().unwrap();
+    arc.record_inbound(&event, at_ms).unwrap();
+}
+
+/// A job that writes to `chat`, asked for in the owner's.
+fn job_for(home: &Home, id: &str, chat: Option<&str>) {
+    let task = json!({"id": id, "title": "Ask", "prompt": "Ask how they are",
+        "schedule": AT, "next_run_ms": T1430 + 3_600_000, "last_run_ms": null, "enabled": true,
+        "one_shot": true, "target_sense": chat.map(|_| "imessage"), "target_conversation_id": chat,
+        "created_by_session": "imessage:chat-pat", "status": "active", "trust": "family"});
+    let arc = home.d.arc_store().unwrap();
+    arc.create_scheduled_task(&serde_json::from_value(task).unwrap())
+        .unwrap();
+}
+
 impl Home {
     fn sees(&self, session: &str, friend: Option<&str>) -> String {
         self.clock.advance(1);
@@ -191,32 +223,13 @@ fn a_job_that_writes_to_somebody_is_shown_what_they_may_see() {
 
 #[test]
 fn somebody_who_was_there_can_hear_it_again() {
-    let group = |d: &Daemon, people: &[&str]| {
-        let people: Vec<_> = people
-            .iter()
-            .map(|id| format!("{id}@example.com"))
-            .collect();
-        let payload = json!({"sense_id": "imessage", "params": {
-            "conversation_id": "chat-Mum", "transport": "imessage",
-            "sender_external_id": "Mum@example.com",
-            "content_blocks": [{"kind": "text", "text": LIMIT}],
-            "transport_meta": {"is_group": true, "participant_count": people.len(),
-                "participants": people}}});
-        let arc = d.arc_store().unwrap();
-        let event = ouro_arc::InboundEvent {
-            transport: "imessage",
-            idempotency_key: "imessage:group",
-            payload: &payload,
-        };
-        arc.record_inbound(&event, T1430 + 5).unwrap();
-    };
     // Said where Pia and Kit read along, so both heard it. Without Pia there, she didn't.
     for (there, hears) in [
         (["Mum", "Pia", "Kit"].as_slice(), true),
         (&["Mum", "Kit"], false),
     ] {
         let home = home(|_, d| {
-            group(d, there);
+            group(d, "chat-Mum", there, T1430 + 5);
             let mut kept = mums("imessage:chat-Mum");
             kept["evidence"][0]["at"] = json!("2026-12-20T14:30:00.005Z");
             json!([kept])
@@ -224,4 +237,61 @@ fn somebody_who_was_there_can_hear_it_again() {
         let seen = home.chat("Pia");
         assert_eq!(seen.contains(SECRET), hears, "{there:?}: {seen}");
     }
+}
+
+#[test]
+fn a_job_for_a_group_with_somebody_unknown_in_it_is_shown_nothing_kept() {
+    let home = home(|_, d| {
+        group(d, "chat-group", &["pat", "stranger"], T1430 + 5);
+        json!([mums("imessage:chat-Mum")])
+    });
+    job_for(&home, "for-group", Some("chat-group"));
+    job_for(&home, "for-nobody-yet", Some("chat-new"));
+    job_for(&home, "for-pat", Some("chat-pat"));
+    for (job, shows) in [
+        ("for-group", false),
+        ("for-nobody-yet", false),
+        ("for-pat", true),
+    ] {
+        let seen = home.sees(&format!("scheduled:{job}"), None);
+        assert_eq!(seen.contains(SECRET), shows, "{job}: {seen}");
+        assert_eq!(seen.contains(LIMIT), shows, "{job}: {seen}");
+    }
+}
+
+#[test]
+fn a_job_handed_off_to_answer_somebody_is_shown_what_they_may_see() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    job_for(&home, "answers-pia", None);
+    let arc = home.d.arc_store().unwrap();
+    let job = json!({"asker": "habit:round", "job": "Ask", "done_when": "asked",
+        "answer_to": {"sense": "imessage", "conversation_id": "chat-Pia"}});
+    arc.put_record(ouro_arc::KIND_HAND_OFFS, "answers-pia", &job)
+        .unwrap();
+    let seen = home.sees("scheduled:answers-pia", None);
+    assert!(!seen.contains(SECRET) && !seen.contains(LIMIT), "{seen}");
+}
+
+#[test]
+fn a_limit_that_starts_later_is_kept_by_then() {
+    let home = home(|_, _| {
+        let mut later = mums("imessage:chat-Mum");
+        later["validFrom"] = json!("2026-12-25T00:00:00.000Z");
+        json!([later])
+    });
+    assert!(!home.chat("Pia").contains(SECRET));
+}
+
+/// Pia read that there is something not to tell her, which doesn't give her the chat that says what.
+#[test]
+fn hearing_of_a_secret_does_not_open_the_chat_it_was_told_in() {
+    let home = home(|_, d| {
+        group(d, "chat-group", &["Mum", "Pia"], T1430 + 5);
+        let mut kept = mums("imessage:chat-Mum");
+        let again = json!({"room": "imessage:chat-group", "at": "2026-12-20T14:30:00.005Z"});
+        kept["evidence"].as_array_mut().unwrap().push(again);
+        json!([kept])
+    });
+    let seen = home.chat("Pia");
+    assert!(!seen.contains(SECRET) && seen.contains(LIMIT), "{seen}");
 }

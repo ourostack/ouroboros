@@ -68,9 +68,12 @@ pub(super) fn stated(bundle_root: &Path) -> impl Iterator<Item = Value> + use<> 
     kept.filter(|i| i["kind"] == "limit" && i["basis"] == "stated")
 }
 
-pub(super) fn holds_now(limit: &Value, now_ms: u64) -> bool {
-    ms(limit["validFrom"].as_str()).is_none_or(|from| from <= now_ms)
-        && ms(limit["validUntil"].as_str()).is_none_or(|until| now_ms < until)
+fn holds_now(limit: &Value, now_ms: u64) -> bool {
+    ms(limit["validFrom"].as_str()).is_none_or(|from| from <= now_ms) && !is_over(limit, now_ms)
+}
+
+pub(super) fn is_over(limit: &Value, now_ms: u64) -> bool {
+    ms(limit["validUntil"].as_str()).is_some_and(|until| until <= now_ms)
 }
 
 /// A local Family turn can name agents as subjects and speakers. A board names only people.
