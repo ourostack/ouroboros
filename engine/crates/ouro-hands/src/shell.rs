@@ -358,6 +358,7 @@ impl ShellTools {
                 .jobs
                 .start(&spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
+            cancel.acted();
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
             return match monitor.register(
@@ -390,6 +391,7 @@ impl ShellTools {
                 .jobs
                 .start_as(planned, &spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
+            cancel.acted();
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
@@ -588,6 +590,7 @@ fn start_apart(apart: &RunsApart, asked: &Asked, cancel: &CancelToken) -> Option
     let Ok(mut process) = run.spawn() else {
         return never_began(command);
     };
+    cancel.acted();
     drop(over);
     let since = Instant::now();
     while command.stands() == Stands::Waits
@@ -666,6 +669,7 @@ fn told(
         content: body.to_string(),
         is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
         media: Vec::new(),
+        activity_tracked: true,
     }
 }
 
@@ -818,12 +822,20 @@ impl ToolExecutor for ShellTools {
                 job.map(|job| self.show_job(&job, ctx.trust.is_guest(), 8000))
             }
             "job_kill" => ctx.needs_friend("job_kill").and_then(|()| {
-                let job = self.jobs.kill(&self.job(&call.input, ctx)?.job_id);
-                Ok(self.show_job(&job.map_err(|e| e.to_string())?, ctx.trust.is_guest(), 2000))
+                let (job, killed) = self
+                    .jobs
+                    .kill_if_running(&self.job(&call.input, ctx)?.job_id)
+                    .map_err(|e| e.to_string())?;
+                if killed {
+                    cancel.acted();
+                }
+                Ok(self.show_job(&job, ctx.trust.is_guest(), 2000))
             }),
             other => Err(format!("unknown tool `{other}`")),
         };
-        result.unwrap_or_else(ToolOutcome::error)
+        result
+            .unwrap_or_else(ToolOutcome::error)
+            .with_tracked_activity()
     }
 }
 
