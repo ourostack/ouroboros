@@ -81,6 +81,9 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 pub const DARK_AFTER: u32 = 3;
 /// What this watch remembers, beside the tailnet watch's.
 const A2A: &str = "a2a-peers";
+/// Each peer's [`Billing`] by its DID: two peers can have one name, and neither may look free
+/// because of the other.
+const BILLING: &str = "a2a-billing";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
@@ -342,13 +345,8 @@ impl Billing {
 /// What the chat `session` shows of its peer's billing, if it is a chat with another agent.
 pub(crate) fn billing_line(bundle_root: &Path, session: &str) -> Option<&'static str> {
     let did = session.strip_prefix("a2a:")?.split('#').next()?;
-    let known: BTreeMap<String, Seen> = remembered(bundle_root, A2A);
-    peers(bundle_root)
-        .iter()
-        .find(|p| p.did == did)
-        .and_then(|p| known.get(&p.name))
-        .map_or(Billing::Unknown, |seen| seen.billing)
-        .line()
+    let known: BTreeMap<String, Billing> = remembered(bundle_root, BILLING);
+    known.get(did).copied().unwrap_or_default().line()
 }
 
 /// What the watch last saw of one peer.
@@ -363,8 +361,6 @@ pub struct Seen {
     pub machine: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
-    #[serde(default)]
-    pub billing: Billing,
     /// The agent was told that only the link to it is broken: its daemon runs.
     #[serde(default)]
     pub link_broken: bool,
@@ -1911,6 +1907,9 @@ pub fn check(
     let before = known.clone();
     let mut lines = Vec::new();
     let watched = peers(root);
+    let mut billing: BTreeMap<String, Billing> = remembered(root, BILLING);
+    let billed_before = billing.clone();
+    billing.retain(|did, _| watched.iter().any(|p| p.did == *did));
     let mut affected = Vec::new();
     let mut replaced_wakes = Vec::new();
     let (mut outage, local_usable) = match read_local_outage(root) {
@@ -1980,7 +1979,6 @@ pub fn check(
                     wake: seen.wake.clone(),
                     machine: seen.machine.clone(),
                     agent: seen.agent.clone(),
-                    billing: seen.billing,
                     doctor: seen.doctor.clone(),
                     recovery_due: seen.recovery_due || seen.dark || seen.link_broken,
                     ..Seen::default()
@@ -1992,7 +1990,7 @@ pub fn check(
                 seen.machine = machine.and_then(machine_name);
                 let agent = card["name"].as_str().filter(|n| plain(n).is_some());
                 seen.agent = agent.map(str::to_string);
-                seen.billing = Billing::on(card);
+                billing.insert(peer.did.clone(), Billing::on(card));
                 let due = |at: Option<u64>| {
                     at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
                 };
@@ -2149,6 +2147,9 @@ pub fn check(
             seen.wake = None;
         }
         save_watch(root, A2A, &known)?;
+    }
+    if billing != billed_before {
+        save_watch(root, BILLING, &billing)?;
     }
     Ok(lines)
 }
