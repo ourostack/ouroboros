@@ -82,7 +82,7 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, to_dial};
-use ouro_sense_host::host::{Host, PeerSender};
+use ouro_sense_host::host::{HandedOver, Host, PeerSender};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::outside;
 use ouro_sense_host::relay::{Handed, Relayed};
@@ -166,6 +166,13 @@ const MAIL_SENSE: &str = "mail";
 /// How far the clock of the machine a message went from may be ahead of its chat's.
 // 1 min: agent 2027-01-02, #6455, far more than clocks set over the network differ; guess
 const CLOCKS_APART: u64 = 60_000;
+
+/// How long a message waits to hear how another copy's to the same person went, while both may be
+/// at work on one thing.
+// 1 min: agent 2027-01-02, #5053, two of the copies' beats, so that it is heard even if one note
+// is lost; guess
+const SETTLES_THERE: Duration = Duration::from_secs(60);
+const SETTLES_LOOK: Duration = Duration::from_secs(1);
 /// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
 /// already under way, the decision, and each part of the sender's waiting mail, and the sense
 /// stops 15 seconds before the action's 60-second deadline to answer. Chosen by the agent fixing
@@ -1620,13 +1627,25 @@ impl DaemonTools {
         copies: &Copies,
         ctx: &ToolContext,
         to: &Destination<'_>,
-        (text, said): (&str, &str),
+        (text, said, asked_ms): (&str, &str, Option<u64>),
         this: &str,
         left: impl FnOnce(bool) -> Result<bool, String>,
     ) -> Result<(), String> {
         let (session, guest) = (&ctx.session_id, ctx.trust.is_guest());
         let (sense, chat) = (to.sense, to.conversation_id);
-        let Some(there) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
+        let look = || copies.sent_elsewhere(session, guest, sense, chat, said, asked_ms);
+        let mut there = look();
+        // The other copy is on the same thing, and says soon that its message went or that it left
+        // it to this one. Going by what it has said so far could leave this person out.
+        let began = Instant::now();
+        while asked_ms.is_some()
+            && there.as_ref().is_some_and(|there| there.wait)
+            && began.elapsed() < SETTLES_THERE
+        {
+            std::thread::sleep(SETTLES_LOOK);
+            there = look();
+        }
+        let Some(there) = there else {
             return Ok(());
         };
         if left(there.keys.iter().any(|key| key == this))? {
@@ -1654,6 +1673,76 @@ impl DaemonTools {
             shown.map(|said| said.iter().map(|s| self.redactor.redact(s)).collect());
         let said = self.redactor.redact(said);
         Err(there.instead(&said, shown.as_deref(), guest))
+    }
+
+    /// Before a message to somebody outside the chat that asked: waits while another copy, which
+    /// took over what was asked, is at work on it, and refuses once that one has finished it. When
+    /// it was asked, if two copies may be on it.
+    fn still_this_ones(
+        &self,
+        copies: &Copies,
+        ctx: &ToolContext,
+        on: Option<(&Host, &HandedOver)>,
+    ) -> Result<Option<u64>, String> {
+        let Some((host, on)) = on else {
+            return Ok(None);
+        };
+        if host.finished_elsewhere(on) {
+            let sent = copies.sends_from(&[&ctx.session_id]);
+            let sent = sent.filter(|_| !ctx.trust.is_guest());
+            let sent = sent.map_or_else(String::new, |sent| {
+                format!("\n{}", self.redactor.redact(&sent))
+            });
+            return Err(format!(
+                "not sent: your copy on another machine took over what was asked here and has \
+                 finished it. End this turn without writing to anyone.{sent}"
+            ));
+        }
+        let shared = copies.may_be_shared(on.key());
+        Ok(shared.then(|| on.asked_ms().saturating_sub(CLOCKS_APART)))
+    }
+
+    /// Has the other copies know of a message before it goes, and why they don't when they can't.
+    /// Of two copies that may both be at work on what was asked, one then knows of the other: this
+    /// one takes its message back while the other is on it, and is told once what the other sent
+    /// the same person.
+    fn announce(
+        &self,
+        copies: &Copies,
+        ctx: &ToolContext,
+        to: &Destination<'_>,
+        (text, said): (&str, &str),
+        key: &str,
+        on: Option<(&Host, &HandedOver)>,
+    ) -> Result<Option<String>, String> {
+        loop {
+            let (sense, chat) = (to.sense, to.conversation_id);
+            let told = copies.before_send(key, sense, chat, &ctx.session_id, text, said);
+            // It logs why it couldn't, and the send goes anyway.
+            let unannounced = told
+                .err()
+                .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
+            let Some((host, this)) = on else {
+                return Ok(unannounced);
+            };
+            let shared = copies.may_be_shared(this.key());
+            if shared {
+                host.hear_the_others();
+            }
+            if !host.is_still_here(this) {
+                // Before it waits: the other copy may wait to hear how this one went.
+                copies.after_send(key, true);
+                self.still_this_ones(copies, ctx, on)?;
+                continue;
+            }
+            if shared {
+                let asked = this.asked_ms().saturating_sub(CLOCKS_APART);
+                let words = (text, said, Some(asked));
+                self.not_sent_by_a_copy(copies, ctx, to, words, key, |_| Ok(false))
+                    .inspect_err(|_| copies.after_send(key, true))?;
+            }
+            return Ok(unannounced);
+        }
     }
 
     /// This message goes out now, so the next with its words is pointed out again.
@@ -1745,19 +1834,22 @@ impl DaemonTools {
                 let mut unannounced = None;
                 if let Some(copies) = told {
                     let mut again = copies.announced(&idempotency_key);
+                    let on = host.as_ref().filter(|_| !again);
+                    let on = on.and_then(|host| Some((host, host.handed_over(cancel)?)));
+                    let on = on.as_ref().map(|(host, on)| (*host, on));
+                    let asked = self.still_this_ones(copies, ctx, on)?;
                     if !again {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = |this| copies.was_left(session, key, &input, this, cancel);
-                        self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, left)?;
+                        let words = (text, said.as_str(), asked);
+                        self.not_sent_by_a_copy(copies, ctx, &to, words, key, left)?;
                     }
                     let from = &ctx.session_id;
                     again |= copies.may_be_out(from, &idempotency_key, &input);
-                    // It logs why it couldn't, and the send goes anyway.
-                    unannounced = copies
-                        .before_send(&idempotency_key, sense, conversation_id, from, text, &said)
-                        .err()
-                        .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
+                    let on = on.filter(|_| !again);
+                    let words = (text, said.as_str());
+                    unannounced = self.announce(copies, ctx, &to, words, &idempotency_key, on)?;
                     still_stands(copies, ctx, &idempotency_key, again, cancel)?;
                     self.no_longer_held(&ctx.session_id, &to, text, &said);
                 }
@@ -1884,9 +1976,14 @@ impl DaemonTools {
             }
         }
         let copies = told;
+        let begun = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
+        let on = copies.filter(|_| !begun);
+        let on = on.and_then(|_| host.handed_over(cancel));
+        let on = on.as_ref().map(|on| (&host, on));
         if let Some(copies) = copies.filter(|_| !tried) {
-            let key = &idempotency_key;
-            self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, |_| Ok(false))?;
+            let asked = self.still_this_ones(copies, ctx, on)?;
+            let (key, words) = (&idempotency_key, (text, said.as_str(), asked));
+            self.not_sent_by_a_copy(copies, ctx, &to, words, key, |_| Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
@@ -1910,12 +2007,11 @@ impl DaemonTools {
             host.before_own_send(cancel, sense, conversation_id)?;
         }
         let again = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
-        let unannounced = copies.and_then(|copies| {
-            let from = &ctx.session_id;
-            let told =
-                copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said);
-            (told.err()).map(|why| self::unannounced(ctx.trust.is_guest(), &why))
-        });
+        let words = (text, said.as_str());
+        let unannounced = copies
+            .map(|copies| self.announce(copies, ctx, &to, words, &idempotency_key, on))
+            .transpose()?
+            .flatten();
         if let Some(copies) = copies {
             still_stands(copies, ctx, &idempotency_key, again, cancel)?;
             // Only now, so a warning doesn't have the same send pointed out twice.

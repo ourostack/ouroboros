@@ -28,6 +28,21 @@ const YIELD_LOOK: Duration = Duration::from_secs(1);
 /// The most messages a copy tells of; the newest, as the older ones had their time.
 const TOLD: u32 = 50;
 
+/// The message a turn answers, which another copy can take over ([`Host::handed_over`]).
+#[derive(Clone)]
+pub struct HandedOver(Job);
+
+impl HandedOver {
+    pub fn key(&self) -> &str {
+        self.0.message()
+    }
+
+    /// When the person sent it, by their service's clock.
+    pub fn asked_ms(&self) -> u64 {
+        self.0.params.sent_at
+    }
+}
+
 /// A message whose turn is open, with what another copy needs to finish it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Unfinished {
@@ -73,8 +88,9 @@ impl Left {
         let name = &self.name;
         let mut brief = format!(
             "[Your copy on {name} got this and went quiet before it was known to be answered. \
-             Answer it here, whole. What that copy did besides isn't listed: check before you \
-             repeat anything that can't be undone.]"
+             Answer it here, whole. Messages that copy sent other people from here may be listed \
+             with this turn. Nothing else it did is: check before you repeat anything that can't \
+             be undone.]"
         );
         for (text, arrived) in &self.so_far.wrote {
             let wrote = crate::runner::Wrote {
@@ -624,6 +640,42 @@ impl Host {
         }
     }
 
+    fn opening_of(&self, token: &CancelToken) -> Option<Job> {
+        lock(&self.inner.convs).running.values().find_map(|conv| {
+            let mailbox = conv.turn.mailbox.as_ref()?;
+            let here = mailbox.token.shares_mailbox(token);
+            here.then(|| conv.turn.opening.clone())
+        })
+    }
+
+    /// What the turn that runs on `token` answers, if another copy can take that over.
+    pub fn handed_over(&self, token: &CancelToken) -> Option<HandedOver> {
+        let job = self.opening_of(token).filter(Job::is_handed_over);
+        job.map(HandedOver)
+    }
+
+    /// Before the turn that answers `on` writes to somebody else: waits while another copy, which
+    /// took the message over when this one went quiet, is at work on it. Whether that one finished
+    /// it, so that this turn has nothing left to tell anybody.
+    pub fn finished_elsewhere(&self, on: &HandedOver) -> bool {
+        let finished = self.taken_over(&on.0);
+        if !finished {
+            self.answers_itself(&on.0.key);
+        }
+        finished
+    }
+
+    /// Whether the message `on` is still for this copy to answer, as far as it knows now.
+    pub fn is_still_here(&self, on: &HandedOver) -> bool {
+        let copies = self.inner.copies.get();
+        copies.is_none_or(|c| c.still_mine(on.key(), on.0.left.is_some()) == Say::Act)
+    }
+
+    /// Waits until the other copies can know how things stand here now, and were heard after.
+    pub fn hear_the_others(&self) {
+        self.tell_and_hear(self.now());
+    }
+
     /// Before the turn that runs on `token` writes to its own chat with a tool: has the other copies
     /// know, and refuses it once one of them answered.
     pub fn before_own_send(
@@ -632,12 +684,8 @@ impl Host {
         sense_id: &str,
         conversation_id: &str,
     ) -> Result<(), String> {
-        let job = lock(&self.inner.convs).running.values().find_map(|conv| {
-            let mailbox = conv.turn.mailbox.as_ref()?;
-            let here = conv.turn.sense_id == sense_id
-                && conv.turn.conversation_id == conversation_id
-                && mailbox.token.shares_mailbox(token);
-            here.then(|| conv.turn.opening.clone())
+        let job = self.opening_of(token).filter(|job| {
+            job.sense_id == sense_id && job.params.conversation_id == conversation_id
         });
         let Some(job) = job.filter(Job::is_handed_over) else {
             return Ok(());

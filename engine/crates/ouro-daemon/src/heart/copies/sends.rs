@@ -415,6 +415,8 @@ impl Copies {
     /// The sends another copy made to `sense` conversation `to` lately that had these words
     /// (`said`), or may have arrived, as the agent is told of them before it sends there too from
     /// a turn in `session`. A `guest` isn't told the machine's name. `None` when there are none.
+    /// While two copies may be at work on what was asked in `session` at `asked_ms`, also what was
+    /// sent from there since in other words: no two copies word one thing alike.
     pub(crate) fn sent_elsewhere(
         &self,
         session: &str,
@@ -422,12 +424,17 @@ impl Copies {
         sense: &str,
         to: &str,
         said: &str,
+        asked_ms: Option<u64>,
     ) -> Option<SentElsewhere> {
         let now = self.clock.now_ms();
         let said = digest(said);
         let state = lock(&self.state);
         let (mut keys, mut told) = (Vec::new(), Vec::new());
         let (mut unsure_since, mut wait) = (None, false);
+        let in_words = |s: &Sent| s.said.as_ref().is_none_or(|there| *there == said);
+        let for_it = |s: &Sent| {
+            asked_ms.is_some_and(|asked| s.at_ms >= asked) && same_session(&s.from, session)
+        };
         for peer in state.peers.values() {
             let there: Vec<&Sent> = (peer.note.sends.iter().flatten())
                 .filter(|s| {
@@ -436,7 +443,7 @@ impl Copies {
                         && now.saturating_sub(s.at_ms) < NOTE_WINDOW
                         && (s.open() && self.settled(&state, &peer.note.machine, s).is_none()
                             || matches!(s.state.as_str(), SENT | UNCONFIRMED)
-                                && s.said.as_ref().is_none_or(|there| *there == said))
+                                && (in_words(s) || for_it(s)))
                 })
                 .collect();
             keys.extend(there.iter().map(|s| s.key.clone()));
@@ -460,16 +467,22 @@ impl Copies {
                     before => format!("{} times, the last {last}", before + 1),
                 })
             };
-            if let Some(when) = when(&|s| s.state == SENT) {
-                told.push(format!(
-                    "{who} already sent this to this chat {when}, and it arrived."
-                ));
-            }
-            if let Some(when) = when(&|s| s.state == UNCONFIRMED) {
-                told.push(format!(
-                    "{who} already sent this to this chat {when}; it left, but its service hasn't \
-                     said it arrived."
-                ));
+            for (in_these, what) in [
+                (true, "already sent this to this chat"),
+                (
+                    false,
+                    "already wrote to this chat, in other words, for what was asked where you are,",
+                ),
+            ] {
+                let so = |s: &Sent, state| s.state == state && in_words(s) == in_these;
+                if let Some(when) = when(&|s| so(s, SENT)) {
+                    told.push(format!("{who} {what} {when}, and it arrived."));
+                }
+                if let Some(when) = when(&|s| so(s, UNCONFIRMED)) {
+                    told.push(format!(
+                        "{who} {what} {when}; it left, but its service hasn't said it arrived."
+                    ));
+                }
             }
             let unsure = |s: &&&Sent| s.open() && !(going(s) && on_it(s));
             let since = there.iter().filter(unsure).map(|s| s.at_ms).min();
@@ -509,7 +522,7 @@ pub(crate) struct SentElsewhere {
     pub(crate) keys: Vec<String>,
     told: String,
     /// One of them is going out now.
-    wait: bool,
+    pub(crate) wait: bool,
     /// When the first went of those nobody can say arrived, by the clock of the machine it went
     /// from. The chat itself may show them.
     pub(crate) unsure_since: Option<u64>,

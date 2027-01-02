@@ -1,0 +1,1 @@
+When one copy of an agent goes quiet in the middle of telling several people something, and another copy takes the job over, the first one no longer carries on where it was once it is back. It waits while the other copy is at work on it, and stops once that one has finished. Each person is told once, also when the two copies word it differently.
