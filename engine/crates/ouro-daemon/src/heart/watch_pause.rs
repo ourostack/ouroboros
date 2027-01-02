@@ -379,7 +379,8 @@ pub(super) fn check(
             continue;
         }
         let members = live_members(arc, &stop)?;
-        if reviewer(&stop, &members) != arc.machine() {
+        // Nothing is left to ask about, so its GitHub wait needs no look either.
+        if members.is_empty() || reviewer(&stop, &members) != arc.machine() {
             continue;
         }
         let id = format!("{PREFIX}{}", stop.id);
@@ -597,6 +598,17 @@ mod tests {
             assert_eq!(errors.len(), usize::from(until != "permanent"));
             assert_eq!(arc.list_scheduled_tasks().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_settled_group_looks_up_its_github_wait_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        paused(&arc, "fiction/boats#12", Some("1970-01-02T00:00:00Z"));
+        arc.cancel_scheduled_task("questions").unwrap();
+        let lookup = |name: &str| panic!("looked up {name}");
+        let mut errors = Vec::new();
+        assert!(!check(&arc, 60_000, Some(&lookup), &mut errors).unwrap());
     }
 
     #[test]

@@ -1025,15 +1025,16 @@ impl ScheduleTools {
         {
             return Err("A stop needs `pause_reason` and `pause_until`, as for tune_habit, so go-ahead can show what it paused.".into());
         }
-        let Some(raw) = input.get("ids") else {
+        // Some models fill in every field, so a blank one is the same as none.
+        let unused = |ids: &Value| ids.is_null() || ids.as_array().is_some_and(Vec::is_empty);
+        let Some(raw) = input.get("ids").filter(|ids| !unused(ids)) else {
             return self.tune_watch_one(input, ctx, pause.as_ref(), false, true);
         };
-        if input.get("id").is_some() {
+        if text(input, "id").is_some() {
             return Err("Give `id` or `ids`, not both.".into());
         }
         let raw = raw
             .as_array()
-            .filter(|ids| !ids.is_empty())
             .ok_or("Give a non-empty array of watch ids in `ids`.")?;
         let mut ids = Vec::new();
         for value in raw {
