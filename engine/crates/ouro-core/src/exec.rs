@@ -1572,7 +1572,7 @@ impl CancelToken {
     }
 
     /// Says whether somebody waits on the turn and has had no word since they wrote.
-    pub(crate) fn set_unheard(&self, unheard: bool) {
+    pub fn set_unheard(&self, unheard: bool) {
         self.0.root().unheard.store(unheard, Ordering::SeqCst);
     }
 
