@@ -860,6 +860,18 @@ impl ArcStore {
         })
     }
 
+    /// Whether the send `send` was put in a chat as a message, for its own turn to say.
+    pub fn put_in_a_chat(&self, send: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM inbound_journal \
+                 WHERE substr(idempotency_key, -length(?1) - 1) = ':' || ?1)",
+                [send],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// A relay that woke the agent about a missing line also ends `completed`. Look for
     /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
     pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {

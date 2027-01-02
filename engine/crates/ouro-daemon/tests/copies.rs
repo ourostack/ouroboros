@@ -11263,6 +11263,85 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
     );
 }
 
+/// The machine with the chat puts it there, and the one that woke takes that as its end.
+#[test]
+fn what_a_jobs_wake_sends_through_another_machine_goes_in_the_chat_once() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    crate::patience::until("the chat answered", || sent_by(&teams) == 1);
+    let input = json!({"sense":"teams","conversation_id":"a:chat","text":"Time to stretch."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    let id = "wake-handoff-0123456789ab-1";
+    second.remind_in(Some(("teams", "a:chat")), id, w.clock.now_ms());
+    let making = first.copies.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let over = done.clone();
+    let worker = std::thread::spawn(move || {
+        while !over.load(SeqCst) {
+            making.make_calls();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while second.store.latest_habit_receipt(id).unwrap().is_none() {
+        assert!(std::time::Instant::now() < until, "the wake has no end");
+        w.pass(15 * SECOND, &up);
+    }
+    w.pass(10 * MINUTE, &up);
+    done.store(true, SeqCst);
+    worker.join().unwrap();
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
+    let receipts = second.store.list_habit_receipts(Some(id)).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "completed", "{:?}", receipts[0]);
+    assert_eq!(total(&up, &format!("remember {id}")), 1);
+    assert_eq!(first.asked("Time to stretch."), 1);
+    let sent = teams.sent.lock().unwrap();
+    assert!(!sent.iter().any(|s| s == "Time to stretch."), "{sent:?}");
+}
+
+/// The one that woke stopped before it heard that the other machine put the message in the chat.
+#[test]
+fn a_wake_that_stopped_before_it_heard_its_message_is_in_the_chat_is_not_lost() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    crate::patience::until("the chat answered", || sent_by(&teams) == 1);
+    let (id, due) = ("wake-handoff-0123456789ab-1", w.clock.now_ms());
+    second.remind_in(Some(("teams", "a:chat")), id, due);
+    second
+        .store
+        .forward_reminder(
+            &format!("scheduled:{id}:{due}"),
+            "mini",
+            "wake-send",
+            Some(due + 3 * MINUTE),
+        )
+        .unwrap();
+    let asked = first.host.person_in("teams", "a:chat").unwrap();
+    let from = format!("scheduled:{id}");
+    first
+        .host
+        .put_in_chat(
+            "teams",
+            &asked,
+            (&from, Trust::Family),
+            None,
+            "wake-send",
+            "Time to stretch.",
+        )
+        .unwrap();
+    for _ in 0..10 {
+        w.pass(MINUTE, &up);
+    }
+    let receipts = second.store.list_habit_receipts(Some(id)).unwrap();
+    let outcomes: Vec<_> = receipts.iter().map(|r| r.outcome.as_str()).collect();
+    assert_eq!(outcomes, ["completed"]);
+}
+
 #[test]
 fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
     forwarded_reminder_status("synthetic", "completed");
