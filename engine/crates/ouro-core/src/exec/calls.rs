@@ -182,10 +182,13 @@ impl Drop for Recording {
 impl CancelToken {
     /// A read may outlive its turn without losing the turn's accounting.
     pub fn look_from(&self, granted: bool) -> Self {
-        let own = Self::for_look(granted);
-        match &self.2.0 {
-            Some(scope) => own.with_model_calls(scope.log.clone()),
-            None => own,
+        Self::for_look(granted).with_owning_model_calls(self)
+    }
+
+    pub(super) fn with_owning_model_calls(self, owner: &Self) -> Self {
+        match &owner.2.0 {
+            Some(scope) => self.with_model_calls(scope.log.clone()),
+            None => self,
         }
     }
 
@@ -316,5 +319,66 @@ impl CancelToken {
             report: CallReport(Some(scope)),
             streamed: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Log {
+        calls: Mutex<Vec<ModelCall>>,
+        acted: AtomicBool,
+    }
+
+    impl ModelCallLog for Log {
+        fn now_ms(&self) -> u64 {
+            1
+        }
+
+        fn record(&self, call: ModelCall, _: Option<u64>) {
+            self.calls.lock().unwrap().push(call);
+        }
+
+        fn acted(&self) {
+            self.acted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_detached_change_keeps_its_owning_calls_and_activity() {
+        let log = Arc::new(Log::default());
+        let owner = CancelToken::new().with_model_calls(log.clone());
+        let change = owner.for_call(true).for_change();
+        owner.cancel();
+        assert!(!change.is_cancelled());
+        let recording = change.dispatch_model("tried", Some("wanted"), Some("fictional-account"));
+        recording.report().response(
+            Some("fictional-response"),
+            Some("answered"),
+            Some(
+                Usage {
+                    input_tokens: 12,
+                    output_tokens: 3,
+                    ..Usage::default()
+                }
+                .into(),
+            ),
+        );
+        change.acted();
+        drop(recording.stream(Box::new(std::iter::empty())));
+        let calls = log.calls.lock().unwrap();
+        let call = calls
+            .last()
+            .expect("the detached change lost its owning model call");
+        assert_eq!(call.requested_model.as_deref(), Some("wanted"));
+        assert_eq!(call.model, "tried");
+        assert_eq!(call.actual_model.as_deref(), Some("answered"));
+        assert_eq!(call.usage.unwrap().input_tokens, Some(12));
+        assert_eq!(call.usage.unwrap().cache_read_tokens, Some(0));
+        assert_eq!(call.usage.unwrap().output_tokens, Some(3));
+        assert!(log.acted.load(Ordering::SeqCst));
     }
 }

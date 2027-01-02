@@ -232,7 +232,7 @@ impl World {
         let answer = blocks.flatten().find(|b| {
             b["type"] == "tool_result" && call_id.is_none_or(|id| b["tool_use_id"] == id)
         });
-        answer.unwrap()["content"].as_str().unwrap().to_owned()
+        ouro_core::outside::unmarked(answer.unwrap()["content"].as_str().unwrap()).to_owned()
     }
 }
 
@@ -1079,7 +1079,8 @@ fn a_child_spawned_after_approval_keeps_the_original_wake_not_the_approval_messa
                     ))
                 }
                 Some(("spawn-after-approval", text)) => {
-                    let child: Value = serde_json::from_str(text).unwrap();
+                    let child: Value =
+                        serde_json::from_str(ouro_core::outside::unmarked(text)).unwrap();
                     Some((
                         "wait-after-approval",
                         "subagent_wait",

@@ -885,6 +885,7 @@ mod tests {
                     asked: "Look up the fictional tide.".into(),
                     place: None,
                     one_waits: true,
+                    lets_go_after: None,
                 },
                 store.clone(),
                 Arc::new(SecretRedactor::new()),
