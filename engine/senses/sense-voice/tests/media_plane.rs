@@ -4652,7 +4652,7 @@ fn voice_live_is_reached_and_set_up_as_it_was_when_it_worked() {
         json!({"type": "session.update", "session": {
             "type": "realtime",
             "output_modalities": ["audio"],
-            "reasoning": {"effort": "minimal"},
+            "reasoning": {"effort": "low"},
             "tool_choice": "auto",
             "audio": {
                 "input": {

@@ -359,6 +359,7 @@ fn cache_control_placement() {
             content: "ok".into(),
             tool_search: false,
             is_error: true,
+            not_run: false,
             cache_control: Some(CacheControl::ephemeral()),
             media: Vec::new(),
         }]),

@@ -817,7 +817,10 @@ fn a_note_goes_out_while_a_read_lists_what_it_brought() {
             held.until_entered();
             remote.clock.advance(MINUTE);
             s.spawn(|| remote.copy.publish_round());
-            crate::patience::until("the note is out", || there() != first);
+            // Not when the remote has it: git's push can take a while longer to end (#6486).
+            crate::patience::until("this copy knows its note is out", || {
+                lock(&remote.copy.state).on_remote != first
+            });
             assert!(!read.is_finished());
             drop(held);
             read.join().unwrap().unwrap();

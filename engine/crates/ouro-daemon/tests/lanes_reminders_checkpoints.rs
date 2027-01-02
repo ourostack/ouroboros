@@ -206,7 +206,7 @@ fn events(daemon: &Daemon, component: &str, name: &str) -> Vec<TelemetryEvent> {
 }
 
 /// A Family one-shot reminder due at `at_ms` that must reach the owner's `teams` conversation.
-fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
+pub(super) fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
     ScheduledTask {
         id: id.into(),
         title: "Stretch break".into(),

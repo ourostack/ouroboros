@@ -390,8 +390,16 @@ impl<'a> Handed<'a> {
     }
 
     /// The words it reads instead once the message has gone out some other way.
-    pub(crate) fn went(&self) -> String {
-        self.headed("it has gone out since, so they have it. Don't send it again.")
+    pub(crate) fn went(&self, submission: Option<ouro_sense_sdk::A2aSubmission>) -> String {
+        self.headed(match submission {
+            Some(ouro_sense_sdk::A2aSubmission::Relay) => {
+                "the relay queued it. The receiver hasn't confirmed it. Don't send it again."
+            }
+            Some(ouro_sense_sdk::A2aSubmission::Receiver) => {
+                "the receiving agent accepted it, which doesn't say its turn finished. Don't send it again."
+            }
+            None => "it has gone out since, so they have it. Don't send it again.",
+        })
     }
 
     /// Whether `text`, from a turn that had read it, says it: its words in a row as whole

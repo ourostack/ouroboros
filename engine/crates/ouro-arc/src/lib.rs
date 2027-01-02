@@ -15,6 +15,7 @@
 mod backoff;
 mod backup;
 mod bundle;
+pub mod compatibility;
 mod error;
 mod export;
 mod family_requests;

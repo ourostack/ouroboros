@@ -266,8 +266,13 @@ fn unmarked(messages: &[Message]) -> String {
     }
     for block in copy.iter_mut().flat_map(|m| m.content.iter_mut()) {
         match block {
-            ContentBlock::Text { cache_control, .. }
-            | ContentBlock::ToolResult { cache_control, .. } => *cache_control = None,
+            ContentBlock::Text { cache_control, .. } => *cache_control = None,
+            // That a call never ran is only saved: what its result says is what is sent.
+            ContentBlock::ToolResult {
+                cache_control,
+                not_run,
+                ..
+            } => (*cache_control, *not_run) = (None, false),
             _ => {}
         }
     }

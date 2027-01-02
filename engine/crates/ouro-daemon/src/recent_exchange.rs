@@ -1530,6 +1530,8 @@ mod tests {
                 pending_trim: None,
                 turn_clock: None,
                 wait: None,
+                stand_in: None,
+                shown: false,
                 proactive_outbound: false,
                 removed: None,
             },
@@ -1540,6 +1542,7 @@ mod tests {
                     content: "secret tool output".into(),
                     tool_search: false,
                     is_error: false,
+                    not_run: false,
                     cache_control: None,
                     media: Vec::new(),
                 }],
@@ -1549,6 +1552,8 @@ mod tests {
                 pending_trim: None,
                 turn_clock: None,
                 wait: None,
+                stand_in: None,
+                shown: false,
                 proactive_outbound: false,
                 removed: None,
             },
@@ -1953,6 +1958,9 @@ mod tests {
         history.push(Message::user_text("[reaction :heart: to message m1]"));
         assert!(their_words(&history, "k").is_empty());
         history.push(Message::user_text("You there?"));
+        assert_eq!(their_words(&history, "k"), ["You there?"]);
+        // A look that goes on after a restart quotes what it did before, and not what came since.
+        history.push(Message::user_text(format!("{GO_ON}.]\n\n{look}")));
         assert_eq!(their_words(&history, "k"), ["You there?"]);
     }
 

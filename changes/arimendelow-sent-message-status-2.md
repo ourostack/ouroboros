@@ -1,0 +1,1 @@
+Agents can check one sent A2A message for waiting, running, completed or abandoned status, attempts and time since receipt, without starting another turn. Send receipts distinguish direct acceptance from relay queueing, and the lookup says when the receiver cannot report its progress.

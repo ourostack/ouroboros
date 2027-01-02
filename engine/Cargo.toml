@@ -88,3 +88,8 @@ incremental = false
 
 [profile.dev.package."*"]
 debug = false
+
+# Tests search big piles of notes, in this crate's own code. On CI's Linux this took the longest from 44 s to 16 s, and the
+# workspace compiled as fast as before. Optimizing SQLite as well gained nothing (#6620).
+[profile.dev.package.ouro-arc]
+opt-level = 1

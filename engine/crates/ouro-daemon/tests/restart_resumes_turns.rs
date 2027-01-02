@@ -10,8 +10,8 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
-    ModelExecutor, ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext,
-    ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ModelExecutor, ModelFallback, ModelRequest, ModelStream, Role, StopReason, ToolCall,
+    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, TriedModel, Trust,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
@@ -837,8 +837,36 @@ fn connected_with(
     connected_in("imessage", root, tools, model, now, stall)
 }
 
+/// [`chatting`] at noon, with a model that takes its own second looks.
+fn looking(
+    root: &Path,
+    model: Arc<dyn ModelExecutor>,
+) -> (Host, SenseClient, Arc<Outbox>, Arc<ManualClock>) {
+    let tool = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let (_, host, sense, outbox, clock) = connected_as("imessage", root, tool, model, NOON, None);
+    (host, sense, outbox, clock)
+}
+
 /// [`connected_with`], in `sense`.
 fn connected_in(
+    sense: &str,
+    root: &Path,
+    tools: Arc<dyn ToolExecutor>,
+    model: Arc<dyn ModelExecutor>,
+    now: u64,
+    stall: Option<Duration>,
+) -> (
+    Arc<Daemon>,
+    Host,
+    SenseClient,
+    Arc<Outbox>,
+    Arc<ManualClock>,
+) {
+    connected_as(sense, root, tools, Arc::new(QuietLooks(model)), now, stall)
+}
+
+/// [`connected_in`], whose model is asked for second looks too.
+fn connected_as(
     sense: &str,
     root: &Path,
     tools: Arc<dyn ToolExecutor>,
@@ -867,7 +895,7 @@ fn connected_in(
         friends: Arc::new(BundleFriends::new(root)),
         runner: Arc::new(DaemonTurnRunner::new(
             Arc::clone(&daemon),
-            Arc::new(QuietLooks(model)),
+            model,
             LaneName::Outward,
         )),
         clock: daemon.clock(),
@@ -2268,6 +2296,84 @@ fn friends_hears_the_rest_of_a_turn_an_approval_lets_go_on() {
             answer
         ]
     );
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// Its usual model blocks the chat and another stands in: it asks for a signature, then an outage
+/// takes both, then whoever is asked answers.
+#[derive(Default)]
+struct StandsIn(Mutex<Vec<Option<String>>>);
+
+impl ModelExecutor for StandsIn {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        // Without tools it is asked to sum the chat up once the turn is over.
+        let nth = if req.tools.is_empty() {
+            usize::MAX
+        } else {
+            let mut asked = self.0.lock().unwrap();
+            asked.push(req.fallback.as_ref().map(|to| to.to.clone()));
+            asked.len()
+        };
+        let tried = TriedModel {
+            model: "synthetic-1".into(),
+            outcome: "cyber".into(),
+            said: None,
+        };
+        let events = match nth {
+            1 => {
+                return Err(ModelError::RefusedForNow {
+                    category: "cyber".into(),
+                    fallback: Box::new(ModelFallback {
+                        from: "synthetic-1".into(),
+                        to: "older".into(),
+                        tried: vec![tried],
+                        ..ModelFallback::default()
+                    }),
+                });
+            }
+            2 => vec![
+                ModelEvent::Block(ContentBlock::tool_use("call_0", "sign", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            3 | 4 => return Err(ModelError::Unavailable("down".into())),
+            _ => vec![
+                ModelEvent::TextDelta(REPLY.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// The model that blocked the chat would read what it blocked again (#6575).
+#[test]
+fn a_stand_in_keeps_a_turn_that_an_outage_ends_after_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Arc::new(StandsIn::default());
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("no card", &root, || outbox.0.lock().unwrap().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("never went on", &root, || {
+        model.0.lock().unwrap().len() >= 4
+    });
+    // Time passes only between tries: a turn that is running would be given up as dead.
+    until("never tried again", &root, || {
+        assert!(host.wait_idle(PATIENCE));
+        clock.advance(MIN);
+        host.poll_outage_replays();
+        model.0.lock().unwrap().len() >= 5
+    });
+    assert!(host.wait_idle(PATIENCE));
+    let older = || Some("older".to_string());
+    // Out of reach, it gives way to the agent's own model, and the next try asks it again.
+    let asked = [None, older(), older(), None, older()];
+    assert_eq!(*model.0.lock().unwrap(), asked);
+    assert_eq!(outbox.0.lock().unwrap().len(), 2, "the card and one answer");
     sense.shutdown();
     host.shutdown();
 }
@@ -4190,6 +4296,95 @@ fn until_over(store: &ArcStore, keys: &[&str]) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Answers a chat, and in its second look calls `note`, where a stuck one stays. It ends a look with
+/// `rest` only while the last thing it reads still asks for one, as most models do.
+struct LookingModel(Arc<Stuck>, Mutex<Vec<String>>);
+
+impl ModelExecutor for LookingModel {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let calls = req.messages.iter().filter(|m| m.has_tool_use()).count();
+        // Looks past the line under a call's results that says how long somebody has waited.
+        let asked = |m: &&Message| {
+            m.role == Role::User && !m.text().is_empty() && !m.text().contains(" has waited ")
+        };
+        let last = req.messages.iter().rfind(asked).map(Message::text);
+        let last = last.unwrap_or_default();
+        self.1.lock().unwrap().push(last.clone());
+        let call = |name: &str, input: Value| {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(format!("call_{calls}"), name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        let events = match (last.contains(ouro_core::waiting::LOOK_AGAIN), calls) {
+            (true, 0) => call("note", json!({})),
+            (true, _) => {
+                self.0.stay();
+                call("rest", json!({"reason": "nothing is missing"}))
+            }
+            (false, _) => vec![
+                ModelEvent::TextDelta(REPLY.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Re-entered by the test below: a daemon killed in a second look, after the look's first call.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_in_a_second_look() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let model = Arc::new(LookingModel(Arc::clone(&stuck), Mutex::default()));
+    let (_host, sense, outbox, _clock) = looking(root, model);
+    say(&sense, "m1", "note it", NOON);
+    stuck.wait_for(1);
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// What it read last after a restart was that a reply is owed, and no longer that this was a second
+/// look, so one that found nothing wrote to them again (ouroboros#6680).
+#[test]
+fn a_second_look_that_goes_on_after_a_restart_still_knows_it_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_in_a_second_look",
+        &root,
+    );
+    let model = Arc::new(LookingModel(Arc::new(Stuck(None)), Mutex::default()));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = looking(&root, brain);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    until_over(&store, &[&format!("{CHAT}#look")]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.1.lock().unwrap();
+    let went_on = asked.last().unwrap();
+    assert!(went_on.contains("without repeating them"), "{went_on}");
+    assert!(!went_on.contains("the reply you owe"), "{went_on}");
+    assert!(
+        went_on.ends_with("If nothing is missing, call rest.]"),
+        "{went_on}"
+    );
+    assert!(
+        outbox.0.lock().unwrap().is_empty(),
+        "it wrote to them again"
+    );
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "its call ran once");
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// What each model call was asked last.

@@ -265,7 +265,7 @@ fn start(
         ("psyche/SOUL.md", "Help Nora with the van and Sunday's tide. Keep replies brief and truthful.".into()),
         ("friends/nora.json", json!({"id": "nora", "name": "Nora", "kind": "human",
             "trustLevel": "friend", "externalIds": [{"provider": "teams", "externalId": "nora-ext"}]}).to_string()),
-        ("habits/heartbeat.md", "---\nstatus: paused\n---\nNothing scheduled.".into()),
+        ("habits/heartbeat.md", "---\nstatus: paused\npause_until: permanent\n---\nNothing scheduled.".into()),
     ] {
         let path = root.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;

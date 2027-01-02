@@ -27,6 +27,7 @@ pub mod relay;
 pub mod seen;
 pub mod sense;
 pub mod server;
+mod status;
 pub mod vault_key;
 
 pub use crypto::{

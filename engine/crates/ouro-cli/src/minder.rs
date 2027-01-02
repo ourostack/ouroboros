@@ -950,7 +950,7 @@ pub(crate) fn keep(
 
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
@@ -1184,6 +1184,72 @@ mod tests {
         world.see(frozen(3));
         assert_eq!(world.did.borrow().last().unwrap(), "restart 3");
         assert_eq!(world.did.borrow().len(), 4);
+    }
+
+    #[test]
+    pub(crate) fn minder_compatibility_keeps_the_build_that_can_read_saved_work() {
+        use crate::schema_compatibility::fixture as data;
+
+        struct Disk<'a> {
+            world: World,
+            dir: &'a Path,
+        }
+        impl Host for Disk<'_> {
+            fn now_ms(&self) -> u64 {
+                self.world.now_ms()
+            }
+            fn look(&self) -> Look {
+                let mut look = self.world.look();
+                look.commit = Some(Record::read(&data::main(self.dir)).unwrap().commit);
+                look
+            }
+            fn state(&self) -> State {
+                self.world.state()
+            }
+            fn save(&self, state: &State) -> Result<(), String> {
+                self.world.save(state)
+            }
+            fn frozen(&self, started: u64) -> Result<Frozen, String> {
+                self.world.frozen(started)
+            }
+            fn go_back(&self, _: &str) -> Result<String, String> {
+                previous::kept_is_older(self.dir)?;
+                let (out, text) = previous::go_back(self.dir, self.now_ms(), None);
+                out.error.map_or(Ok(text.clone()), |_| Err(text))
+            }
+            fn stop(&self, started: u64, pid: u32, since: u64, why: &str) -> Result<(), String> {
+                self.world.stop(started, pid, since, why)
+            }
+            fn start(&self, owed: &Owed) -> Result<(), String> {
+                self.world.start(owed)
+            }
+        }
+        for migrated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = data::prepare(dir.path(), migrated);
+            let host = Disk {
+                world: World::default(),
+                dir: dir.path(),
+            };
+            let mut last = String::new();
+            for started in [1, 2] {
+                for _ in 0..LOOKS {
+                    host.world.now.set(host.world.now.get() + 60_000);
+                    host.world.looks.borrow_mut().push(silent(started));
+                    last = pass(&host).unwrap().said;
+                }
+            }
+            let actual = Record::read(&data::main(dir.path())).unwrap();
+            if migrated {
+                assert_eq!(actual.tag.as_deref(), Some(data::NEW));
+                assert!(last.contains("stays on it"), "{last}");
+                assert!(crate::schema_compatibility::refused(&last), "{last}");
+                data::assert_readable(&db, ouro_arc::SCHEMA_VERSION);
+            } else {
+                assert_eq!(actual.tag.as_deref(), Some(data::OLD));
+                data::assert_readable(&db, ouro_arc::SCHEMA_VERSION - 1);
+            }
+        }
     }
 
     #[test]

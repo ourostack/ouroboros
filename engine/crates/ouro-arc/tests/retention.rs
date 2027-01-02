@@ -29,6 +29,17 @@ fn run(root: &Path, watch: Option<&str>) -> (ArcStore, String) {
 }
 
 fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &str) -> String {
+    seed_with_outcome(store, root, watch, id, receipt, "completed")
+}
+
+fn seed_with_outcome(
+    store: &ArcStore,
+    root: &Path,
+    watch: Option<&str>,
+    id: &str,
+    receipt: &str,
+    outcome: &str,
+) -> String {
     let session = format!("scheduled:{id}");
     let key = format!("{session}:2000");
     let mut task: ScheduledTask = serde_json::from_value(json!({
@@ -65,7 +76,7 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
     } else {
         store.create_local_task(&task, None).unwrap();
     }
-    store
+    let claimed = store
         .claim_due_scheduled_task(2000, "claim", false, &[])
         .unwrap()
         .unwrap();
@@ -105,16 +116,14 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
             ContentBlock::tool_result("e", "sent as 8 ".repeat(64), false),
         ]),
         Message::user_text("keep this instruction"),
-        Message::assistant(vec![ContentBlock::tool_use(
-            "b",
-            "send_message",
-            json!({"text":"sent"}),
-        )]),
-        Message::user(vec![ContentBlock::tool_result(
-            "b",
-            r#"{"delivered":true,"message_id":"ok"}"#,
-            false,
-        )]),
+        Message::assistant(vec![
+            ContentBlock::tool_use("b", "send_message", json!({"sense":"a2a","conversation_id":"peer","text":"sent"})),
+            ContentBlock::tool_use("f", "send_message", json!({"sense":" a2a ","conversation_id":"peer","text":"queued"})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("b", r#"{"sense":"a2a","submission":"receiver_accepted","message_id":"direct:accepted"}"#, false),
+            ContentBlock::tool_result("f", r#"{"sense":" a2a ","submission":"relay_queued","message_id":"relay:queued"}"#, false),
+        ]),
         Message::assistant_text("complete reply"),
     ])
     .unwrap();
@@ -122,24 +131,29 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
         .put_session_history_blob_cas(&session, &history, 0)
         .unwrap();
     store.complete_turn(&key).unwrap();
-    store
-        .record_scheduled_receipt(
-            &key,
-            &HabitReceipt::new(
-                receipt,
-                id,
-                "scheduled_task",
-                3000,
-                "completed",
-                3,
-                "done",
-                true,
-            ),
-        )
-        .unwrap();
-    store
-        .complete_scheduled_task(id, "claim", "completed")
-        .unwrap();
+    let mut receipt = HabitReceipt::new(
+        receipt,
+        id,
+        "scheduled_task",
+        3000,
+        outcome,
+        3,
+        "done",
+        true,
+    );
+    if outcome == "submitted" {
+        receipt.outcome = "handed".into();
+        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        receipt.outcome = "submitted".into();
+        assert!(
+            store
+                .finish_handed_reminder(&claimed.claim_token, &receipt)
+                .unwrap()
+        );
+    } else {
+        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        store.complete_scheduled_task(id, "claim", outcome).unwrap();
+    }
     let stem = ouro_arc::session_file_stem(&session);
     let path = root
         .join("state/sessions")
@@ -154,6 +168,23 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
     )
     .unwrap();
     history
+}
+
+#[test]
+fn compact_keeps_the_receipt_of_a_submitted_reminder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = ArcStore::open_bundle(root).unwrap();
+    store.set_machine("here").unwrap();
+    let original = seed_with_outcome(&store, root, None, ID, "r", "submitted");
+    drop(store);
+    let now = SystemClock.now_ms() + AGE;
+    let preview = scheduled_history(root, Some("here"), now, None).unwrap();
+    assert_eq!(preview.eligible, 1);
+    scheduled_history(root, Some("here"), now, preview.confirmation.as_deref()).unwrap();
+    let compacted = fs::read_to_string(mirror(root)).unwrap();
+    assert!(compacted.len() < original.len());
+    assert!(compacted.contains("relay:queued"));
 }
 
 #[test]

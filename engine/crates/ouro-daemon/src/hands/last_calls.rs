@@ -51,7 +51,7 @@ impl ToolExecutor for LastCalls {
             && (!LAST.contains(&call.name.as_str()) || self.refused.load(Ordering::SeqCst))
         {
             self.refused.store(true, Ordering::SeqCst);
-            return ToolOutcome::error(format!(
+            return ToolOutcome::not_run(format!(
                 "`{}` did not run: the daemon is about to restart, which would have cut it off. Call it again when you go on.",
                 call.name
             ));

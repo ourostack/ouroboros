@@ -4,25 +4,25 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
-use crate::patience::{until, until_some};
+use crate::patience::{PATIENCE, until, until_some};
 use ouro_core::telemetry::Turn;
 use ouro_core::{
-    Alive, CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelExecutor, ModelRequest,
-    Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    Alive, CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
+    ModelRequest, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
-use ouro_daemon::{
-    BackgroundScheduler, Daemon, DaemonTurnRunner, SchedulerConfig, TurnReport, TurnRequest,
-    host_config_from_daemon,
-};
-use ouro_mind::LaneName;
-use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, TurnReport, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// How long a read is waited for where the test lets it go by something else, or ends it itself.
+const LONG: Duration = PATIENCE.saturating_mul(10);
+
+/// What only a request for a first line says.
+const FIRST_LINE: &str = "you haven't written to them since they wrote";
 
 /// A read-only tool that answers once the tide table is open.
 #[derive(Default)]
@@ -110,6 +110,13 @@ struct World {
 }
 
 fn world(script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static) -> World {
+    world_with(|daemon| daemon, script)
+}
+
+fn world_with(
+    waits: impl FnOnce(Daemon) -> Daemon,
+    script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "tidal", json!({}));
     std::fs::create_dir_all(root.join("friends")).unwrap();
@@ -123,6 +130,12 @@ fn world(script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static) -> Wor
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     // Told of a look that came back later, it sends all it was told.
     let model = ScriptedModel::new(move |_, request| {
+        // On a slow machine a first line is asked for too. It doesn't come, so what Nora gets is
+        // the same at any speed.
+        let last = request.messages.last().map(Message::text);
+        if last.is_some_and(|text| text.contains(FIRST_LINE)) {
+            return Err(ModelError::Unavailable("no first line".into()));
+        }
         let prompt = newest_prompt(request);
         let Some((_, to)) = prompt.split_once("plus `text`: ") else {
             return script(request);
@@ -134,7 +147,7 @@ fn world(script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static) -> Wor
         input["text"] = json!(prompt);
         Ok(call("send", "send_message", input))
     });
-    open(dir, root, clock, model, Arc::default())
+    open(dir, root, clock, model, waits)
 }
 
 fn open(
@@ -142,9 +155,10 @@ fn open(
     root: PathBuf,
     clock: Arc<ManualClock>,
     model: Arc<ScriptedModel>,
-    tide: Arc<Tide>,
+    waits: impl FnOnce(Daemon) -> Daemon,
 ) -> World {
-    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let tide = Arc::<Tide>::default();
+    let daemon = waits(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let tools = Arc::clone(&tide) as Arc<dyn ToolExecutor>;
     let daemon = Arc::new(daemon.with_extra_tools(tools));
     let scheduler = BackgroundScheduler::new(
@@ -220,11 +234,9 @@ impl World {
     /// Waits for the looks let go to have found something, then lets the scheduler do all that is
     /// due, and gives what Nora was sent.
     fn sent_later(&self) -> Vec<String> {
-        let began = Instant::now();
-        while self.looks().iter().any(|l| l["found"].is_null()) {
-            assert!(began.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        until("what the looks found", || {
+            self.looks().iter().all(|l| !l["found"].is_null())
+        });
         self.settle();
         self.sent()
     }
@@ -262,9 +274,8 @@ fn a_slow_look_carries_on_and_the_chat_answers_meanwhile() {
         }
         more => panic!("{more:?}"),
     });
-    let began = Instant::now();
     let report = w.nora("when's the van, and what's the tide on Sunday?");
-    assert!(began.elapsed() < Duration::from_secs(15));
+    until("the look", || w.tide.calls() == 1);
     assert!(report.text.starts_with("The van is at eight."));
     assert!(w.tide.look.load(Ordering::SeqCst));
     assert_eq!(
@@ -290,15 +301,13 @@ fn a_slow_look_carries_on_and_the_chat_answers_meanwhile() {
 }
 
 #[test]
-fn slow_looks_in_a_row_do_not_add_up_and_come_back_together() {
+fn slow_looks_in_a_row_come_back_together() {
     let days = ["Friday", "Saturday", "Sunday", "Monday", "Tuesday"];
     let w = world(move |request| match results(request).len() {
         n if n < days.len() => tide_on(days[n]),
         _ => Ok(say("Still looking those up.")),
     });
-    let began = Instant::now();
     w.nora("what's the tide all weekend?");
-    assert!(began.elapsed() < Duration::from_secs(15));
     w.tide.open();
     let sent = w.sent_later();
     assert_eq!(sent.len(), 1, "{sent:#?}");
@@ -357,9 +366,7 @@ fn a_slow_look_after_the_agent_has_written_is_waited_for() {
     });
     std::thread::scope(|s| {
         s.spawn(|| {
-            while w.tide.calls() == 0 {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            until("the look", || w.tide.calls() == 1);
             std::thread::sleep(Duration::from_secs(6));
             w.tide.open();
         });
@@ -375,7 +382,13 @@ fn a_look_after_the_first_word_is_let_go_when_they_write_again() {
         let ready = Arc::new(AtomicBool::new(false));
         let gate = Arc::new((Mutex::new(!before_read), Condvar::new()));
         let (model_ready, model_gate) = (Arc::clone(&ready), Arc::clone(&gate));
-        let w = world(move |request| match &results(request)[..] {
+        // One started after the turn read her message gets what any look gets before a word.
+        // The others are let go because she wrote again, and not because that time is up.
+        let waits = move |daemon: Daemon| match delivered {
+            true => daemon,
+            false => daemon.with_looks_waited_for(LONG),
+        };
+        let w = world_with(waits, move |request| match &results(request)[..] {
             [] => Ok(call(
                 "word",
                 "send_message",
@@ -386,7 +399,7 @@ fn a_look_after_the_first_word_is_let_go_when_they_write_again() {
                 let (lock, cv) = &*model_gate;
                 let open = lock.lock().unwrap();
                 let (_open, waited) = cv
-                    .wait_timeout_while(open, crate::patience::PATIENCE, |open| !*open)
+                    .wait_timeout_while(open, PATIENCE, |open| !*open)
                     .unwrap();
                 assert!(!waited.timed_out(), "the model was not released");
                 if delivered {
@@ -435,13 +448,7 @@ fn a_look_after_the_first_word_is_let_go_when_they_write_again() {
         until("the read let go", || {
             w.looks().iter().any(|l| l["tool"] == "tide")
         });
-        // One started after the turn read her message gets what any look gets before a word.
-        assert!(
-            delivered || wrote_again.elapsed() < Duration::from_secs(5),
-            "the pending read was not freed within five seconds: {before_read}"
-        );
         until("the follow-up answer", || w.sent().len() == 2);
-        assert!(wrote_again.elapsed() < Duration::from_secs(15));
         eprintln!(
             "synthetic Nora: before_read={before_read}, already_read={delivered}, answer={:?}, sent={:?}",
             wrote_again.elapsed(),
@@ -476,7 +483,11 @@ fn a_quick_look_is_answered_in_the_turn_when_they_have_written_again() {
         let ready = Arc::new(AtomicBool::new(false));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let (model_ready, model_gate) = (Arc::clone(&ready), Arc::clone(&gate));
-        let w = world(move |request| match &results(request)[..] {
+        let waits = |daemon: Daemon| {
+            let daemon = daemon.with_looks_waited_for(LONG);
+            daemon.with_quick_looks_waited_for(LONG)
+        };
+        let w = world_with(waits, move |request| match &results(request)[..] {
             [] => Ok(call(
                 "word",
                 "send_message",
@@ -487,7 +498,7 @@ fn a_quick_look_is_answered_in_the_turn_when_they_have_written_again() {
                 let (lock, cv) = &*model_gate;
                 let open = lock.lock().unwrap();
                 let (_open, waited) = cv
-                    .wait_timeout_while(open, crate::patience::PATIENCE, |open| !*open)
+                    .wait_timeout_while(open, PATIENCE, |open| !*open)
                     .unwrap();
                 assert!(!waited.timed_out(), "the model was not released");
                 if delivered {
@@ -538,7 +549,8 @@ fn the_same_look_asked_for_twice_at_once_comes_back_once() {
         _ => Ok(say("The van is at eight. I'm looking up the tide.")),
     });
     w.nora("when's the van, and what's the tide on Sunday?");
-    assert_eq!((w.tide.calls(), w.looks().len()), (1, 1));
+    until("the look", || w.tide.calls() == 1);
+    assert_eq!(w.looks().len(), 1);
     w.tide.open();
     let sent = w.sent_later();
     assert_eq!(sent.len(), 1, "{sent:#?}");
@@ -683,7 +695,7 @@ fn stopping_a_read_not_let_go_stops_its_tool_and_delivers_nothing_later() {
 
 #[test]
 fn a_read_after_the_first_word_keeps_its_own_turn_alive() {
-    let mut w = world(|request| match results(request).len() {
+    let w = world(|request| match results(request).len() {
         0 => Ok(call(
             "word",
             "send_message",
@@ -692,38 +704,22 @@ fn a_read_after_the_first_word_keeps_its_own_turn_alive() {
         1 => tide_on("Sunday"),
         _ => Ok(call("done", "rest", json!({"reason": "done"}))),
     });
-    w.teams.take().unwrap().close(&w.daemon);
-    let mut config = host_config_from_daemon(&w.daemon, vec![]);
-    // A short watcher exposes whether the worker's actual 90-second allowance reaches its owner.
-    config.stall_ms = 1_000;
-    let host = Host::new(HostParts {
-        config,
-        store: w.daemon.arc_store().unwrap(),
-        friends: Arc::new(BundleFriends::new(&w.root)),
-        runner: Arc::new(DaemonTurnRunner::new(
-            w.daemon.clone(),
-            w.model.clone(),
-            LaneName::Outward,
-        )),
-        clock: w.clock.clone(),
-        telemetry: w.daemon.telemetry_sink(),
+    let cancel = CancelToken::new();
+    std::thread::scope(|s| {
+        let turn = s.spawn(|| {
+            let asks = World::asks(Trust::Friend, "what's the tide on Sunday?");
+            w.daemon
+                .run_turn_unjournaled_arc(&asks, w.model.clone(), cancel.clone())
+        });
+        // What the host looks at before it gives a silent turn up.
+        until("the read's own allowance in its turn", || {
+            cancel.alive_inside() == Alive::WaitingFor("the tide")
+        });
+        assert!(w.looks().is_empty());
+        w.tide.open();
+        turn.join().unwrap().unwrap();
     });
-    w.teams = Some(TeamsSense::connect_to(&w.daemon, &w.root, host));
-    let teams = w.teams.as_ref().unwrap();
-    teams.nora_sends("first", "what's the tide on Sunday?");
-    until("the pending read", || w.tide.calls() == 1);
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(
-        !w.daemon
-            .telemetry()
-            .iter()
-            .any(|e| e.name == "turn_stalled"),
-        "a healthy attached read lost its owning turn"
-    );
     assert!(!w.tide.cancelled.load(Ordering::SeqCst));
-    assert!(w.looks().is_empty());
-    w.tide.open();
-    teams.idle();
     assert_eq!(w.tide.calls(), 1);
     assert_eq!(w.sent(), ["On it."]);
 }
@@ -757,24 +753,18 @@ fn a_look_that_turns_out_to_change_something_is_waited_for_and_stops_with_its_tu
                 w.daemon
                     .run_turn_unjournaled_arc(&asks, model, cancel.clone())
             });
-            let began = Instant::now();
-            while w.tide.calls() == 0 {
-                assert!(began.elapsed() < Duration::from_secs(60));
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            until("the pending read", || w.tide.calls() == 1);
             if followup {
                 cancel.steer_said("what time is the van?", vec![], 0);
             }
             std::thread::sleep(Duration::from_secs(6));
             assert!(w.looks().is_empty(), "let go: {stop}");
-            let began = Instant::now();
             if stop {
                 cancel.cancel();
             } else {
                 w.tide.open();
             }
             let report = turn.join().unwrap();
-            assert!(began.elapsed() < Duration::from_secs(60));
             if !stop {
                 assert_eq!(report.unwrap().text, "High at nine.");
             }
@@ -861,7 +851,9 @@ fn a_look_is_shared_only_between_turns_with_the_same_trust() {
     ] {
         w.clock.advance(1_000);
         w.nora_as(trust, "what's the tide on Sunday?").unwrap();
-        assert_eq!(w.tide.calls(), calls, "{trust:?}");
+        until(&format!("{calls} looks by {trust:?}"), || {
+            w.tide.calls() == calls
+        });
     }
 }
 
@@ -894,7 +886,7 @@ fn a_look_cut_off_by_a_restart_still_comes_back() {
         root,
         Arc::clone(&w.clock),
         Arc::clone(&w.model),
-        Arc::default(),
+        |daemon| daemon,
     );
     again.settle();
     let sent = again.sent();

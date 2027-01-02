@@ -38,6 +38,10 @@ pub enum ArcError {
     #[error("database schema version {found} needs an upgrade to version {supported}")]
     SchemaTooOld { found: u32, supported: u32 },
     #[error(
+        "another migration or update of the agent's database is in progress; no engine or database was changed. Run the same command again in a minute"
+    )]
+    CompatibilityBusy,
+    #[error(
         "a v1 daemon holds mutation locks ({}); stop it before importing",
         locks.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
     )]
@@ -51,12 +55,13 @@ pub enum ArcError {
 }
 
 impl ArcError {
-    /// Another process held the database for too long; the next try may find it free.
+    /// Another process holds SQLite or the installation's compatibility lock.
     pub fn is_busy(&self) -> bool {
-        matches!(
-            self.sqlite_code(),
-            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-        )
+        matches!(self, Self::CompatibilityBusy)
+            || matches!(
+                self.sqlite_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            )
     }
 
     /// The file is there, and SQLite can't read it as a database.

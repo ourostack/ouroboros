@@ -92,56 +92,13 @@ pub fn chosen_effort(
     turn_start: usize,
     goes_on: Option<&GoesOn>,
 ) -> Option<Effort> {
-    let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
-    let mut start = turn_start;
-    while let Some(message) = history.get(start)
-        && opened(message).is_none()
-        && (same_step(message)
-            || after_unsent(&message.text()).is_some()
-            || is_line(&message.text()))
-        && let Some(earlier) = history[..start]
-            .iter()
-            .rposition(|m| m.role == Role::User && !has_results(m))
-    {
-        start = earlier;
-    }
-    let mut this: Vec<String> = history.get(start).and_then(opened).into_iter().collect();
-    if let Some(GoesOn { keys, from }) = goes_on {
-        this = history.get(*from).and_then(opened).into_iter().collect();
-        this.extend(keys.iter().map(|key| format!("{TURN_MARK}{key}")));
-        start = keys
-            .iter()
-            .find_map(|key| {
-                let id = format!("{TURN_MARK}{key}");
-                (history.iter()).rposition(|m| m.id.as_ref() == Some(&id) && !picks_up(m))
-            })
-            // Its opening can have been trimmed away, with what it did since still there.
-            .or_else(|| {
-                let own = |m: &Message| opened(m).is_some_and(|id| this.contains(&id));
-                history.iter().position(own)
-            })
-            .unwrap_or(*from);
-    } else if !this.is_empty() {
-        // A pickup opens with a harness prompt; what it picks up opened with a message.
-        start = history[..=start]
-            .iter()
-            .rposition(|m| opened(m).as_ref() == this.first() && !picks_up(m))
-            .unwrap_or(start);
-    }
-    let mut own = true;
     // `spent` is the choice of a step that is over, unless the next message has it go on.
     let (mut step, mut rest, mut spent) = (None, None, None);
     let mut calls = Vec::new();
-    for (at, message) in history.iter().enumerate().skip(start) {
-        if let Some(turn) = opened(message) {
-            own = this.is_empty() || this.contains(&turn);
-            if !own && goes_on.is_some_and(|goes_on| at < goes_on.from) {
-                // The call that waits for the approval was the step it was for.
-                step = None;
-            }
-        } else if goes_on.is_some_and(|goes_on| goes_on.from == at) {
-            // The approved call's results come after whatever ran while it waited.
-            own = true;
+    for (at, message, own) in since_start(history, turn_start, goes_on) {
+        if !own && goes_on.is_some_and(|goes_on| at < goes_on.from) {
+            // The call that waits for the approval was the step it was for.
+            step = None;
         }
         // What another part of the agent sent or left here meanwhile is no step of this turn.
         if !own || message.proactive_outbound {
@@ -180,6 +137,78 @@ pub fn chosen_effort(
         }
     }
     step.or(rest)
+}
+
+/// The messages of the turn running from `turn_start`, found as [`chosen_effort`] finds them.
+pub(crate) fn turn_steps<'a>(
+    history: &'a [Message],
+    turn_start: usize,
+    goes_on: Option<&GoesOn>,
+) -> Vec<&'a Message> {
+    since_start(history, turn_start, goes_on)
+        .filter(|(_, message, own)| *own && !message.proactive_outbound)
+        .map(|(_, message, _)| message)
+        .collect()
+}
+
+/// Each message since the turn running from `turn_start` began, with its place and whether it is
+/// that turn's.
+fn since_start<'a>(
+    history: &'a [Message],
+    turn_start: usize,
+    goes_on: Option<&GoesOn>,
+) -> impl Iterator<Item = (usize, &'a Message, bool)> {
+    let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
+    let mut start = turn_start;
+    while let Some(message) = history.get(start)
+        && opened(message).is_none()
+        && (same_step(message)
+            || after_unsent(&message.text()).is_some()
+            || is_line(&message.text()))
+        && let Some(earlier) = history[..start]
+            .iter()
+            .rposition(|m| m.role == Role::User && !has_results(m))
+    {
+        start = earlier;
+    }
+    let mut this: Vec<String> = history.get(start).and_then(opened).into_iter().collect();
+    if let Some(GoesOn { keys, from }) = goes_on {
+        this = history.get(*from).and_then(opened).into_iter().collect();
+        this.extend(keys.iter().map(|key| format!("{TURN_MARK}{key}")));
+        start = keys
+            .iter()
+            .find_map(|key| {
+                let id = format!("{TURN_MARK}{key}");
+                (history.iter()).rposition(|m| m.id.as_ref() == Some(&id) && !picks_up(m))
+            })
+            // Its opening can have been trimmed away, with what it did since still there.
+            .or_else(|| {
+                let own = |m: &Message| opened(m).is_some_and(|id| this.contains(&id));
+                history.iter().position(own)
+            })
+            .unwrap_or(*from);
+    } else if !this.is_empty() {
+        // A pickup opens with a harness prompt; what it picks up opened with a message.
+        start = history[..=start]
+            .iter()
+            .rposition(|m| opened(m).as_ref() == this.first() && !picks_up(m))
+            .unwrap_or(start);
+    }
+    let from = goes_on.map(|goes_on| goes_on.from);
+    let mut own = true;
+    history
+        .iter()
+        .enumerate()
+        .skip(start)
+        .map(move |(at, message)| {
+            if let Some(turn) = opened(message) {
+                own = this.is_empty() || this.contains(&turn);
+            } else if from == Some(at) {
+                // The approved call's results come after whatever ran while it waited.
+                own = true;
+            }
+            (at, message, own)
+        })
 }
 
 #[cfg(test)]

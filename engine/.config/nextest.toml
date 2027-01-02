@@ -3,6 +3,11 @@
 filter = 'test(/^copies::/) | test(/^search_pile::/)'
 priority = 50
 
+# These took 96 to 126 s on Windows. They began halfway and ended last, in a slice that came to 9.3 minutes (#6620).
+[[profile.default.overrides]]
+filter = 'test(=teams_endpoint::nothing_is_proven_lost_when_the_bot_cant_be_read_or_isnt_a_teams_address) | test(=teams_endpoint::an_address_that_fails_from_one_copy_only_is_no_proof) | test(=guest_reads::a_guest_turn_answers_from_its_own_chat)'
+priority = 60
+
 # It searches on four threads, so it takes the place of four tests and doesn't slow the ones beside it.
 [[profile.default.overrides]]
 filter = 'test(=search_pile::a_big_pile_gives_up_what_matters_and_every_warning)'

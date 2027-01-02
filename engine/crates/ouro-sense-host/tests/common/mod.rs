@@ -40,6 +40,7 @@ pub struct Recorder {
     pub holding: Mutex<bool>,
     pub next_refusal: Mutex<Option<RpcError>>,
     pub display: Mutex<Option<Display>>,
+    pub receipt_id: Mutex<Option<String>>,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -86,7 +87,12 @@ impl SenseHandler for Recorder {
             return Err(error);
         }
         Ok(DeliveryReceipt {
-            external_message_id: "ext-1".into(),
+            external_message_id: self
+                .receipt_id
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "ext-1".into()),
             delivered_at: match self.unconfirmed.load(Ordering::SeqCst) {
                 true => DELIVERY_UNCONFIRMED,
                 false => 1,

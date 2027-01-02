@@ -30,6 +30,30 @@ export const ouroV2Actions = defineActions("ouro", [
     },
   }),
   defineAction({
+    id: "sent_message_status",
+    consent: "read",
+    label: "Check a sent message",
+    description: "See what the receiving agent has done with one sent A2A message.",
+    agent: "Read a sent A2A message's receiver state and attempts without sending another message or starting a turn.",
+    when: "A peer has gone quiet and you need to distinguish waiting from giving up.",
+    input: {
+      conversationId: { kind: "string", label: "Sending conversation", description: "The conversation that sent the message." },
+      messageId: { kind: "string", label: "Message", description: "Identifier from the A2A send receipt." },
+    },
+    output: {
+      messageId: { kind: "string", label: "Message", description: "Identifier of the message checked." },
+      submission: { kind: "string", label: "Submission", description: "Receiver acceptance or relay queueing, not completion." },
+      state: { kind: "string", label: "Receiver state", description: "Waiting, running, completed or abandoned, as recorded by the receiver.", returned: true },
+      attempts: { kind: "integer", label: "Attempts", description: "Attempts recorded by the receiver." },
+      elapsedSinceReceivedMs: { kind: "integer", label: "Time since receipt", description: "Milliseconds since the receiving agent journaled the message, measured at lookup." },
+      note: { kind: "string", label: "What this means", description: "What the recorded state does and does not confirm." },
+    },
+    errors: [
+      { code: "invalid_action_input", means: "The sending conversation or its A2A receipt is not available.", fix: "Use the message identifier from the receipt in its original sending conversation." },
+      { code: "message_status_unknown", means: "The receiver's progress could not be verified.", fix: "Follow the lookup's guidance and check again rather than sending another message." },
+    ],
+  }),
+  defineAction({
     id: "set_sense_paused",
     consent: "write",
     label: "Change sense activity",

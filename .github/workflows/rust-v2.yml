@@ -28,7 +28,7 @@ on:
         description: Says true when everything passed or there was nothing to test. Anything else, or nothing at all, is a failure.
         value: >-
           ${{ jobs.changes.result == 'success' && (jobs.changes.outputs.engine == 'false' ||
-          jobs.changes.outputs.engine == 'true' && jobs.rust.result == 'success' && jobs['mac-code'].result == 'success' && jobs.install.result == 'success' && jobs.audit.result == 'success') }}
+          jobs.changes.outputs.engine == 'true' && jobs.rust.result == 'success' && jobs['mac-code'].result == 'success' && jobs['windows-clippy'].result == 'success' && jobs.install.result == 'success' && jobs.audit.result == 'success') }}
 
 permissions:
   contents: read
@@ -365,12 +365,14 @@ jobs:
           test -n "$flags"
           echo "LIBSQLITE3_FLAGS=$flags -DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
 
+      # Windows's slice 1 came close to ten minutes, so slices with time to spare run this and the database opening below (#6620).
       - name: Format
-        if: matrix.slice == 1
+        if: matrix.slice == (matrix.os == 'windows-latest' && 7 || 1)
         run: cargo fmt --all --check
 
+      # Windows's runs on Linux, below.
       - name: Clippy
-        if: matrix.slice == 1
+        if: matrix.os != 'windows-latest' && matrix.slice == 1
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
@@ -431,7 +433,7 @@ jobs:
       # In the jobs that run this step, only this disposable-database regression uses SQLite's no-sync file layer.
       # A separate target keeps its SQLite object out of ordinary and release builds.
       - name: Concurrent database opening with native locks and no disk syncs
-        if: matrix.slice == 1
+        if: matrix.slice == (matrix.os == 'windows-latest' && 5 || 1)
         shell: bash
         run: >-
           cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
@@ -471,15 +473,16 @@ jobs:
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
+      # The slice that opens databases at once, above, or that test's own target folder would be missing from the cache.
       - name: Leave out of the cache what no run can use
-        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 5 || 1) && steps.cargo.outputs.cache-hit != 'true'
         shell: bash # a Mac has only python3
         run: $(command -v python3 || command -v python) tools/trim_cargo_cache.py
 
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 5 || 1) && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -535,6 +538,30 @@ jobs:
 
       - name: Clippy for a Mac
         run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
+  # Clippy never links or runs the code, so Linux can read what only Windows compiles too. On Windows it took over a minute of
+  # the slice whose tests it shared a machine with, which came close to ten minutes (#6620).
+  windows-clippy:
+    name: rust (Clippy for Windows)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    # 15: Claude 1-1, the same as the Mac's above, which does the same work; provisional.
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      CC_x86_64_pc_windows_msvc: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+      CXX_x86_64_pc_windows_msvc: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+      AR_x86_64_pc_windows_msvc: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+    steps:
+      - *checkout
+      - *checkout-again
+
+      - name: Install pinned toolchain
+        run: (rustup show active-toolchain || rustup toolchain install) && rustup target add x86_64-pc-windows-msvc
+
+      - name: Clippy for Windows
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 
   # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
   # job builds nothing and runs in seconds. It fails for a vulnerability the change adds, names the
@@ -605,13 +632,13 @@ jobs:
   # test. It takes a machine only to fail. `always()`, because without it one cancelled or failed job would skip this one too.
   failed:
     name: rust-v2 failed
-    needs: [changes, rust, mac-code, install, audit]
+    needs: [changes, rust, mac-code, windows-clippy, install, audit]
     if: >-
       always() && github.event_name != 'pull_request' &&
       !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
       needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' &&
       (needs['mac-code'].result == 'success' || needs['mac-code'].result == 'skipped') &&
-      needs.install.result == 'success' && needs.audit.result == 'success'))
+      needs['windows-clippy'].result == 'success' && needs.install.result == 'success' && needs.audit.result == 'success'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
     defaults:
@@ -620,9 +647,9 @@ jobs:
     steps:
       - name: Say what didn't pass
         env:
-          RESULTS: changes=${{ needs.changes.result }} engine=${{ needs.changes.outputs.engine }} rust=${{ needs.rust.result }} mac-code=${{ needs['mac-code'].result }} install=${{ needs.install.result }} audit=${{ needs.audit.result }}
+          RESULTS: changes=${{ needs.changes.result }} engine=${{ needs.changes.outputs.engine }} rust=${{ needs.rust.result }} mac-code=${{ needs['mac-code'].result }} windows-clippy=${{ needs['windows-clippy'].result }} install=${{ needs.install.result }} audit=${{ needs.audit.result }}
         run: |
-          echo "::error::rust-v2 needs changes, and then rust, code for a Mac (which may be skipped outside pull requests), install and audit, to succeed: $RESULTS"
+          echo "::error::rust-v2 needs changes, and then rust, code for a Mac (which may be skipped outside pull requests), Clippy for Windows, install and audit, to succeed: $RESULTS"
           exit 1
 
   # The queue's side of it, on one machine that it asks for while the tests wait for theirs, so nothing waits for a machine once

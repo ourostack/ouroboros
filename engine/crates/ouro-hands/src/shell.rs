@@ -665,6 +665,7 @@ fn told(
     ToolOutcome {
         content: body.to_string(),
         is_error: out.timed_out || out.cancelled || out.exit_code != Some(0),
+        not_run: false,
         media: Vec::new(),
     }
 }
