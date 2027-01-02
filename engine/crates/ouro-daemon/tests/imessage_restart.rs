@@ -625,6 +625,8 @@ enum History {
     Offline,
     Stalled,
     TwoMatches,
+    DeliveredFlag,
+    DeliveredFlagWithError,
     Changed(&'static str, Value),
     OtherFile,
     MalformedPeer,
@@ -649,8 +651,8 @@ impl Chat {
             "guid": format!("message-{}", self.posts.len() + 1),
             "originalROWID": self.posts.len() + 1,
             "chatGuid": CHAT, "chats": [{"guid": CHAT}], "threadOriginatorGuid": reply_to,
-            "isFromMe": true, "isSent": true, "error": 0, "dateCreated": now_ms(),
-            "dateDelivered": now_ms(), "text": null, "attachments": []
+            "isFromMe": true, "error": 0, "dateCreated": now_ms(),
+            "dateDelivered": now_ms(), "isDelivered": false, "text": null, "attachments": []
         });
         let upload = req.url().starts_with("/api/v1/message/attachment?");
         if upload {
@@ -706,12 +708,25 @@ impl Chat {
 
     fn history(&mut self, view: &History) -> (u16, Value) {
         self.reads_after.push(self.posts.len());
+        if matches!(
+            view,
+            History::DeliveredFlag | History::DeliveredFlagWithError
+        ) {
+            let row = self.rows.last_mut().unwrap();
+            row["dateDelivered"] = Value::Null;
+            row["isDelivered"] = json!(true);
+            if matches!(view, History::DeliveredFlagWithError) {
+                row["error"] = json!(22);
+            }
+        }
         let mut rows = self.rows.clone();
         match view {
             History::Actual
             | History::Sweep
             | History::Competing
             | History::OtherFile
+            | History::DeliveredFlag
+            | History::DeliveredFlagWithError
             | History::Pagination(_) => {}
             History::Legacy => return (200, json!([])),
             History::Stalled => unreachable!("held before the read is answered"),
@@ -1719,6 +1734,7 @@ impl Recovery {
             serde_json::from_value(self.row.receipt.clone().unwrap()).unwrap();
         assert_eq!(receipt.external_message_id, primary);
         assert_eq!(receipt.other_message_ids, others);
+        assert_ne!(receipt.delivered_at, ouro_sense_sdk::DELIVERY_UNCONFIRMED);
     }
 
     fn uncertain(&self) {
@@ -1779,6 +1795,15 @@ fn one_post_survives_a_crash_before_the_receipt() {
 }
 
 #[test]
+fn a_cut_off_text_with_delivery_evidence_is_recognised_without_is_sent() {
+    for view in [History::Actual, History::DeliveredFlag] {
+        let recovered = restart("Meet at noon.", Send::Reply, 1, view);
+        assert_eq!(recovered.posts, ["Meet at noon."]);
+        recovered.confirmed("message-1", &[]);
+    }
+}
+
+#[test]
 fn an_upgrade_never_reposts_a_legacy_attempt_without_a_sense_ledger() {
     let recovered = restart("Meet at noon.", Send::Reply, 1, History::Legacy);
     assert_eq!(recovered.posts, ["Meet at noon."]);
@@ -1807,7 +1832,13 @@ fn missing_or_ambiguous_evidence_warns_the_agent_instead_of_resending() {
         History::Changed("isFromMe", json!(false)),
         History::Changed("tempGuid", json!("other-send")),
         History::Changed("chatGuid", json!("another-chat")),
-        History::Changed("isSent", json!(false)),
+        History::Changed("dateDelivered", Value::Null),
+        History::Changed("dateDelivered", json!(0)),
+        History::Changed("dateDelivered", json!(-1)),
+        History::Changed("dateDelivered", json!("invalid")),
+        History::Changed("error", Value::Null),
+        History::Changed("error", json!("0")),
+        History::DeliveredFlagWithError,
         History::Changed("threadOriginatorGuid", json!("different-thread")),
         History::Changed("text", json!("Meet at one.")),
         History::Changed("associatedMessageGuid", json!("p:0/another-message")),
