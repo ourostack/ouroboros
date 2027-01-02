@@ -2314,11 +2314,13 @@ fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_wa
     assert_eq!(listed["watch"]["wake_on"], "exit");
     let board = w.board();
     assert!(
-        board.contains("Tell Ari the Mac is back.")
-            && board.contains("nothing I can see is set to wake me")
-            && !board.contains("may cover some"),
+        board.lines().any(|line| {
+            line.contains(&format!("- watch {id} ")) && line.contains("Tell Ari the Mac is back.")
+        }),
         "{board}"
     );
+    assert!(board.contains("1 idle cards ("), "{board}");
+    assert!(!board.contains("work on open cards is unknown"), "{board}");
 
     let calls = w.model.all().len();
     for _ in 0..3 {

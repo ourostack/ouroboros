@@ -578,6 +578,7 @@ impl NowBoard {
                 self.paused_watches.len()
             ));
         }
+        // told: the following line counts more watches and names the tool that reads them
         for watch in self.watches.iter().take(SHOWN) {
             out.push(format!(
                 "- watch {} \"{}\": {}",
@@ -972,6 +973,17 @@ mod tests {
             "{seen}"
         );
         assert!(seen.contains(CUT), "{seen}");
+        board.watches.extend((1..=SHOWN).map(|n| WatchLine {
+            id: format!("watch-{n}"),
+            what: "Read the build".into(),
+            observation: "no scan recorded".into(),
+        }));
+        let seen = board.render().unwrap();
+        assert!(
+            seen.contains("1 more watches. `list_scheduled_tasks {}` shows their last checks."),
+            "{seen}"
+        );
+        assert!(!seen.contains(&format!("- watch watch-{SHOWN} ")), "{seen}");
         board.all_family = false;
         assert!(board.render().is_none());
     }
