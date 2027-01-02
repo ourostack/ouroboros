@@ -83,6 +83,20 @@ fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
     .unwrap();
     let blocked = daemon.run_turn(&turn("blocked"), &model).unwrap();
     assert_eq!(blocked.text, "blocked by hook: not admitted");
+    let sql = format!(
+        "SELECT t.outcome,c.id AS call_id FROM turn_attempts t \
+        LEFT JOIN model_calls c ON c.turn_id=t.inbound_key WHERE t.inbound_key='{}'",
+        blocked.inbound_key
+    );
+    let rows = daemon
+        .arc_store()
+        .unwrap()
+        .query_readonly(&sql, Default::default())
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "rested");
+    assert!(rows[0]["call_id"].is_null());
     fs::write(root.join("hooks.json"), r#"{"hooks":[]}"#).unwrap();
     drop(daemon);
 

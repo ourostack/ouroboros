@@ -3876,6 +3876,7 @@ fn set_turn(
 ) -> Result<()> {
     tx.conn().execute(
         "UPDATE turn_attempts SET status = ?1, attempts = ?2, \
+         outcome = CASE WHEN ?1 = 'completed' THEN coalesce(outcome, 'rested') ELSE outcome END, \
          last_started_ms = COALESCE(?3, last_started_ms), \
          last_error = CASE WHEN ?3 IS NULL THEN COALESCE(?4, last_error) END, \
          machine_id = CASE WHEN ?3 IS NULL THEN machine_id ELSE ?6 END, \

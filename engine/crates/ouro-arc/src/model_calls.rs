@@ -20,8 +20,11 @@ pub struct ModelCallRow {
     pub ended_ms: Option<u64>,
     pub job: String,
     pub session: String,
+    pub turn_id: Option<String>,
     pub account: Option<String>,
+    pub requested_model: Option<String>,
     pub model: String,
+    pub actual_model: Option<String>,
     pub response_id: Option<String>,
     pub tokens: Option<CallTokens>,
     pub usd: Option<f64>,
@@ -78,8 +81,8 @@ impl ArcStore {
                 .prepare_cached(
                     "INSERT OR REPLACE INTO model_calls (id, started_ms, ended_ms, job, session, \
                      account, model, response_id, input_tokens, cached_tokens, \
-                     cache_write_tokens, output_tokens, usd) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     cache_write_tokens, output_tokens, usd, turn_id, requested_model, actual_model) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 )?
                 .execute(params![
                     call.id,
@@ -94,7 +97,10 @@ impl ArcStore {
                     count(|t| t.cached)?,
                     count(|t| t.cache_write)?,
                     count(|t| t.output)?,
-                    call.usd
+                    call.usd,
+                    call.turn_id,
+                    call.requested_model,
+                    call.actual_model
                 ])?;
             // told: the `costs` tool and `arc_query` say how far back calls go.
             tx.conn()
@@ -107,15 +113,29 @@ impl ArcStore {
         })
     }
 
+    /// One canonical activity fact per turn, also for wakes without model calls.
+    /// A later rest, retry or approval cannot undo a successful side effect.
+    pub fn note_turn_activity(&self, turn_id: &str, acted: bool) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE turn_attempts SET outcome = CASE \
+                 WHEN outcome = 'acted' OR ?2 THEN 'acted' ELSE 'rested' END \
+                 WHERE inbound_key = ?1",
+                params![turn_id, acted],
+            )?;
+            Ok(())
+        })
+    }
+
     /// What calls since `since_ms` add up to, for each job, account and model.
     pub fn spent_since(&self, since_ms: u64) -> Result<Vec<Spent>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
-                "SELECT job, account, model, count(*), count(output_tokens), \
+                "SELECT job, account, coalesce(actual_model, model), count(*), count(output_tokens), \
                  coalesce(sum(input_tokens), 0), coalesce(sum(cached_tokens), 0), \
                  coalesce(sum(cache_write_tokens), 0), coalesce(sum(output_tokens), 0), \
                  count(usd), total(usd) \
-                 FROM model_calls WHERE started_ms >= ?1 GROUP BY job, account, model",
+                 FROM model_calls WHERE started_ms >= ?1 GROUP BY 1, 2, 3",
             )?;
             let rows = rows.query_map([to_i64(since_ms, "since_ms")?], |r| {
                 Ok(Spent {

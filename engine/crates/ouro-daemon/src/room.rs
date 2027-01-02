@@ -369,7 +369,12 @@ impl Drop for Asked {
 
 impl Daemon {
     /// Asks what `req`'s message wants, when a person wrote it in a chat this daemon serves.
-    pub(crate) fn ask_the_room(&self, history: &[Message], req: &TurnRequest) -> Option<Asked> {
+    pub(crate) fn ask_the_room(
+        &self,
+        history: &[Message],
+        req: &TurnRequest,
+        key: &str,
+    ) -> Option<Asked> {
         let to = req.reply_to.as_ref()?;
         if !self.serves.load(Ordering::SeqCst)
             || !CHATS.contains(&to.sense.as_str())
@@ -386,7 +391,15 @@ impl Daemon {
             }
         }
         let state = self.ensure_state().ok();
-        let ledger = state.map(|state| self.cost_ledger(&state.arc, &req.session));
+        let ledger = state.map(|state| {
+            crate::costs::turn_ledger(
+                &state.arc,
+                &self.clock,
+                self.sink.clone(),
+                &req.session,
+                Some(key),
+            )
+        });
         Some(Asked::of(
             model,
             request,

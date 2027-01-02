@@ -175,6 +175,10 @@ pub struct Cause {
 }
 
 impl Cause {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     pub fn new(key: &str) -> Arc<Self> {
         Arc::new(Self {
             key: key.into(),
@@ -8051,6 +8055,12 @@ fn execute_group(
 ) -> Result<Vec<Ran>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
+    let writes: HashSet<_> = tools
+        .descriptors()
+        .into_iter()
+        .filter(|d| d.effect != Effect::Read && d.name != "rest")
+        .map(|d| d.name)
+        .collect();
     cancel.asked_by(cfg.trust);
     let base = ToolContext {
         bundle_id: cfg.bundle_id.clone(),
@@ -8097,6 +8107,9 @@ fn execute_group(
                         ))
                     })
                 };
+                if !out.is_error && writes.contains(&member.call.name) {
+                    cancel.acted();
+                }
                 cancel.beat();
                 Ok((Some(out), began.elapsed()))
             }

@@ -246,6 +246,7 @@ impl Looks {
         call: &ToolCall,
         ctx: &ToolContext,
         granted: bool,
+        cancel: &CancelToken,
     ) -> Option<Arc<Running>> {
         let after = Arc::clone(&self.after);
         let began_ms = after.clock.now_ms();
@@ -257,7 +258,7 @@ impl Looks {
             call: (call.name.clone(), call.input.clone()),
             slot: Mutex::default(),
             back: Condvar::new(),
-            cancel: CancelToken::for_look(granted),
+            cancel: cancel.look_from(granted),
         });
         {
             // Found and added under one lock, so the same call made twice at once is one look.
@@ -453,7 +454,7 @@ impl ToolExecutor for Looks {
         if !unheard && !self.after.chat.one_waits && !self.under_way(call, ctx) {
             return self.tools.execute_cancellable(call, ctx, cancel);
         }
-        let Some(running) = self.join_or_start(call, ctx, cancel.is_granted()) else {
+        let Some(running) = self.join_or_start(call, ctx, cancel.is_granted(), cancel) else {
             return self.tools.execute_cancellable(call, ctx, cancel);
         };
         let until = (unheard || locked(&running.slot).let_go)
@@ -686,6 +687,143 @@ mod tests {
         fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
             drop(locked(&self.0));
             ToolOutcome::ok("High at nine.")
+        }
+    }
+
+    #[test]
+    fn hosted_search_in_a_detached_look_keeps_the_original_turns_accounting() {
+        use ouro_core::{Clock, ModelCallLog, Usage};
+        use ouro_hands::search::{HostedSearch, SearchHit, WebSearchTools};
+        struct Hosted {
+            gate: Arc<Mutex<()>>,
+            background: Arc<dyn ModelCallLog>,
+        }
+        impl HostedSearch for Hosted {
+            fn search(&self, _: &str, _: usize) -> Result<Vec<SearchHit>, String> {
+                panic!("the search must receive its cancellation and accounting scope")
+            }
+            fn search_in_turn(
+                &self,
+                _: &str,
+                _: usize,
+                cancel: &CancelToken,
+            ) -> Result<Vec<SearchHit>, String> {
+                drop(locked(&self.gate));
+                assert!(
+                    !cancel.is_cancelled(),
+                    "a detached look must outlive its original turn"
+                );
+                let cancel = cancel
+                    .clone()
+                    .with_default_model_calls(self.background.clone());
+                let recording =
+                    cancel.dispatch_model("fictional-search", None, Some("fictional-account"));
+                recording.report().response(
+                    None,
+                    Some("fictional-actual"),
+                    Some(Usage {
+                        input_tokens: 7,
+                        cache_read_tokens: 2,
+                        output_tokens: 1,
+                        ..Usage::default()
+                    }),
+                );
+                drop(recording);
+                Ok(vec![SearchHit {
+                    title: "Fictional tide".into(),
+                    url: "https://example.org/".into(),
+                    snippet: "High at nine.".into(),
+                }])
+            }
+        }
+        for detached in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+            let clock: Arc<dyn Clock> = Arc::new(ouro_core::SystemClock);
+            let sink = Arc::new(ouro_core::telemetry::NullSink);
+            let ledger = crate::nerves::costs::turn_ledger(
+                &store,
+                &clock,
+                sink.clone(),
+                "fictional-chat",
+                Some("fictional-wake"),
+            );
+            let background = crate::nerves::costs::ledger(&store, &clock, sink, "web_search");
+            let gate = Arc::new(Mutex::new(()));
+            let tools = Arc::new(WebSearchTools::new().with_hosted_search(Arc::new(Hosted {
+                gate: gate.clone(),
+                background,
+            })));
+            let looks = Looks::new(
+                tools,
+                Chat {
+                    session: "fictional-chat".into(),
+                    trust: Trust::Family,
+                    to: json!({}),
+                    asked: "Look up the fictional tide.".into(),
+                    place: None,
+                    one_waits: true,
+                },
+                store.clone(),
+                Arc::new(SecretRedactor::new()),
+                Arc::new(Hooks::empty()),
+                clock,
+                (
+                    if detached {
+                        Duration::ZERO
+                    } else {
+                        PATIENCE * 10
+                    },
+                    Duration::ZERO,
+                ),
+            );
+            looks.descriptors();
+            let held = detached.then(|| locked(&gate));
+            let cancel = CancelToken::new().with_model_calls(ledger);
+            cancel.set_unheard(true);
+            let out = looks.execute_cancellable(
+                &ToolCall {
+                    id: "search".into(),
+                    name: "web_search".into(),
+                    input: json!({"query":"fictional tide"}),
+                },
+                &ToolContext {
+                    bundle_id: "fictional".into(),
+                    session_id: "fictional-chat".into(),
+                    trust: Trust::Family,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+                &cancel,
+            );
+            if detached {
+                assert!(out.content.starts_with("Still looking."), "{out:?}");
+                cancel.abandon();
+            } else {
+                assert!(!out.is_error, "{out:?}");
+            }
+            drop(held);
+            let sql = "SELECT turn_id,session,account,input_tokens,cached_tokens,actual_model \
+                FROM model_calls WHERE model='fictional-search'";
+            until("the search was recorded and its worker stopped", || {
+                store
+                    .query_readonly(sql, Default::default())
+                    .unwrap()
+                    .rows
+                    .len()
+                    == 1
+                    && !locked(&RUNNING)
+                        .iter()
+                        .any(|r| r.chat == turn_key(&store, "fictional-chat"))
+            });
+            let rows = store.query_readonly(sql, Default::default()).unwrap().rows;
+            assert_eq!(rows[0]["turn_id"], "fictional-wake");
+            assert_eq!(rows[0]["session"], "fictional-chat");
+            assert_eq!(rows[0]["account"], "fictional-account");
+            assert_eq!(rows[0]["input_tokens"], 7);
+            assert_eq!(rows[0]["cached_tokens"], 2);
+            assert_eq!(rows[0]["actual_model"], "fictional-actual");
         }
     }
 

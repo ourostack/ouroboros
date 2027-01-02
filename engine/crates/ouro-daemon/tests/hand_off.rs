@@ -1187,6 +1187,22 @@ fn a_job_that_waits_for_its_watch_ends_its_turn_and_goes_on_when_it_fires() {
     let session = format!("scheduled:{id}");
     let history = w.arc().session_history_blob(&session).unwrap().unwrap();
     assert!(history.contains("Waiting for CI."), "in the same session");
+    let watch = w
+        .arc()
+        .list(ouro_arc::KIND_JOB_MONITORS)
+        .unwrap()
+        .remove(0)
+        .id;
+    let sql = format!(
+        "SELECT c.id AS call_id,t.outcome FROM inbound_journal i \
+        JOIN turn_attempts t ON t.inbound_key=i.idempotency_key \
+        LEFT JOIN model_calls c ON c.turn_id=i.idempotency_key \
+        WHERE json_extract(i.payload,'$.session')='scheduled:{watch}'"
+    );
+    let wakes = w.arc().query_readonly(&sql, Default::default()).unwrap();
+    assert_eq!(wakes.rows.len(), 1, "{wakes:?}");
+    assert!(wakes.rows[0]["call_id"].is_null(), "{wakes:?}");
+    assert_eq!(wakes.rows[0]["outcome"], "acted", "{wakes:?}");
 }
 
 /// Four queued `sleep 590` calls once kept a job from news that came with the first (#5307).

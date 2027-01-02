@@ -419,11 +419,23 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     let w = World::new(&[ActionName::VoiceEndCall]);
     let bye = r#"/tool rest {"reason":"we're done","hang_up":" Thanks, bye! "}"#;
     let last = |id: &str, text: &str| w.on_call(id, text).pop().unwrap();
+    let activity = || {
+        let key = format!("heard-{}", w.turns.load(Ordering::SeqCst) - 1);
+        let sql = format!("SELECT outcome FROM turn_attempts WHERE inbound_key LIKE '%{key}'");
+        w.daemon
+            .arc_store()
+            .unwrap()
+            .query_readonly(&sql, Default::default())
+            .unwrap()
+            .rows[0]["outcome"]
+            .clone()
+    };
 
     // Anyone may be on the line: hanging up needs no trust in them.
     let (error, said) = last("CA1", bye);
     assert!(!error, "{said}");
     assert!(said.contains("they heard your last words"), "{said}");
+    assert_eq!(activity(), "acted");
     let asked = w.asked();
     assert_eq!(asked[0]["call_id"], "CA1");
     assert_eq!(asked[0]["last_words"], "Thanks, bye!");
@@ -452,6 +464,7 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
         let (error, said) = last("CA7", &format!("/tool rest {input}"));
         assert!(!error, "{said}");
         assert!(said.ends_with("listening; you didn't hang up"), "{said}");
+        assert_eq!(activity(), "rested");
         assert_eq!(w.asked().len(), 3, "{blank}");
     }
 
@@ -462,11 +475,13 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
         !error && said.ends_with("they had already hung up"),
         "{said}"
     );
+    assert_eq!(activity(), "rested");
 
     // The line didn't drop, so the turn isn't over: it hears why.
     w.answers(Err(RpcError::new(code::RETRYABLE, "Twilio is down")));
     let (error, said) = last("CA4", bye);
     assert!(error);
+    assert_eq!(activity(), "rested");
     assert!(said.starts_with("Twilio is down. To hear them"), "{said}");
     assert!(said.contains("hang_up_silently: true"), "{said}");
     // The next turn starts afresh, so its words are tried.
